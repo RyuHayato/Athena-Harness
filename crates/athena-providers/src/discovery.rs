@@ -48,8 +48,7 @@ pub async fn discover_models(
             .map_err(|_| AthenaError::Config("invalid custom discovery header name".into()))?;
         let mut value = HeaderValue::from_str(value)
             .map_err(|_| AthenaError::Config("invalid custom discovery header value".into()))?;
-        let lowered = name.as_str().to_ascii_lowercase();
-        if lowered == "authorization" || lowered == "x-api-key" || lowered == "api-key" {
+        if crate::transport::is_auth_header(name.as_str()) {
             value.set_sensitive(true);
         }
         headers.insert(name, value);
@@ -78,8 +77,9 @@ pub async fn discover_models(
             message: format!("model discovery returned HTTP {}", response.status()),
         });
     }
-    let value = crate::transport::read_json_body(response, DISCOVERY_MAX_BODY_BYTES, "model discovery")
-        .await?;
+    let value =
+        crate::transport::read_json_body(response, DISCOVERY_MAX_BODY_BYTES, "model discovery")
+            .await?;
     parse_models(value)
 }
 

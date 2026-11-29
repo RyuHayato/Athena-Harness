@@ -375,6 +375,148 @@ fn compacted_payload_and_signature_round_trip_and_pins_cannot_be_replaced() {
     assert_eq!(after.turns[1].blocks, vec![result.compacted_block]);
 }
 
+#[tokio::test]
+async fn pin_fold_and_native_compaction_follow_transitive_call_pairs() {
+    let engine = AthenaContextEngine::new();
+    let target = ModelTarget::gpt_6_1_sol_default();
+    let result = |call: &str| ContentBlock::ToolResult {
+        tool_call_id: call.into(),
+        tool_name: "lookup".into(),
+        content: format!("result {call}"),
+        is_error: false,
+        cache_control: None,
+    };
+    let mut left = turn("left", "");
+    left.role = TurnRole::Tool;
+    left.blocks = vec![result("a")];
+    let mut right = turn("right", "");
+    right.role = TurnRole::Tool;
+    right.blocks = vec![result("b")];
+    let mut both = turn("both", "");
+    both.role = TurnRole::Assistant;
+    both.blocks = ["a", "b"]
+        .map(|id| ContentBlock::ToolUse {
+            id: id.into(),
+            name: "lookup".into(),
+            args: json!({}),
+        })
+        .into();
+    let history = vec![both, left, right, turn("other", "unrelated")];
+    let ctx = execution_context("pairs");
+    let pin = context_tool(&engine, "context_pin");
+    let fold = context_tool(&engine, "context_fold");
+    let compact = || CompactionResult {
+        compacted_block: ContentBlock::EncryptedReasoning {
+            encrypted_content: "opaque".into(),
+        },
+        replaced_turn_ids: vec!["left".into()],
+        tokens_saved: 10,
+    };
+
+    // Pin a call before its parallel results arrive. On reassembly the new
+    // partners must be protected as well, without pinning unrelated turns.
+    assemble(&engine, "pairs", &target, history[..1].to_vec());
+    pin.execute(json!({"turn_ids":["both"]}), &ctx)
+        .await
+        .unwrap();
+    let protected = assemble(&engine, "pairs", &target, history.clone());
+    assert!(protected.turns[..3].iter().all(|turn| turn.pinned));
+    assert!(!protected.turns[3].pinned);
+    assert!(engine.apply_compaction("pairs", compact()).is_err());
+    assert!(fold
+        .execute(json!({"turn_ids":["left"],"summary":"not allowed"}), &ctx)
+        .await
+        .is_err());
+    assert_eq!(
+        engine.session_snapshot("pairs").unwrap().turns,
+        protected.turns
+    );
+
+    pin.execute(json!({"turn_ids":["right"],"pinned":false}), &ctx)
+        .await
+        .unwrap();
+    let output = fold
+        .execute(json!({"turn_ids":["left"],"summary":"resolved"}), &ctx)
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&output.output).unwrap();
+    assert_eq!(parsed["turn_ids"], json!(["both", "left", "right"]));
+    let local = assemble(&engine, "pairs", &target, history.clone());
+    for (original, folded) in history[..3].iter().zip(&local.turns) {
+        assert_eq!(
+            folded.folded_into_turn_id.as_deref(),
+            parsed["summary_turn_id"].as_str()
+        );
+        assert_eq!(folded.blocks, original.blocks);
+    }
+    let boundary = engine.apply_compaction("pairs", compact()).unwrap();
+    let native = assemble(&engine, "pairs", &target, history.clone());
+    assert_eq!(
+        native
+            .turns
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "other",
+            parsed["summary_turn_id"].as_str().unwrap(),
+            boundary.id.as_str()
+        ]
+    );
+    // Recover the entire archived transaction by pinning only the far end.
+    pin.execute(json!({"turn_ids":["right"]}), &ctx)
+        .await
+        .unwrap();
+    let restored = assemble(&engine, "pairs", &target, history.clone());
+    for (original, projected) in history[..3].iter().zip(&restored.turns) {
+        assert_eq!(projected.blocks, original.blocks);
+        assert!(projected.pinned);
+    }
+}
+
+#[test]
+fn non_native_wires_and_missing_anthropic_signatures_keep_archived_turns() {
+    let target = ModelTarget::gpt_6_1_sol_default();
+    for signature in [None, Some(String::new()), Some("signed".into())] {
+        let engine = AthenaContextEngine::new();
+        let original = turn("original", "must be recoverable");
+        assemble(&engine, "s", &target, vec![original.clone()]);
+        let boundary = engine
+            .apply_compaction(
+                "s",
+                CompactionResult {
+                    compacted_block: ContentBlock::Compaction {
+                        payload: "summary".into(),
+                        signature: signature.clone(),
+                    },
+                    replaced_turn_ids: vec![original.id.clone()],
+                    tokens_saved: 0,
+                },
+            )
+            .unwrap();
+        for wire in [
+            WireProtocol::AnthropicMessages,
+            WireProtocol::OpenaiChatCompletions,
+            WireProtocol::CliBridge,
+        ] {
+            let mut next = target.clone();
+            next.wire_protocol = wire;
+            let req = assemble(&engine, "s", &next, vec![original.clone()]);
+            let replayable =
+                wire == WireProtocol::AnthropicMessages && signature.as_deref() == Some("signed");
+            assert_eq!(
+                req.turns.len(),
+                if replayable { 1 } else { 2 },
+                "{wire:?} {signature:?}"
+            );
+            if !replayable {
+                assert_eq!(req.turns[0].blocks, original.blocks);
+            }
+            assert_eq!(req.turns.last(), Some(&boundary));
+        }
+    }
+}
+
 #[test]
 fn folded_metadata_without_native_boundary_never_drops_history() {
     let engine = AthenaContextEngine::new();
@@ -500,6 +642,32 @@ fn cloned_engine_and_store_share_session_state() {
     assert_eq!(other.session_snapshot("s").unwrap().turns.len(), 1);
     // Wave-3 adds context_set_budget alongside inspect/fold/pin.
     assert_eq!(engine.model_context_tools().len(), 4);
+}
+
+#[test]
+fn session_limit_is_512_and_evicts_by_access_not_creation_order() {
+    let engine = AthenaContextEngine::new();
+    let target = ModelTarget::gpt_6_1_sol_default();
+    let put =
+        |id: usize| engine.assemble_request(&id.to_string(), &target, "", "", vec![], vec![], None);
+    for id in 0..512 {
+        put(id);
+    }
+    // Exercise two different access paths before crossing the limit. A miss
+    // must not allocate an entry, and reassembling must not duplicate one.
+    assert!(engine.session_snapshot("missing").is_none());
+    assert!(engine.session_snapshot("0").is_some());
+    put(1);
+    put(512);
+    assert!(engine.session_snapshot("2").is_none());
+    put(513);
+    assert!(engine.session_snapshot("3").is_none());
+    for id in (0..514).filter(|id| ![2, 3].contains(id)) {
+        assert!(
+            engine.session_snapshot(&id.to_string()).is_some(),
+            "lost session {id}"
+        );
+    }
 }
 
 #[test]
@@ -758,6 +926,33 @@ fn budget_estimator_reserves_explicit_image_and_attachment_marker_overhead() {
     assert_eq!(
         estimate_text_tokens("[image] [attachment]"),
         ASSET_MARKER_OVERHEAD_TOKENS * 2 + 9
+    );
+}
+
+#[test]
+fn megabyte_image_spans_charge_per_image_and_leave_surrounding_text_alone() {
+    use athena_context::budget::VISION_IMAGE_TOKENS;
+
+    let payload = "Az+/".repeat(1024 * 1024 / 4);
+    // Include URL and attachment forms in one block, including JSON-escaped
+    // quotes as encountered when the estimator serializes tool arguments.
+    let caption = "real caption ".repeat(400);
+    let render = |data: &str| {
+        format!(
+            r#"猫 data:image/png;base64,{data} {caption}<attachment data="{data}" media_type="image/jpeg"/> <attachment media_type=\"image/png\" data=\"{data}\"/> tail"#
+        )
+    };
+    let framing = estimate_text_tokens(&render(""));
+    let tokens = estimate_text_tokens(&render(&payload));
+    assert_eq!(tokens, framing + 3 * VISION_IMAGE_TOKENS);
+    assert!(tokens < 10_000, "three images and a caption cost {tokens}");
+    // An unmarked payload or a non-image attachment is still ordinary text.
+    let text = "A".repeat(1024 * 1024);
+    let pdf = |data: &str| format!(r#"<attachment media_type="application/pdf" data="{data}"/>"#);
+    assert_eq!(estimate_text_tokens(&text), text.len() / 4);
+    assert_eq!(
+        estimate_text_tokens(&pdf(&text)),
+        estimate_text_tokens(&pdf("")) + text.len() / 4
     );
 }
 

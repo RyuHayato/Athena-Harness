@@ -20,8 +20,7 @@ pub const ASSET_MARKER_OVERHEAD_TOKENS: usize = 256;
 /// 1 MiB screenshot must not masquerade as ~250,000 input tokens.
 pub const VISION_IMAGE_TOKENS: usize = 1_600;
 
-/// A contiguous base64 run at or above this length is an embedded image
-/// payload rather than prose.
+/// Only explicit image anchors qualify; long unmarked ASCII runs are text.
 const DATA_URI_PREFIX: &str = "data:image/";
 const ATTACHMENT_TAG: &str = "<attachment";
 
@@ -66,24 +65,45 @@ fn data_uri_payload_span(rest: &str) -> Option<(usize, usize)> {
 /// `<attachment ...>` tag. Handles both raw and JSON-escaped quotes so
 /// serialized blocks are recognized identically.
 fn attachment_payload_span(tag_text: &str) -> Option<(usize, usize)> {
-    let close = tag_text.find('>')?;
-    let attributes = &tag_text[..close];
-    for quote in [r#"""#, r#"\""#] {
-        let pattern = format!("data={quote}");
-        if let Some(rel) = attributes.find(&pattern) {
-            let value_start = rel + pattern.len();
-            if let Some(end_rel) = attributes[value_start..].find(quote) {
-                let run = attributes[value_start..value_start + end_rel]
-                    .bytes()
-                    .take_while(|byte| is_base64_byte(*byte))
-                    .count();
-                if run > 0 {
-                    return Some((value_start, value_start + run));
-                }
-            }
+    let rest = &tag_text[ATTACHMENT_TAG.len()..];
+    let end = rest.find(['<', '>'])?;
+    let attributes = &rest[..end];
+    if !rest[end..].starts_with('>') || !attributes.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if !attributes.ends_with('/') {
+        let (body, _) = rest[end + 1..].split_once("</attachment>")?;
+        if body.contains(ATTACHMENT_TAG) {
+            return None;
         }
     }
-    None
+    let (_, mime) = attachment_attribute(attributes, "media_type=")?;
+    if !mime
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+        || mime.len() == 6
+    {
+        return None;
+    }
+    let (at, data) = attachment_attribute(attributes, "data=")?;
+    if data.is_empty() || !data.bytes().all(is_base64_byte) {
+        return None;
+    }
+    let start = ATTACHMENT_TAG.len() + at;
+    Some((start, start + data.len()))
+}
+
+fn attachment_attribute<'a>(attributes: &'a str, key: &str) -> Option<(usize, &'a str)> {
+    let (at, _) = attributes
+        .match_indices(key)
+        .find(|(at, _)| attributes[..*at].ends_with(char::is_whitespace))?;
+    let after = &attributes[at + key.len()..];
+    let quote = ["\"", r#"\""#]
+        .into_iter()
+        .find(|quote| after.starts_with(*quote))?;
+    let value_start = at + key.len() + quote.len();
+    let (value, _) = attributes[value_start..].split_once(quote)?;
+    Some((value_start, value))
 }
 
 /// Byte ranges of every embedded image payload in `text`.
@@ -112,23 +132,6 @@ fn image_payload_spans(text: &str) -> Vec<(usize, usize)> {
         }
     }
     spans
-}
-
-/// Split out embedded image payloads, returning `(image_count, residual_text)`
-/// so the remainder can be estimated as ordinary text.
-fn extract_vision_payloads(text: &str) -> (usize, String) {
-    let spans = image_payload_spans(text);
-    if spans.is_empty() {
-        return (0, text.to_owned());
-    }
-    let mut residual = String::with_capacity(text.len());
-    let mut copied = 0usize;
-    for (start, end) in &spans {
-        residual.push_str(&text[copied..*start]);
-        copied = *end;
-    }
-    residual.push_str(&text[copied..]);
-    (spans.len(), residual)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -168,10 +171,21 @@ pub fn estimate_text_tokens(text: &str) -> usize {
     // Embedded image payloads count as a realistic vision budget; the
     // surrounding prose (data-URI prefixes, attachment tags) still earns the
     // ordinary marker overhead on the residual text.
-    let (images, residual) = extract_vision_payloads(text);
-    let mut tokens = images.saturating_mul(VISION_IMAGE_TOKENS);
+    let mut tokens = 0usize;
+    let mut from = 0;
+    for (start, end) in image_payload_spans(text) {
+        tokens = tokens
+            .saturating_add(estimate_plain_text(&text[from..start]))
+            .saturating_add(VISION_IMAGE_TOKENS);
+        from = end;
+    }
+    tokens.saturating_add(estimate_plain_text(&text[from..]))
+}
+
+fn estimate_plain_text(text: &str) -> usize {
+    let mut tokens = 0usize;
     let mut ascii_word = 0usize;
-    for ch in residual.chars() {
+    for ch in text.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             ascii_word = ascii_word.saturating_add(1);
             continue;
@@ -190,7 +204,7 @@ pub fn estimate_text_tokens(text: &str) -> usize {
     }
     tokens
         .saturating_add(ascii_word.saturating_add(3) / 4)
-        .saturating_add(asset_marker_overhead(&residual))
+        .saturating_add(asset_marker_overhead(text))
 }
 
 fn asset_marker_overhead(text: &str) -> usize {

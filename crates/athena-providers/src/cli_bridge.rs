@@ -91,7 +91,7 @@ fn validate_windows_command_line(
     let count = windows_command_line_units(executable.encode_wide(), arguments);
     if count > WINDOWS_COMMAND_LINE_LIMIT {
         return Err(AthenaError::Config(format!(
-            "quoted Antigravity SDK Windows command line requires {count} UTF-16 units, exceeding the {WINDOWS_COMMAND_LINE_LIMIT}-unit limit including its terminating NUL"
+            "quoted CLI Windows command line requires {count} UTF-16 units, exceeding the {WINDOWS_COMMAND_LINE_LIMIT}-unit limit including its terminating NUL"
         )));
     }
     Ok(())
@@ -103,7 +103,8 @@ import asyncio, json, sys
 from collections.abc import Mapping
 
 def emit(value):
-    sys.stdout.write(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str) + "\n")
+    # ASCII JSON escapes are lossless even on a legacy Windows pipe code page.
+    sys.stdout.write(json.dumps(value, ensure_ascii=True, separators=(",", ":"), default=str) + "\n")
     sys.stdout.flush()
 
 def text_of(block):
@@ -128,7 +129,7 @@ async def main():
         payload = sys.argv[1] if len(sys.argv) > 1 else "-"
         # A "-" payload means the request arrived over piped stdin, which
         # bypasses the Windows CreateProcessW and .cmd argument limits.
-        request = json.loads(sys.stdin.read() if payload == "-" else payload)
+        request = json.loads(sys.stdin.buffer.read() if payload == "-" else payload)
         target = request.get("target", {})
         system_parts = [text_of(block) for block in request.get("static_system_blocks", [])]
         tools = request.get("tools", [])
@@ -226,6 +227,19 @@ impl CliKind {
             ],
         }
     }
+
+    fn launch_arguments(self, prompt: Option<&str>) -> Vec<String> {
+        let mut args = match (self, prompt) {
+            (Self::Antigravity | Self::Claude, None) => {
+                vec!["-p".into(), "--output-format".into(), "stream-json".into()]
+            }
+            _ => self.arguments(prompt.unwrap_or("-").to_owned()),
+        };
+        if self == Self::Claude {
+            args.push("--verbose".into());
+        }
+        args
+    }
 }
 
 /// Configurable bridge to the user's already-authenticated official CLIs.
@@ -238,8 +252,7 @@ pub struct CliBridge {
     max_line_bytes: usize,
     python_interpreter: Option<PathBuf>,
     python_path: Option<PathBuf>,
-    sdk_request_limit: usize,
-    sdk_script_override: Option<String>,
+    sdk_request_limit: Option<usize>,
     line_idle_timeout: Duration,
 }
 
@@ -253,8 +266,7 @@ impl Default for CliBridge {
             max_line_bytes: 16 * 1024 * 1024,
             python_interpreter: None,
             python_path: None,
-            sdk_request_limit: DEFAULT_SDK_REQUEST_LIMIT,
-            sdk_script_override: None,
+            sdk_request_limit: None,
             line_idle_timeout: DEFAULT_LINE_IDLE_TIMEOUT,
         }
     }
@@ -307,9 +319,10 @@ impl CliBridge {
         self
     }
 
-    /// Set the serialized request cap, clamped to a portable process-argument limit.
+    /// Impose a hard SDK request cap, clamped to the portable argv limit. Without
+    /// an explicit cap, requests above the argv limit travel over stdin instead.
     pub fn with_sdk_request_limit(mut self, bytes: usize) -> Self {
-        self.sdk_request_limit = bytes.clamp(1, DEFAULT_SDK_REQUEST_LIMIT);
+        self.sdk_request_limit = Some(bytes.clamp(1, DEFAULT_SDK_REQUEST_LIMIT));
         self
     }
 
@@ -320,8 +333,11 @@ impl CliBridge {
     }
 
     /// Build the child command plus any payload that must be delivered over
-    /// piped stdin (`Some(payload)` means argv carries `-` placeholders).
-    fn command(&self, req: &ModelInvocationRequest) -> Result<(Command, Option<String>), AthenaError> {
+    /// piped stdin (Codex and the SDK use `-`; Claude and agy omit the prompt).
+    fn command(
+        &self,
+        mut req: ModelInvocationRequest,
+    ) -> Result<(Command, Option<String>), AthenaError> {
         let kind = self
             .kind
             .or_else(|| req.target.base_url.as_deref().and_then(CliKind::parse))
@@ -329,93 +345,51 @@ impl CliBridge {
             .ok_or_else(|| {
                 AthenaError::Config(format!(
                     "unknown CLI provider {}; configure agy, claude, or codex",
-                    req.target.provider_id
+                    redact_secrets(&req.target.provider_id)
                 ))
             })?;
-        // Never leak credential-bearing custom headers into the child's argv.
-        let mut sanitized = req.clone();
-        sanitized.target.custom_headers.clear();
-        let (executable, arguments, stdin_payload) = if kind == CliKind::AntigravitySdk {
-            let serialized = serde_json::to_vec(&sanitized)?;
-            let character_count = String::from_utf8_lossy(&serialized).encode_utf16().count();
-            let script = self
-                .sdk_script_override
-                .as_deref()
-                .unwrap_or(ANTIGRAVITY_SDK_SCRIPT);
+        // Never put HTTP headers into a subprocess payload (argv *or* stdin).
+        req.target.custom_headers.clear();
+        let (executable, payload, pipe) = if kind == CliKind::AntigravitySdk {
+            let payload = serde_json::to_string(&req)?;
+            let units = payload.encode_utf16().count();
+            if let Some(limit) = self.sdk_request_limit {
+                if units > limit {
+                    return Err(AthenaError::Config(format!(
+                        "serialized Antigravity SDK request exceeds the {limit}-character process argument limit"
+                    )));
+                }
+            }
             let executable = self
                 .python_interpreter
                 .clone()
                 .or_else(|| self.executables.get(&kind).cloned())
-                .unwrap_or_else(|| PathBuf::from("python"));
-            if character_count > DEFAULT_SDK_REQUEST_LIMIT {
-                // Oversized requests ride stdin; the script reads "-" from argv.
-                let serialized = String::from_utf8(serialized).map_err(|error| {
-                    AthenaError::Config(format!("request JSON was not UTF-8: {error}"))
-                })?;
-                (
-                    executable,
-                    vec!["-u".into(), "-c".into(), script.into(), "-".into()],
-                    Some(serialized),
-                )
-            } else if character_count > self.sdk_request_limit {
-                return Err(AthenaError::Config(format!(
-                    "serialized Antigravity SDK request exceeds the {}-character process argument limit",
-                    self.sdk_request_limit
-                )));
-            } else {
-                let serialized = String::from_utf8(serialized).map_err(|error| {
-                    AthenaError::Config(format!("request JSON was not UTF-8: {error}"))
-                })?;
-                (
-                    executable,
-                    vec!["-u".into(), "-c".into(), script.into(), serialized],
-                    None,
-                )
-            }
+                .unwrap_or_else(|| PathBuf::from(kind.executable()));
+            // Also count UTF-8 bytes: a non-ASCII request may exceed the argv
+            // budget even when it contains relatively few UTF-16 units.
+            let pipe = payload.len() > DEFAULT_SDK_REQUEST_LIMIT;
+            (executable, payload, pipe)
         } else {
             let prompt = serde_json::to_string(&json!({
-                "system": sanitized.static_system_blocks,
-                "tools": sanitized.tools,
-                "conversation": sanitized.turns,
+                "system": req.static_system_blocks,
+                "tools": req.tools,
+                "conversation": req.turns,
             }))?;
             let executable = self
                 .executables
                 .get(&kind)
                 .cloned()
                 .unwrap_or_else(|| PathBuf::from(kind.executable()));
-            if prompt.encode_utf16().count() > STDIN_PROMPT_THRESHOLD_UTF16 {
-                // claude/agy read the prompt from stdin when `-p` has no
-                // value; codex reads a literal `-` prompt from stdin.
-                let arguments = match kind {
-                    CliKind::Codex => vec!["exec".into(), "--json".into(), "-".into()],
-                    CliKind::Claude | CliKind::Antigravity => vec![
-                        "-p".into(),
-                        "--output-format".into(),
-                        "stream-json".into(),
-                        "--verbose".into(),
-                    ],
-                    CliKind::AntigravitySdk => unreachable!("handled above"),
-                };
-                (executable, arguments, Some(prompt))
-            } else {
-                let mut arguments = kind.arguments(prompt);
-                // `claude -p --output-format stream-json` requires --verbose
-                // when talking to the real CLI in non-interactive mode.
-                if kind == CliKind::Claude {
-                    arguments.push("--verbose".into());
-                }
-                (executable, arguments, None)
-            }
+            let pipe = prompt.encode_utf16().count() > STDIN_PROMPT_THRESHOLD_UTF16;
+            (executable, prompt, pipe)
         };
+        let arguments = kind.launch_arguments((!pipe).then_some(payload.as_str()));
+        let stdin_payload = pipe.then_some(payload);
         #[cfg(windows)]
-        if kind == CliKind::AntigravitySdk && stdin_payload.is_none() {
-            validate_windows_command_line(executable.as_os_str(), &arguments)?;
-        }
+        validate_windows_command_line(executable.as_os_str(), &arguments)?;
         let mut command = Command::new(executable);
         command.args(arguments);
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         if stdin_payload.is_some() {
             command.stdin(Stdio::piped());
         } else {
@@ -439,7 +413,7 @@ impl ProviderAdapter for CliBridge {
 
     async fn stream(&self, req: ModelInvocationRequest) -> Result<DeltaStream, AthenaError> {
         let provider = req.target.provider_id.clone();
-        let (mut command, stdin_payload) = self.command(&req)?;
+        let (mut command, stdin_payload) = self.command(req)?;
         let mut child = command.spawn().map_err(|error| {
             provider_error(
                 &provider,
@@ -454,19 +428,24 @@ impl ProviderAdapter for CliBridge {
             .stderr
             .take()
             .ok_or_else(|| provider_error(&provider, "missing stderr"))?;
-        if let Some(payload) = stdin_payload {
-            if let Some(mut stdin) = child.stdin.take() {
-                // Deliver off the hot path so an unread pipe can never stall
-                // the stream; a killed child simply fails the write.
-                tokio::spawn(async move {
-                    use tokio::io::AsyncWriteExt;
-                    let _written = stdin.write_all(payload.as_bytes()).await;
-                    let _flush = stdin.flush().await;
-                });
-            }
-        }
+        let stdin_write = if let Some(payload) = stdin_payload {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| provider_error(&provider, "missing stdin"))?;
+            // Read stdout and stderr concurrently with delivery: any of the three
+            // pipes can be smaller than a request. Dropping stdin supplies EOF.
+            Some(tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                stdin.write_all(payload.as_bytes()).await?;
+                stdin.shutdown().await
+            }))
+        } else {
+            None
+        };
         let state = CliStreamState {
             child,
+            stdin_write,
             stdout: BufReader::new(stdout),
             stderr: StderrDrain::new(stderr, self.stderr_limit),
             parser: CliJsonlParser::new(),
@@ -490,17 +469,18 @@ impl ProviderAdapter for CliBridge {
     }
 }
 
-fn provider_error(provider: &str, message: impl Into<String>) -> AthenaError {
+fn provider_error(provider: &str, message: impl AsRef<str>) -> AthenaError {
     AthenaError::Provider {
-        provider: provider.to_owned(),
+        provider: redact_secrets(provider),
         status: None,
         retry_after_secs: None,
-        message: message.into(),
+        message: redact_secrets(message.as_ref()),
     }
 }
 
 struct CliStreamState {
     child: Child,
+    stdin_write: Option<JoinHandle<std::io::Result<()>>>,
     stdout: BufReader<ChildStdout>,
     stderr: StderrDrain,
     parser: CliJsonlParser,
@@ -512,7 +492,51 @@ struct CliStreamState {
     line_idle_timeout: Duration,
 }
 
+impl Drop for CliStreamState {
+    fn drop(&mut self) {
+        if let Some(writer) = &self.stdin_write {
+            writer.abort();
+        }
+    }
+}
+
 impl CliStreamState {
+    async fn terminate(&mut self) {
+        if let Some(writer) = &self.stdin_write {
+            writer.abort();
+        }
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(self.post_eof_timeout, self.child.wait()).await;
+        self.stderr.task.abort();
+    }
+
+    async fn finish_stdin(&mut self) -> Result<(), AthenaError> {
+        if let Some(writer) = &mut self.stdin_write {
+            match tokio::time::timeout(self.post_eof_timeout, &mut *writer).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => {
+                    return Err(provider_error(
+                        &self.provider,
+                        format!("CLI stdin write failed: {error}"),
+                    ))
+                }
+                Ok(Err(error)) => {
+                    return Err(provider_error(
+                        &self.provider,
+                        format!("CLI stdin writer failed: {error}"),
+                    ))
+                }
+                Err(_) => {
+                    writer.abort();
+                    return Err(provider_error(
+                        &self.provider,
+                        "CLI stdin delivery timed out",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     async fn next(&mut self) -> Option<Result<StreamDelta, AthenaError>> {
         loop {
             if let Some(delta) = self.pending.pop_front() {
@@ -521,16 +545,15 @@ impl CliStreamState {
             if self.done {
                 return None;
             }
-            let read =
-                tokio::time::timeout(
-                    self.line_idle_timeout,
-                    read_bounded_line(&mut self.stdout, self.max_line_bytes),
-                )
-                .await;
+            let read = tokio::time::timeout(
+                self.line_idle_timeout,
+                read_bounded_line(&mut self.stdout, self.max_line_bytes),
+            )
+            .await;
             match read {
                 Err(_elapsed) => {
                     self.done = true;
-                    let _ = self.child.start_kill();
+                    self.terminate().await;
                     return Some(Err(provider_error(
                         &self.provider,
                         format!(
@@ -543,13 +566,13 @@ impl CliStreamState {
                     Ok(deltas) => self.pending.extend(deltas),
                     Err(error) => {
                         self.done = true;
-                        let _ = self.child.start_kill();
+                        self.terminate().await;
                         return Some(Err(error));
                     }
                 },
                 Ok(Err(error)) => {
                     self.done = true;
-                    let _ = self.child.start_kill();
+                    self.terminate().await;
                     return Some(Err(provider_error(&self.provider, error.to_string())));
                 }
                 Ok(Ok(None)) => {
@@ -562,10 +585,7 @@ impl CliStreamState {
                             return Some(Err(provider_error(&self.provider, error.to_string())));
                         }
                         Err(_) => {
-                            let _ = self.child.start_kill();
-                            let _ = tokio::time::timeout(self.post_eof_timeout, self.child.wait())
-                                .await;
-                            self.stderr.finish(self.post_eof_timeout).await;
+                            self.terminate().await;
                             return Some(Err(provider_error(
                                 &self.provider,
                                 "CLI did not exit within the configured timeout after stdout EOF",
@@ -578,6 +598,9 @@ impl CliStreamState {
                             &self.provider,
                             format!("CLI exited with {status}: {}", self.stderr.diagnostics()),
                         )));
+                    }
+                    if let Err(error) = self.finish_stdin().await {
+                        return Some(Err(error));
                     }
                     match self.parser.finish() {
                         Ok(deltas) => self.pending.extend(deltas),
@@ -624,12 +647,55 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 
 struct StderrDrain {
     task: JoinHandle<()>,
-    tail: Arc<Mutex<VecDeque<u8>>>,
+    tail: Arc<Mutex<StderrTail>>,
+}
+
+#[derive(Default)]
+struct StderrTail {
+    bytes: VecDeque<u8>,
+    // Once a credential prefix has rolled out of the retained window, its
+    // suffix is indistinguishable from harmless text. Hide that partial line.
+    hide_first_line: bool,
+}
+
+impl StderrTail {
+    fn push(&mut self, byte: u8, maximum: usize) {
+        if maximum == 0 {
+            return;
+        }
+        if self.bytes.len() == maximum {
+            match self.bytes[0].to_ascii_lowercase() {
+                b'\n' => self.hide_first_line = false,
+                b's' | b'b' | b'a' if !self.hide_first_line => {
+                    self.hide_first_line =
+                        [b"sk-".as_slice(), b"bearer", b"ant-api"]
+                            .iter()
+                            .any(|prefix| {
+                                self.bytes
+                                    .iter()
+                                    .zip(prefix.iter())
+                                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                            });
+                }
+                _ => {}
+            }
+            self.bytes.pop_front();
+        }
+        self.bytes.push_back(byte);
+    }
+
+    fn diagnostics(&self) -> String {
+        let mut bytes = self.bytes.iter().copied();
+        if self.hide_first_line {
+            bytes.by_ref().find(|byte| *byte == b'\n');
+        }
+        redact_secrets(&String::from_utf8_lossy(&bytes.collect::<Vec<_>>()))
+    }
 }
 
 impl StderrDrain {
     fn new<R: AsyncRead + Unpin + Send + 'static>(mut reader: R, maximum: usize) -> Self {
-        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let tail = Arc::new(Mutex::new(StderrTail::default()));
         let output = Arc::clone(&tail);
         let task = tokio::spawn(async move {
             let mut chunk = [0_u8; 8192];
@@ -641,12 +707,7 @@ impl StderrDrain {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for byte in &chunk[..count] {
-                    if maximum > 0 {
-                        if tail.len() == maximum {
-                            tail.pop_front();
-                        }
-                        tail.push_back(*byte);
-                    }
+                    tail.push(*byte, maximum);
                 }
             }
         });
@@ -660,28 +721,21 @@ impl StderrDrain {
     }
 
     fn diagnostics(&self) -> String {
-        let bytes: Vec<_> = self
-            .tail
+        self.tail
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .copied()
-            .collect();
-        redact_secrets(&String::from_utf8_lossy(&bytes))
+            .diagnostics()
     }
 }
 
 /// Credential-shaped substrings never reach operator-visible diagnostics.
 fn redact_secrets(text: &str) -> String {
-    static SK_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static BEARER_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let sk = SK_PATTERN
-        .get_or_init(|| regex::Regex::new(r"sk-[A-Za-z0-9_-]{4,}").expect("redaction pattern"));
-    let bearer = BEARER_PATTERN.get_or_init(|| {
-        regex::Regex::new(r"(?i)bearer[ \t]+[A-Za-z0-9._~+/=-]+").expect("redaction pattern")
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        regex::Regex::new(r"(?i)bearer[ 	]+[a-z0-9._~+/=-]+|(?:sk-|ant-api)[a-z0-9_-]+")
+            .expect("redaction pattern")
     });
-    let redacted = sk.replace_all(text, "sk-[REDACTED]");
-    bearer.replace_all(&redacted, "Bearer [REDACTED]").into_owned()
+    pattern.replace_all(text, "[REDACTED]").into_owned()
 }
 
 impl Drop for StderrDrain {
@@ -711,7 +765,6 @@ pub struct CliJsonlParser {
     streamed_thinking: String,
     completed_items: HashSet<String>,
     emitted_meta: bool,
-    emitted_usage: bool,
     input_tokens: u64,
     output_tokens: u64,
     cached_input_tokens: u64,
@@ -817,10 +870,7 @@ impl CliJsonlParser {
                             )
                         })?;
                         let fragment = delta["partial_json"].as_str().unwrap_or_default();
-                        if tool
-                            .arguments
-                            .len()
-                            .saturating_add(fragment.len())
+                        if tool.arguments.len().saturating_add(fragment.len())
                             > MAX_TOOL_ARGUMENT_BYTES
                         {
                             return Err(AthenaError::Protocol(
@@ -907,10 +957,12 @@ impl CliJsonlParser {
                 if let Some(text) = event["result"].as_str() {
                     self.text(text, true, &mut output);
                 }
-                if let Some(usage) = event.get("usage") {
-                    if !self.emitted_usage {
-                        self.usage(usage, &mut output);
-                    }
+                let cost = event["total_cost_usd"].as_f64();
+                if let Some(cost) = cost {
+                    self.cost_usd = cost;
+                }
+                if cost.is_some() || event.get("usage").is_some() {
+                    self.usage(&event["usage"], &mut output);
                 }
                 if self.response_id.is_none() {
                     self.response_id = string_at(event, "session_id");
@@ -1081,7 +1133,6 @@ impl CliJsonlParser {
         // Emit only when the snapshot changes so repeated usage records
         // (message_start, message_delta, result, ...) are never triple-counted
         // by downstream telemetry.
-        self.emitted_usage = true;
         if let Some(tokens) = usage["input_tokens"].as_u64() {
             self.input_tokens = tokens;
         }
@@ -1196,10 +1247,9 @@ mod tests {
                 vec!["-p", &prompt, "--output-format", "stream-json"]
             );
         }
-        let (command, stdin_payload) =
-            CliBridge::new()
-                .command(&request("claude"))
-                .expect("command");
+        let (command, stdin_payload) = CliBridge::new()
+            .command(request("claude"))
+            .expect("command");
         assert!(stdin_payload.is_none());
         assert_eq!(command.as_std().get_program(), "claude");
         let args: Vec<_> = command.as_std().get_args().collect();
@@ -1214,10 +1264,11 @@ mod tests {
             assert_eq!(CliKind::parse(alias), Some(CliKind::AntigravitySdk));
         }
         let bridge = CliBridge::new().with_python_interpreter("python");
-        let (command, stdin_payload) =
-            bridge
-                .command(&request("agy-sdk"))
-                .expect("sdk command");
+        let mut req = request("agy-sdk");
+        req.target
+            .custom_headers
+            .insert("x-private".into(), "header-canary".into());
+        let (command, stdin_payload) = bridge.command(req).expect("sdk command");
         assert!(stdin_payload.is_none());
         assert_eq!(command.as_std().get_program(), "python");
         let args: Vec<_> = command.as_std().get_args().collect();
@@ -1227,8 +1278,31 @@ mod tests {
         let serialized: Value = serde_json::from_str(args[3].to_str().expect("json argument"))
             .expect("serialized request");
         assert_eq!(serialized["session_id"], "session");
+        assert_eq!(serialized["target"]["custom_headers"], json!({}));
+        assert!(!args[3].to_string_lossy().contains("header-canary"));
         let limited = CliBridge::new().with_sdk_request_limit(1);
-        assert!(limited.command(&request("agy-sdk")).is_err());
+        assert!(limited.command(request("agy-sdk")).is_err());
+        let mut large = request("agy-sdk");
+        large
+            .target
+            .custom_headers
+            .insert("x-private".into(), "header-canary".into());
+        large
+            .static_system_blocks
+            .push(athena_contract::ContentBlock::Text {
+                text: "z".repeat(48 * 1024),
+                cache_control: None,
+            });
+        assert!(CliBridge::new()
+            .with_sdk_request_limit(DEFAULT_SDK_REQUEST_LIMIT)
+            .command(large.clone())
+            .is_err());
+        let (command, payload) = bridge.command(large).expect("default SDK stdin fallback");
+        assert_eq!(command.as_std().get_args().last().unwrap(), "-");
+        let payload = payload.expect("piped SDK request");
+        assert!(!payload.contains("header-canary"));
+        let sanitized: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(sanitized["target"]["custom_headers"], json!({}));
     }
 
     #[test]
@@ -1246,6 +1320,90 @@ mod tests {
             windows_command_line_units("py".encode_utf16(), &[argument]),
             WINDOWS_COMMAND_LINE_LIMIT + 1
         );
+    }
+
+    // The fixture writes raw stdin to a sibling file and emits one JSONL record
+    // after EOF. No provider executable, authentication, network, or Python needed.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn large_cli_prompts_arrive_byte_for_byte_on_stdin() {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let fixture = {
+            let path = temp.path().join("fixture.cmd");
+            std::fs::write(&path, concat!(
+                "@echo off\r\nset \"SINK=%~dp0payload.json\"\r\n",
+                "powershell.exe -NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; ",
+                "$f=[IO.File]::Create($env:SINK); try { [Console]::OpenStandardInput().CopyTo($f) } finally { $f.Dispose() }\" || exit /b 1\r\n",
+                "echo {\"type\":\"text\",\"text\":\"received\"}\r\n",
+            )).unwrap();
+            path
+        };
+        #[cfg(unix)]
+        let fixture = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = temp.path().join("fixture");
+            std::fs::write(
+                &path,
+                r#"#!/bin/sh
+cat > "${0%/*}/payload.json" || exit 1
+printf '%s\n' '{"type":"text","text":"received"}'
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let text = "é\"\\ & $(not-executed)\n".repeat(4096);
+        for (kind, name, expected_args) in [
+            (
+                CliKind::Claude,
+                "claude",
+                vec!["-p", "--output-format", "stream-json", "--verbose"],
+            ),
+            (
+                CliKind::Antigravity,
+                "agy",
+                vec!["-p", "--output-format", "stream-json"],
+            ),
+            (CliKind::Codex, "codex", vec!["exec", "--json", "-"]),
+        ] {
+            let mut req = request(name);
+            req.target
+                .custom_headers
+                .insert("x-private".into(), "header-canary".into());
+            req.static_system_blocks
+                .push(athena_contract::ContentBlock::Text {
+                    text: text.clone(),
+                    cache_control: None,
+                });
+            let bridge = CliBridge::new()
+                .with_executable(kind, &fixture)
+                .with_line_idle_timeout(Duration::from_secs(10));
+            let (command, payload) = bridge.command(req.clone()).unwrap();
+            assert_eq!(
+                command
+                    .as_std()
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected_args
+            );
+            let payload = payload.expect("no prompt argument");
+            assert!(payload.len() > 40 * 1024 && !payload.contains("header-canary"));
+            let deltas =
+                futures::TryStreamExt::try_collect::<Vec<_>>(bridge.stream(req).await.unwrap())
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(deltas.as_slice(), [StreamDelta::TextDelta {delta}, StreamDelta::ResponseMeta { .. }] if delta == "received")
+            );
+            let received = std::fs::read(temp.path().join("payload.json")).unwrap();
+            assert!(received == payload.as_bytes(), "{name} stdin differed");
+            let json: Value = serde_json::from_slice(&received).unwrap();
+            assert_eq!(json["system"][0]["text"].as_str(), Some(text.as_str()));
+            std::fs::remove_file(temp.path().join("payload.json")).unwrap();
+        }
     }
 
     #[cfg(windows)]
@@ -1267,7 +1425,7 @@ mod tests {
         assert!(
             serde_json::to_string(&req).unwrap().encode_utf16().count() < DEFAULT_SDK_REQUEST_LIMIT
         );
-        match CliBridge::new().command(&req) {
+        match CliBridge::new().command(req) {
             Err(AthenaError::Config(message)) => {
                 assert!(message.contains("Windows command line"), "{message}");
             }
@@ -1302,7 +1460,7 @@ mod tests {
         std::fs::write(
             package.join("__init__.py"),
             r#"
-import json
+import json, sys
 from collections import UserDict
 from types import SimpleNamespace
 
@@ -1355,7 +1513,11 @@ class Agent:
         for line in prompt.splitlines():
             if line.startswith("{"):
                 assert line == json.dumps(json.loads(line), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        return Response()
+        response = Response()
+        if sys.argv[1] == "-":
+            assert prompt.endswith("SDK-pipe/" + "界é" * 12000 + "/end")
+            response.values = iter(["SDK stdin reçu"])
+        return response
 "#,
         )
         .expect("fake SDK fixture");
@@ -1406,7 +1568,7 @@ class Agent:
         let bridge = CliBridge::new()
             .with_python_interpreter(python)
             .with_python_path(temp.path());
-        let mut stream = bridge.stream(req).await.expect("spawn SDK bridge");
+        let mut stream = bridge.stream(req.clone()).await.expect("spawn SDK bridge");
         let mut deltas = Vec::new();
         while let Some(delta) = stream.next().await {
             deltas.push(delta.expect("SDK NDJSON event"));
@@ -1449,6 +1611,21 @@ class Agent:
             deltas.last(),
             Some(StreamDelta::ResponseMeta { .. })
         ));
+
+        req.turns[0]
+            .blocks
+            .push(athena_contract::ContentBlock::Text {
+                text: format!("SDK-pipe/{}/end", "界é".repeat(12_000)),
+                cache_control: None,
+            });
+        let deltas = futures::TryStreamExt::try_collect::<Vec<_>>(
+            bridge.stream(req).await.expect("spawn piped SDK"),
+        )
+        .await
+        .expect("piped SDK events");
+        assert!(deltas.contains(&StreamDelta::TextDelta {
+            delta: "SDK stdin reçu".into()
+        }));
     }
 
     #[test]
@@ -1572,6 +1749,71 @@ class Agent:
         );
     }
 
+    #[test]
+    fn repeated_usage_is_suppressed_but_changed_final_snapshots_survive() {
+        let mut parser = CliJsonlParser::new();
+        let first = parser.parse_line(r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":0,"cache_read_input_tokens":5}}}"#).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(parser
+            .parse_line(r#"{"type":"message_delta","usage":{"output_tokens":0}}"#)
+            .unwrap()
+            .is_empty());
+        let final_record = r#"{"type":"result","usage":{"output_tokens":7},"total_cost_usd":0.25}"#;
+        let deltas = parser.parse_line(final_record).unwrap();
+        assert!(deltas.contains(&StreamDelta::Usage {
+            input_tokens: 12,
+            output_tokens: 7,
+            cached_input_tokens: 5,
+            cost_usd: 0.25
+        }));
+        assert!(parser.parse_line(final_record).unwrap().is_empty());
+        assert!(parser.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn streamed_tool_arguments_accept_16_mib_and_reject_one_more_byte() {
+        let mut parser = CliJsonlParser::new();
+        parser.parse_line(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"large","name":"test"}}"#).unwrap();
+        let mut fragment = json!({"type":"content_block_delta", "index":0, "delta":{"type":"input_json_delta","partial_json":"a".repeat(1024 * 1024)}});
+        for _ in 0..16 {
+            assert!(parser.parse_event(&fragment).unwrap().is_empty());
+        }
+        fragment["delta"]["partial_json"] = json!("a");
+        assert!(
+            matches!(parser.parse_event(&fragment), Err(AthenaError::Protocol(message)) if message.contains("16 MiB"))
+        );
+        assert_eq!(parser.tools[&0].arguments.len(), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn jsonl_error_messages_redact_keys_and_bearer_tokens() {
+        for line in [
+            r#"{"type":"error","message":"denied sk-secret_abc"}"#,
+            r#"{"type":"turn.failed","error":{"message":"denied bEaReR opaque.secret_abc+/="}}"#,
+            r#"{"type":"result","is_error":true,"result":"denied ant-api-secret_abc"}"#,
+        ] {
+            let diagnostic = parse_cli_line(line).unwrap_err().to_string();
+            assert!(diagnostic.contains("denied [REDACTED]"));
+            assert!(!diagnostic.contains("secret_abc"));
+        }
+    }
+
+    #[test]
+    fn truncated_stderr_cannot_expose_an_unmarked_token_suffix() {
+        let diagnostic = b"Authorization: Bearer very-long-token-with-secret_suffix\nretry later";
+        for maximum in 1..=diagnostic.len() {
+            let mut tail = StderrTail::default();
+            for &byte in diagnostic {
+                tail.push(byte, maximum);
+            }
+            let text = tail.diagnostics();
+            assert!(!text.contains("suffix"), "maximum {maximum}: {text}");
+            if maximum >= 11 {
+                assert!(text.ends_with("retry later"));
+            }
+        }
+    }
+
     // This test is also a shell-free native child-process fixture. The parent consumes
     // libtest's preamble through the explicit marker; process::exit avoids its epilogue.
     #[test]
@@ -1588,7 +1830,9 @@ class Agent:
                 stderr
                     .write_all(&vec![b'x'; 128 * 1024])
                     .expect("large stderr");
-                stderr.write_all(b"fixture failure tail").expect("tail");
+                stderr
+                    .write_all(b"\nsk-secret_key Bearer secret_token fixture failure tail")
+                    .expect("tail");
                 stderr.flush().expect("stderr");
                 println!(r#"{{"type":"text","text":"partial"}}"#);
                 std::process::exit(7);
@@ -1665,6 +1909,7 @@ class Agent:
         .expect("fixture initialization timeout");
         CliStreamState {
             child,
+            stdin_write: None,
             stdout,
             stderr,
             parser: CliJsonlParser::new(),
@@ -1691,9 +1936,35 @@ class Agent:
             .await
             .expect("status")
             .expect_err("nonzero exit");
-        assert!(error.to_string().contains("fixture failure tail"));
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("fixture failure tail"));
+        assert_eq!(diagnostic.matches("[REDACTED]").count(), 2);
+        assert!(!diagnostic.contains("secret_key") && !diagnostic.contains("secret_token"));
         assert!(state.next().await.is_none());
-        assert!(state.stderr.tail.lock().expect("tail").len() <= 64);
+        assert!(state.stderr.tail.lock().expect("tail").bytes.len() <= 64);
+    }
+
+    #[tokio::test]
+    async fn silent_child_hits_line_idle_timeout_and_is_reaped() {
+        let mut state = native_fixture("silent", None).await;
+        state.line_idle_timeout = CliBridge::new()
+            .with_line_idle_timeout(Duration::from_millis(25))
+            .line_idle_timeout;
+        let error = tokio::time::timeout(Duration::from_secs(3), state.next())
+            .await
+            .expect("watchdog should fire before the silent child exits")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, AthenaError::Provider { message, .. } if message.contains("idle timeout"))
+        );
+        assert!(state.next().await.is_none());
+        assert!(!state
+            .child
+            .try_wait()
+            .unwrap()
+            .expect("timed-out child reaped")
+            .success());
     }
 
     #[tokio::test]

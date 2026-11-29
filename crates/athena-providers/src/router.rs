@@ -77,24 +77,45 @@ fn data_uri_payload_span(rest: &str) -> Option<(usize, usize)> {
 /// `<attachment ...>` tag. Handles both raw and JSON-escaped quotes so
 /// serialized blocks are recognized identically.
 fn attachment_payload_span(tag_text: &str) -> Option<(usize, usize)> {
-    let close = tag_text.find('>')?;
-    let attributes = &tag_text[..close];
-    for quote in [r#"""#, r#"\""#] {
-        let pattern = format!("data={quote}");
-        if let Some(rel) = attributes.find(&pattern) {
-            let value_start = rel + pattern.len();
-            if let Some(end_rel) = attributes[value_start..].find(quote) {
-                let run = attributes[value_start..value_start + end_rel]
-                    .bytes()
-                    .take_while(|byte| is_base64_byte(*byte))
-                    .count();
-                if run > 0 {
-                    return Some((value_start, value_start + run));
-                }
-            }
+    let rest = &tag_text[ATTACHMENT_TAG.len()..];
+    let end = rest.find(['<', '>'])?;
+    let attributes = &rest[..end];
+    if !rest[end..].starts_with('>') || !attributes.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if !attributes.ends_with('/') {
+        let (body, _) = rest[end + 1..].split_once("</attachment>")?;
+        if body.contains(ATTACHMENT_TAG) {
+            return None;
         }
     }
-    None
+    let (_, mime) = attachment_attribute(attributes, "media_type=")?;
+    if !mime
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+        || mime.len() == 6
+    {
+        return None;
+    }
+    let (at, data) = attachment_attribute(attributes, "data=")?;
+    if data.is_empty() || !data.bytes().all(is_base64_byte) {
+        return None;
+    }
+    let start = ATTACHMENT_TAG.len() + at;
+    Some((start, start + data.len()))
+}
+
+fn attachment_attribute<'a>(attributes: &'a str, key: &str) -> Option<(usize, &'a str)> {
+    let (at, _) = attributes
+        .match_indices(key)
+        .find(|(at, _)| attributes[..*at].ends_with(char::is_whitespace))?;
+    let after = &attributes[at + key.len()..];
+    let quote = ["\"", r#"\""#]
+        .into_iter()
+        .find(|quote| after.starts_with(*quote))?;
+    let value_start = at + key.len() + quote.len();
+    let (value, _) = attributes[value_start..].split_once(quote)?;
+    Some((value_start, value))
 }
 
 /// Byte ranges of every embedded image payload in `text`.
@@ -125,23 +146,6 @@ fn image_payload_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// Split out embedded base64 image payloads, returning `(image_count,
-/// residual_text)`. Works on both raw transcripts and JSON-serialized blocks.
-fn extract_vision_payloads(text: &str) -> (usize, String) {
-    let spans = image_payload_spans(text);
-    if spans.is_empty() {
-        return (0, text.to_owned());
-    }
-    let mut residual = String::with_capacity(text.len());
-    let mut copied = 0usize;
-    for (start, end) in &spans {
-        residual.push_str(&text[copied..*start]);
-        copied = *end;
-    }
-    residual.push_str(&text[copied..]);
-    (spans.len(), residual)
-}
-
 #[derive(Default)]
 struct SessionState {
     seen: HashSet<String>,
@@ -151,7 +155,7 @@ struct SessionState {
     /// Turn ids already delivered under the current anchor lineage. Lets a
     /// stateful Responses request slice to the post-anchor delta turns
     /// instead of replaying the entire transcript under `previous_response_id`.
-    sent: HashSet<String>,
+    sent: Vec<String>,
 }
 
 /// LRU-bounded session map shared by every router clone.
@@ -337,16 +341,15 @@ impl MultiProtocolRouter {
             WireProtocol::CliBridge => self.cli.stream(req).await,
         }
     }
-    fn pool_id(&self, req: &ModelInvocationRequest) -> String {
-        if self.vault.key_count(&req.target.provider_id) > 0 {
-            return req.target.provider_id.clone();
+    pub(crate) fn pool_id(target: &ModelTarget) -> &str {
+        if !target.provider_id.is_empty() {
+            return &target.provider_id;
         }
-        match req.target.wire_protocol {
+        match target.wire_protocol {
             WireProtocol::OpenaiResponses => "openai",
             WireProtocol::AnthropicMessages => "anthropic",
             _ => "custom",
         }
-        .into()
     }
     async fn dispatch_stream(
         &self,
@@ -361,8 +364,7 @@ impl MultiProtocolRouter {
         );
         let mut last_error = None;
         for target in targets {
-            let health_key: HealthKey =
-                (target.provider_id.clone(), target.model_id.clone());
+            let health_key: HealthKey = (target.provider_id.clone(), target.model_id.clone());
             // A tripped circuit costs zero timeout delay: skip straight to the
             // next cascade entry instead of waiting on a known-dead target.
             let admission = self.health.admit(&health_key);
@@ -384,7 +386,7 @@ impl MultiProtocolRouter {
             let candidate = self.normalize_for_target(&req, &target).await;
             // A fallback may have a much smaller context window than the
             // primary. Re-evaluate pressure against its own capabilities.
-            let candidate = match self.prepare(candidate).await {
+            let (candidate, sent) = match self.prepare(candidate).await {
                 Ok(candidate) => candidate,
                 Err(error) if retryable(&error) => {
                     last_error = Some(error);
@@ -396,7 +398,7 @@ impl MultiProtocolRouter {
                 .dispatch_stream_target(candidate, admission.probe, guard)
                 .await
             {
-                Ok((stream, sent)) => {
+                Ok(stream) => {
                     // The runtime will persist this stream's response id.
                     // Remember the actual provider, rather than the originally
                     // requested target, so a later primary request cannot send
@@ -409,7 +411,7 @@ impl MultiProtocolRouter {
                         target.wire_protocol,
                         target.base_url,
                     ));
-                    state.sent.extend(sent);
+                    state.sent = sent;
                     return Ok(stream);
                 }
                 Err(error) if retryable(&error) => last_error = Some(error),
@@ -437,10 +439,8 @@ impl MultiProtocolRouter {
         req: ModelInvocationRequest,
         mut probe: bool,
         mut guard: ProbeGuard,
-    ) -> Result<(DeltaStream, Vec<String>), AthenaError> {
-        let health_key: HealthKey =
-            (req.target.provider_id.clone(), req.target.model_id.clone());
-        let sent: Vec<String> = req.turns.iter().map(|turn| turn.id.clone()).collect();
+    ) -> Result<DeltaStream, AthenaError> {
+        let health_key: HealthKey = (req.target.provider_id.clone(), req.target.model_id.clone());
         if req.target.wire_protocol == WireProtocol::CliBridge {
             let started = Instant::now();
             let inner = match self.cli.stream(req).await {
@@ -452,90 +452,78 @@ impl MultiProtocolRouter {
                 InstrumentedStream::new(self.health.clone(), health_key, started, inner, probe);
             guard.defuse();
             return match stream.next().await {
-                Some(Ok(first)) => Ok((stream::iter([Ok(first)]).chain(stream).boxed(), sent)),
+                Some(Ok(first)) => Ok(stream::iter([Ok(first)]).chain(stream).boxed()),
                 Some(Err(error)) => Err(error),
-                None => Ok((stream.boxed(), sent)),
+                None => Ok(stream.boxed()),
             };
         }
-        let provider = self.pool_id(&req);
+        let provider = Self::pool_id(&req.target);
         let mut excluded = HashSet::new();
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
             // A circuit tripped mid-dispatch must not keep burning retries
             // against an open target; cascade onward immediately instead.
-            if attempt > 0 && !self.health.admit(&health_key).allowed {
-                break;
+            if attempt > 0 && !probe {
+                let admission = self.health.admit(&health_key);
+                if !admission.allowed {
+                    break;
+                }
+                probe = admission.probe;
+                guard = ProbeGuard::arm(&self.health, &health_key, probe);
             }
-            let lease = match self.vault.acquire_excluding(&provider, &excluded) {
+            let lease = match self.vault.acquire_excluding(provider, &excluded) {
                 Ok(lease) => lease,
                 Err(error) => return Err(last_error.unwrap_or(error)),
             };
             let started = Instant::now();
-            match self
-                .invoke_stream(req.clone(), lease.as_ref().map(|key| key.secret()))
+            let error = match self
+                .invoke_stream(req.clone(), lease.as_ref().map(|k| k.secret()))
                 .await
             {
-                Ok(inner) => {
-                    let mut stream = InstrumentedStream::new(
-                        self.health.clone(),
-                        health_key.clone(),
-                        started,
-                        inner,
-                        probe,
-                    );
-                    probe = false;
-                    // The stream now owns probe completion.
+                Ok(mut inner) => match inner.next().await {
+                    None => return Ok(stream::empty().boxed()),
+                    Some(Err(error)) => error,
+                    Some(Ok(first)) => {
+                        let inner = stream::once(async { Ok(first) }).chain(inner).boxed();
+                        let mut stream = InstrumentedStream::new(
+                            self.health.clone(),
+                            health_key,
+                            started,
+                            inner,
+                            probe,
+                        );
+                        guard.defuse();
+                        // Record the successful contact before handing off the stream.
+                        let first = stream.next().await;
+                        return Ok(stream::iter(first).chain(stream).boxed());
+                    }
+                },
+                Err(error) => error,
+            };
+            // HTTP failures and SSE errors before the first delta have the
+            // same retry policy. Only an exhausted 429 counts against the target.
+            let (status, delay) = error_status(&error);
+            if let Some(key) = &lease {
+                self.vault.report_status(provider, key, status, delay);
+                if matches!(status, 401 | 403 | 429) {
+                    excluded.insert(key.index);
+                }
+            }
+            let exhausted = matches!(status, 401 | 403 | 429)
+                && !self.vault.has_healthy_untried(provider, &excluded);
+            if status != 429 || exhausted {
+                self.health.record_failure(&health_key, &error);
+                if crate::health::breaker_failure(&error) {
                     guard.defuse();
-                    match stream.next().await {
-                        Some(Ok(first)) => {
-                            return Ok((stream::iter([Ok(first)]).chain(stream).boxed(), sent));
-                        }
-                        None => return Ok((stream.boxed(), sent)),
-                        Some(Err(error)) => {
-                            // Stream-phase outcomes were already recorded by
-                            // the instrumented wrapper.
-                            if !retryable(&error) {
-                                return Err(error);
-                            }
-                            let (status, delay) = error_status(&error);
-                            if let Some(lease) = lease {
-                                self.vault.report_status(&provider, &lease, status, delay);
-                                if matches!(status, 401 | 403 | 429) {
-                                    excluded.insert(lease.index);
-                                }
-                            } else if matches!(status, 401 | 403 | 429) {
-                                return Err(error);
-                            }
-                            last_error = Some(error);
-                        }
-                    }
+                    probe = false;
                 }
-                Err(error) => {
-                    // Pre-stream failures (connect errors, HTTP status) are
-                    // the breaker's primary trip signal — unless this 429 is
-                    // only one key's cooldown and healthy un-tried keys
-                    // remain, in which case rotation alone should respond.
-                    let (status, delay) = error_status(&error);
-                    let rotating = status == 429 && self.vault.has_healthy_untried(&provider, &excluded);
-                    if !rotating {
-                        self.health.record_failure(&health_key, &error);
-                    }
-                    if !retryable(&error) {
-                        return Err(error);
-                    }
-                    if let Some(lease) = lease {
-                        self.vault.report_status(&provider, &lease, status, delay);
-                        if matches!(status, 401 | 403 | 429) {
-                            excluded.insert(lease.index);
-                        }
-                    } else if matches!(status, 401 | 403 | 429) {
-                        return Err(error);
-                    }
-                    last_error = Some(error);
-                    if attempt + 1 < self.max_attempts {
-                        tokio::time::sleep(jittered_backoff(25, attempt)).await;
-                    }
-                }
+            }
+            if !retryable(&error) || exhausted {
+                return Err(error);
+            }
+            last_error = Some(error);
+            if attempt + 1 < self.max_attempts {
+                tokio::time::sleep(jittered_backoff(25, attempt)).await;
             }
         }
         Err(last_error
@@ -587,11 +575,11 @@ impl MultiProtocolRouter {
         ) {
             return self.summarize(req).await;
         }
-        let provider = self.pool_id(&req);
+        let provider = Self::pool_id(&req.target);
         let mut excluded = HashSet::new();
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
-            let lease = match self.vault.acquire_excluding(&provider, &excluded) {
+            let lease = match self.vault.acquire_excluding(provider, &excluded) {
                 Ok(key) => key,
                 Err(error) => {
                     if last_error
@@ -599,11 +587,8 @@ impl MultiProtocolRouter {
                         .is_some_and(|e| matches!(error_status(e).0, 500..=599))
                     {
                         excluded.clear();
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            50 * (attempt as u64 + 1),
-                        ))
-                        .await;
-                        self.vault.acquire_excluding(&provider, &excluded)?
+                        tokio::time::sleep(jittered_backoff(50, attempt)).await;
+                        self.vault.acquire_excluding(provider, &excluded)?
                     } else {
                         return Err(last_error.unwrap_or(error));
                     }
@@ -624,16 +609,13 @@ impl MultiProtocolRouter {
                     }
                     if let Some(lease) = lease {
                         let (status, delay) = error_status(&error);
-                        self.vault.report_status(&provider, &lease, status, delay);
+                        self.vault.report_status(provider, &lease, status, delay);
                         excluded.insert(lease.index);
                     } else {
                         if matches!(error_status(&error).0, 401 | 403 | 429) {
                             return Err(error);
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            50 * (attempt as u64 + 1),
-                        ))
-                        .await;
+                        tokio::time::sleep(jittered_backoff(50, attempt)).await;
                     }
                     last_error = Some(error);
                 }
@@ -660,7 +642,7 @@ impl MultiProtocolRouter {
         // The compaction dispatcher owns fallback and origin tracking.
         // Re-entering the generation cascade here would lose that origin and
         // recursively apply pressure compaction to the summary request.
-        let (mut stream, _) = self
+        let mut stream = self
             .dispatch_stream_target(req, false, ProbeGuard::idle())
             .await?;
         let mut payload = String::new();
@@ -686,15 +668,10 @@ impl MultiProtocolRouter {
     async fn prepare(
         &self,
         mut req: ModelInvocationRequest,
-    ) -> Result<ModelInvocationRequest, AthenaError> {
+    ) -> Result<(ModelInvocationRequest, Vec<String>), AthenaError> {
         let session = self.session(&req.session_id);
         let mut state = session.lock().await;
         let target = TargetKey::from_request(&req);
-        let anchor_lineage = state
-            .last_target
-            .as_ref()
-            .map(|previous| previous == &target)
-            .unwrap_or(false);
         if state
             .last_target
             .as_ref()
@@ -702,7 +679,6 @@ impl MultiProtocolRouter {
         {
             req.previous_response_id = None;
         }
-        state.last_target = Some(target.clone());
         for turn in &req.turns {
             if state.seen.insert(turn.id.clone()) {
                 state.since_compaction += 1;
@@ -739,12 +715,16 @@ impl MultiProtocolRouter {
                 } else {
                     self.dispatch_compact_with_origin(compact_req).await?
                 };
-                let mut state = session.lock().await;
+                state = session.lock().await;
                 // Only the requested eligible turns may be retired by a provider.
                 let replaced: HashSet<_> = result
                     .replaced_turn_ids
                     .into_iter()
                     .filter(|id| candidates.contains(id))
+                    .collect();
+                let replaced: HashSet<_> = expand_tool_pairs(&req.turns, &replaced)
+                    .intersection(&candidates)
+                    .cloned()
                     .collect();
                 if !replaced.is_empty() {
                     let summary = ConversationTurn {
@@ -785,37 +765,27 @@ impl MultiProtocolRouter {
                 }
             }
         }
-        // A stateful Responses anchor must never replay over the entire
-        // transcript. When this target already received the earlier turns,
-        // slice to the post-anchor delta; a pure re-send drops the stale
-        // anchor and falls back to stateless replay instead.
-        if anchor_lineage
-            && req.store
-            && req.previous_response_id.is_some()
-            && req.target.wire_protocol == WireProtocol::OpenaiResponses
-            && !req.turns.is_empty()
-        {
-            let state = session.lock().await;
-            if !state.sent.is_empty() {
-                let all_seen = req
-                    .turns
-                    .iter()
-                    .all(|turn| state.sent.contains(&turn.id));
-                if all_seen {
-                    req.previous_response_id = None;
+        let mut sent = Vec::new();
+        if req.store && req.target.wire_protocol == WireProtocol::OpenaiResponses {
+            sent.extend(req.turns.iter().map(|turn| turn.id.clone()));
+            if req.previous_response_id.is_some() && !state.sent.is_empty() && !sent.is_empty() {
+                if sent.starts_with(&state.sent) && sent.len() > state.sent.len() {
+                    req.turns.drain(..state.sent.len());
                 } else {
-                    let unseen: Vec<ConversationTurn> = req
-                        .turns
-                        .iter()
-                        .filter(|turn| !state.sent.contains(&turn.id))
-                        .cloned()
-                        .collect();
-                    if unseen.len() < req.turns.len() {
-                        req.turns = unseen;
+                    let prior: HashSet<_> = state.sent.iter().collect();
+                    if sent.iter().any(|id| prior.contains(id)) {
+                        // Replay or fork: a divergent transcript cannot extend that anchor.
+                        req.previous_response_id = None;
+                    } else {
+                        // The caller already supplied only the post-anchor delta.
+                        let mut lineage = state.sent.clone();
+                        lineage.append(&mut sent);
+                        sent = lineage;
                     }
                 }
             }
         }
+        drop(state);
         if req.target.max_context_tokens > 0
             && estimate_request_tokens(&req) > req.target.max_context_tokens
         {
@@ -828,7 +798,7 @@ impl MultiProtocolRouter {
                 message: "estimated input still exceeds this target's context capacity after safe compaction".into(),
             });
         }
-        Ok(req)
+        Ok((req, sent))
     }
 }
 impl Default for MultiProtocolRouter {
@@ -876,44 +846,47 @@ impl MultiProtocolRouter {
             .chain(self.phase_overrides.iter().map(|(_, target)| target))
             .filter(|target| target.wire_protocol != WireProtocol::CliBridge)
             .collect();
+        let mut targets: Vec<_> = configured_targets.into_iter().cloned().collect();
+        for target in &mut targets {
+            if target.base_url.is_none() {
+                target.base_url =
+                    crate::transport::env_base_url(target.wire_protocol).or_else(|| {
+                        Some(
+                            match target.wire_protocol {
+                                WireProtocol::AnthropicMessages => "https://api.anthropic.com",
+                                _ => "https://api.openai.com",
+                            }
+                            .to_owned(),
+                        )
+                    });
+            }
+        }
         if let Some(base_url) = base_url {
-            let target = configured_targets.iter().copied().find(|target| {
+            let configured = targets.iter().find(|target| {
                 target.base_url.as_deref().is_some_and(|configured| {
                     crate::transport::endpoint(configured, "/v1/models")
                         == crate::transport::endpoint(base_url, "/v1/models")
                 })
             });
-            let mut target = target
-                .cloned()
-                .unwrap_or_else(|| discovery_target(base_url));
-            target.base_url = Some(base_url.to_owned());
-            return self.discover_target(&client, &target).await;
-        }
-        // Configured endpoint identities and credentials take precedence over
-        // generic local probes to the same URL.
-        let mut targets: Vec<_> = configured_targets.into_iter().cloned().collect();
-        for target in &mut targets {
-            if target.base_url.is_none() {
-                target.base_url = Some(
-                    match target.wire_protocol {
-                        WireProtocol::AnthropicMessages => "https://api.anthropic.com",
-                        _ => "https://api.openai.com",
-                    }
-                    .to_owned(),
-                );
+            if let Some(target) = configured {
+                return self.discover_target(&client, target, true).await;
             }
+            let (target, trusted) = discovery_probe(base_url);
+            return self.discover_target(&client, &target, trusted).await;
         }
+        let mut targets: Vec<_> = targets.into_iter().map(|target| (target, true)).collect();
         if let Some(urls) = &self.discovery_probe_urls {
-            targets.extend(urls.iter().map(|base| discovery_target(base)));
+            targets.extend(urls.iter().map(|base| discovery_probe(base)));
         } else {
             for variable in [
                 "CUSTOM_OPENAI_BASE_URL",
                 "OPENAI_BASE_URL",
+                "ANTHROPIC_BASE_URL",
                 "OLLAMA_BASE_URL",
             ] {
                 if let Ok(base) = std::env::var(variable) {
                     if !base.trim().is_empty() {
-                        targets.push(discovery_target(base.trim()));
+                        targets.push(discovery_probe(base.trim()));
                     }
                 }
             }
@@ -923,11 +896,11 @@ impl MultiProtocolRouter {
                 "http://127.0.0.1:1234/v1",
                 "http://127.0.0.1:30000/v1",
             ] {
-                targets.push(discovery_target(base));
+                targets.push(discovery_probe(base));
             }
         }
         let mut seen = HashSet::new();
-        targets.retain(|target| {
+        targets.retain(|(target, _)| {
             seen.insert(crate::transport::endpoint(
                 target.base_url.as_deref().expect("discovery endpoint"),
                 "/v1/models",
@@ -936,7 +909,7 @@ impl MultiProtocolRouter {
         let results = futures::future::join_all(
             targets
                 .iter()
-                .map(|target| self.discover_target(&client, target)),
+                .map(|(target, trusted)| self.discover_target(&client, target, *trusted)),
         )
         .await;
         let mut models = detect_cli_models(None);
@@ -956,17 +929,14 @@ impl MultiProtocolRouter {
         &self,
         client: &Client,
         target: &ModelTarget,
+        use_credentials: bool,
     ) -> Result<Vec<DiscoveredModel>, AthenaError> {
-        let provider = if self.vault.key_count(&target.provider_id) > 0 {
-            target.provider_id.as_str()
+        // Probing an unconfigured localhost port must never disclose a key.
+        let key = if use_credentials {
+            self.vault.acquire(Self::pool_id(target))?
         } else {
-            match target.wire_protocol {
-                WireProtocol::OpenaiResponses => "openai",
-                WireProtocol::AnthropicMessages => "anthropic",
-                _ => "custom",
-            }
+            None
         };
-        let key = self.vault.acquire(provider)?;
         let secret = key.as_ref().map(|key| key.secret());
         let mut headers = std::collections::BTreeMap::<String, String>::new();
         if target.wire_protocol == WireProtocol::AnthropicMessages {
@@ -998,20 +968,37 @@ impl MultiProtocolRouter {
     }
 }
 
-fn discovery_target(base: &str) -> ModelTarget {
+fn discovery_probe(base: &str) -> (ModelTarget, bool) {
     let mut target = ModelTarget::gpt_6_1_sol_default();
-    let host = reqwest::Url::parse(base)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned));
-    let (provider, protocol) = match host.as_deref() {
-        Some("api.openai.com") => ("openai", WireProtocol::OpenaiResponses),
-        Some("api.anthropic.com") => ("anthropic", WireProtocol::AnthropicMessages),
-        _ => ("custom", WireProtocol::OpenaiChatCompletions),
-    };
+    let catalog = crate::transport::endpoint(base, "/v1/models");
+    let known = [
+        (
+            "openai",
+            WireProtocol::OpenaiResponses,
+            Some("https://api.openai.com"),
+        ),
+        (
+            "anthropic",
+            WireProtocol::AnthropicMessages,
+            Some("https://api.anthropic.com"),
+        ),
+        ("custom", WireProtocol::OpenaiChatCompletions, None),
+    ]
+    .into_iter()
+    .find(|(_, protocol, default)| {
+        crate::transport::env_base_url(*protocol)
+            .as_deref()
+            .or(*default)
+            .is_some_and(|configured| {
+                crate::transport::endpoint(configured, "/v1/models") == catalog
+            })
+    });
+    let (provider, protocol, _) =
+        known.unwrap_or(("custom", WireProtocol::OpenaiChatCompletions, None));
     target.provider_id = provider.to_owned();
     target.wire_protocol = protocol;
     target.base_url = Some(base.to_owned());
-    target
+    (target, known.is_some())
 }
 
 fn detect_cli_models(base_url: Option<&str>) -> Vec<DiscoveredModel> {
@@ -1055,9 +1042,7 @@ fn expand_tool_pairs(turns: &[ConversationTurn], seeds: &HashSet<String>) -> Has
             .flat_map(|turn| turn.blocks.iter())
             .filter_map(|block| match block {
                 ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
-                ContentBlock::ToolResult {
-                    tool_call_id, ..
-                } => Some(tool_call_id.as_str()),
+                ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
                 _ => None,
             })
             .collect();
@@ -1068,9 +1053,9 @@ fn expand_tool_pairs(turns: &[ConversationTurn], seeds: &HashSet<String>) -> Has
             }
             let paired = turn.blocks.iter().any(|block| match block {
                 ContentBlock::ToolUse { id, .. } => touched_calls.contains(id.as_str()),
-                ContentBlock::ToolResult {
-                    tool_call_id, ..
-                } => touched_calls.contains(tool_call_id.as_str()),
+                ContentBlock::ToolResult { tool_call_id, .. } => {
+                    touched_calls.contains(tool_call_id.as_str())
+                }
                 _ => false,
             });
             if paired {
@@ -1121,7 +1106,15 @@ fn project_boundaries(
                 .iter()
                 .position(|t| replaced.contains(&t.id))
                 .unwrap_or(0);
-            req.turns.retain(|t| !replaced.contains(&t.id) || t.pinned);
+            let pins = req
+                .turns
+                .iter()
+                .filter(|turn| turn.pinned)
+                .map(|turn| turn.id.clone())
+                .collect();
+            let protected = expand_tool_pairs(&req.turns, &pins);
+            req.turns
+                .retain(|t| !replaced.contains(&t.id) || protected.contains(&t.id));
             if !summary_present {
                 req.turns
                     .insert(position.min(req.turns.len()), boundary.summary.clone());
@@ -1156,16 +1149,16 @@ fn retryable(error: &AthenaError) -> bool {
     matches!(error_status(error).0, 401 | 403 | 429 | 500..=599)
 }
 
-/// Exponential backoff with clock-derived jitter so simultaneous retriers
+/// Bounded-step backoff with clock-derived jitter so simultaneous retriers
 /// never synchronize their retry storms.
 fn jittered_backoff(base_ms: u64, attempt: usize) -> std::time::Duration {
-    let spread = base_ms * (attempt as u64 + 1);
+    let spread = base_ms.saturating_mul((attempt as u64).saturating_add(1));
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| u64::from(since.subsec_nanos()))
         .unwrap_or(0);
     let jitter = nanos ^ u64::from(u32::wrapping_mul(attempt as u32, 0x9E37_79B9));
-    std::time::Duration::from_millis(spread + jitter % (spread / 2 + 1))
+    std::time::Duration::from_millis(spread.saturating_add(jitter % (spread / 2 + 1)))
 }
 
 fn compaction_candidates(turns: &[ConversationTurn]) -> HashSet<String> {
@@ -1221,8 +1214,18 @@ fn estimate_request_tokens(req: &ModelInvocationRequest) -> usize {
         // Embedded base64 screenshots are billed as vision tokens, not as
         // megabytes of ASCII; counting the raw alphabet rejects legitimate
         // screenshot prompts with a false 503 capacity error.
-        let (images, residual) = extract_vision_payloads(text);
-        let mut total = images.saturating_mul(VISION_IMAGE_TOKENS);
+        let mut start = 0;
+        let mut tokens = 0usize;
+        for (payload, end) in image_payload_spans(text) {
+            tokens = tokens
+                .saturating_add(plain_tokens(&text[start..payload]))
+                .saturating_add(VISION_IMAGE_TOKENS);
+            start = end;
+        }
+        tokens.saturating_add(plain_tokens(&text[start..]))
+    }
+    fn plain_tokens(residual: &str) -> usize {
+        let mut total = 0usize;
         let mut word = 0usize;
         for character in residual.chars() {
             if character.is_ascii_alphanumeric() || character == '_' {
@@ -1432,6 +1435,159 @@ mod tests {
         assert!(!selected.contains("t1"));
         assert!(selected.contains("t2"));
         assert!(!selected.contains("t12"));
+    }
+
+    #[test]
+    fn native_boundary_projection_preserves_pinned_tool_transactions_transitively() {
+        let call = |id: &str| ContentBlock::ToolUse {
+            id: id.to_owned(),
+            name: "read".into(),
+            args: serde_json::json!({}),
+        };
+        let result = |id: &str| ContentBlock::ToolResult {
+            tool_call_id: id.to_owned(),
+            tool_name: "read".into(),
+            content: "ok".into(),
+            is_error: false,
+            cache_control: None,
+        };
+        let mut bridge = turn("bridge", result("a"));
+        bridge.blocks.push(call("b"));
+        let mut req = request(vec![
+            turn("call", call("a")),
+            bridge,
+            turn("result", result("b")),
+        ]);
+        let target = TargetKey::from_request(&req);
+        let boundary = Boundary {
+            originals: req.turns.clone(),
+            replaced: HashSet::from(["call".to_owned()]),
+            origin: target.clone(),
+            summary: text_turn("summary"),
+        };
+        let mut unpinned = req.clone();
+        project_boundaries(&mut unpinned, std::slice::from_ref(&boundary), &target);
+        assert_eq!(
+            unpinned.turns.as_slice(),
+            std::slice::from_ref(&boundary.summary)
+        );
+        req.turns[2].pinned = true;
+        project_boundaries(&mut req, &[boundary], &target);
+        assert_eq!(
+            req.turns.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["summary", "call", "bridge", "result"]
+        );
+    }
+
+    #[tokio::test]
+    async fn unconfigured_discovery_probe_does_not_send_the_custom_pool_key() {
+        let (listener, base) = local_listener();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let raw = read_request(&mut socket).await.to_ascii_lowercase();
+            assert!(!raw.contains("authorization:") && !raw.contains("catalog-secret"));
+            write_response(&mut socket, "200 OK", r#"{"data":[]}"#, "application/json").await;
+        });
+        let vault = Arc::new(AuthVault::new());
+        vault.register("custom", "catalog-secret");
+        let router = MultiProtocolRouter::with_vault(vault);
+        router.discover_models(Some(&base)).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stateful_responses_requests_slice_to_the_post_anchor_delta() {
+        let (listener, base) = local_listener();
+        let server = tokio::spawn(async move {
+            for (index, (previous, texts)) in [
+                (Some("external"), vec!["first", "second"]),
+                (Some("r1"), vec!["third"]),
+                (None, vec!["first", "second", "third"]),
+                (None, vec!["first", "fork"]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let raw = read_request(&mut socket).await;
+                let body: serde_json::Value =
+                    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["previous_response_id"].as_str(), previous);
+                let input = body["input"].as_array().unwrap();
+                assert_eq!(
+                    input
+                        .iter()
+                        .map(|item| item["content"][0]["text"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    texts
+                );
+                let event = serde_json::json!({"type":"response.completed","response":{"id":format!("r{}", index + 1),"status":"completed","output":[]}});
+                write_response(
+                    &mut socket,
+                    "200 OK",
+                    &format!("data: {event}\n\n"),
+                    "text/event-stream",
+                )
+                .await;
+            }
+        });
+        let router =
+            MultiProtocolRouter::with_vault(Arc::new(AuthVault::new())).with_max_attempts(1);
+        let mut req = request(Vec::new());
+        req.store = true;
+        req.target.base_url = Some(base);
+        for (anchor, ids) in [
+            ("external", vec!["first", "second"]),
+            ("r1", vec!["first", "second", "third"]),
+            ("r2", vec!["first", "second", "third"]),
+            ("r3", vec!["first", "fork"]),
+        ] {
+            req.previous_response_id = Some(anchor.to_owned());
+            req.turns = ids.into_iter().map(text_turn).collect();
+            let mut stream = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                router.stream(req.clone()),
+            )
+            .await
+            .expect("stateful prepare must not lock its own session twice")
+            .unwrap();
+            while let Some(delta) = stream.next().await {
+                delta.unwrap();
+            }
+        }
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn screenshot_payloads_fit_the_provider_vision_budget() {
+        let data = "A".repeat(1024 * 1024);
+        for text in [
+            format!("data:image/png;base64,{data}"),
+            format!(r#"<attachment media_type="image/png" data="{data}"/>"#),
+        ] {
+            let turn = turn(
+                "screen",
+                ContentBlock::Text {
+                    text,
+                    cache_control: None,
+                },
+            );
+            assert!((VISION_IMAGE_TOKENS..VISION_IMAGE_TOKENS * 2)
+                .contains(&estimate_request_tokens(&request(vec![turn]))));
+        }
+    }
+
+    #[test]
+    fn router_session_eviction_honors_recent_access() {
+        let mut cache = SessionCache::default();
+        for id in 0..MAX_SESSION_ENTRIES {
+            cache.entry(&id.to_string());
+        }
+        let first = cache.entry("0");
+        cache.entry("new");
+        assert_eq!(cache.map.len(), MAX_SESSION_ENTRIES);
+        assert!(!cache.map.contains_key("1"));
+        assert!(Arc::ptr_eq(&first, &cache.entry("0")));
     }
 
     #[tokio::test]

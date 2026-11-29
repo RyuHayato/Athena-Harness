@@ -153,6 +153,115 @@ fn result_content(request: &ModelInvocationRequest, turn_id: &str) -> String {
     }
 }
 
+fn pruned_after_read(old: Value, successor: &str, args: Value, failed: bool) -> bool {
+    let mut turns = vec![
+        blocks_turn(
+            "old-call",
+            vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "read_file".into(),
+                args: old,
+            }],
+        ),
+        blocks_turn("old-result", vec![read_result("c1", "x".repeat(3000))]),
+        blocks_turn(
+            "successor",
+            vec![ContentBlock::ToolUse {
+                id: "c2".into(),
+                name: successor.into(),
+                args,
+            }],
+        ),
+        blocks_turn(
+            "outcome",
+            vec![ContentBlock::ToolResult {
+                tool_call_id: "c2".into(),
+                tool_name: successor.into(),
+                content: "outcome".into(),
+                is_error: failed,
+                cache_control: None,
+            }],
+        ),
+    ];
+    for i in 0..athena_context::PRUNE_RECENT_TURN_WINDOW {
+        turns.push(turn(&format!("tail-{i}"), "recent"));
+    }
+    let stats = athena_context::prune_stale_tool_outputs(&mut turns);
+    let ContentBlock::ToolResult { content, .. } = &turns[1].blocks[0] else {
+        panic!("expected old result")
+    };
+    if stats.pruned_results == 0 {
+        assert_eq!(content, &"x".repeat(3000));
+        false
+    } else {
+        assert_eq!(stats.pruned_results, 1);
+        assert!(content.contains("superseded by newer turn successor;"));
+        true
+    }
+}
+
+#[test]
+fn failed_edits_and_reads_do_not_supersede_successful_observations() {
+    let path = json!({"path":"src/main.rs"});
+    for tool in ["str_replace", "read_file"] {
+        assert!(!pruned_after_read(path.clone(), tool, path.clone(), true));
+        assert!(pruned_after_read(path.clone(), tool, path.clone(), false));
+    }
+}
+
+#[test]
+fn ranged_reads_only_supersede_covered_observations() {
+    let full = json!({"path":"f"});
+    let lines = json!({"path":"f", "start_line":4, "end_line":8});
+    let offsets = json!({"path":"f", "offset":3, "limit":5});
+    for (old, new, pruned) in [
+        (full.clone(), lines.clone(), false),
+        (lines.clone(), full.clone(), true),
+        (lines.clone(), json!({"path":"f", "start_line":8}), false),
+        (lines.clone(), json!({"path":"f", "end_line":8}), true),
+        (offsets.clone(), lines, false),
+        (full, offsets.clone(), false),
+        (offsets.clone(), json!({"path":"f", "offset":100}), false),
+        (offsets, json!({"path":"f", "limit":8}), true),
+    ] {
+        assert_eq!(
+            pruned_after_read(old.clone(), "read_file", new.clone(), false),
+            pruned,
+            "{old} -> {new}"
+        );
+    }
+}
+
+#[test]
+fn only_real_patch_directives_supersede_normalized_paths() {
+    let patch = json!({"patch":"*** Begin Patch\n*** Update File: ./src/a\n@@\n *** Delete File: not-a-target\n*** Move to: src/b\n*** Add File: src/c\n+new\n*** Delete File: src/d\n*** End Patch"});
+    for path in [r".\src\a", "src/b", "src/c", "./src/d"] {
+        let old = json!({"file_path":path});
+        assert!(!pruned_after_read(
+            old.clone(),
+            "preview_patch",
+            patch.clone(),
+            false
+        ));
+        assert!(!pruned_after_read(
+            old.clone(),
+            "preview_diff",
+            patch.clone(),
+            false
+        ));
+        assert!(
+            pruned_after_read(old, "apply_patch", patch.clone(), false),
+            "{path}"
+        );
+    }
+    assert!(!pruned_after_read(
+        json!({"path":"not-a-target"}),
+        "apply_patch",
+        patch,
+        false
+    ));
+}
+
 #[test]
 fn high_pressure_assembly_prunes_superseded_reads_and_store_keeps_originals() {
     let engine = AthenaContextEngine::new();

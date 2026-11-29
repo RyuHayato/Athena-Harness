@@ -154,7 +154,9 @@ impl TargetHealth {
         self.last_error = Some(message.to_owned());
         if self.consecutive_failures >= policy.trip_threshold.max(1) {
             self.circuit = CircuitState::Open {
-                reopen_at: now + clamp_delta_ms(policy.open_duration_ms),
+                reopen_at: now
+                    .checked_add_signed(clamp_delta_ms(policy.open_duration_ms))
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC),
             };
         }
         self.push_outcome(policy, false);
@@ -478,6 +480,9 @@ impl Stream for InstrumentedStream {
     type Item = Result<StreamDelta, AthenaError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(delta))) => {
                 let now = Instant::now();
@@ -486,21 +491,28 @@ impl Stream for InstrumentedStream {
                     let ttft_ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
                     self.matrix.record_ttft(&self.key, ttft_ms);
                     self.matrix.record_success(&self.key);
+                    // Success resolves this slot. Dropping this stream later
+                    // must not release a probe admitted during another outage.
+                    self.probe = false;
                 }
                 self.deltas = self.deltas.saturating_add(1);
                 Poll::Ready(Some(Ok(delta)))
             }
             Poll::Ready(Some(Err(error))) => {
-                self.finalize();
                 if self.first_delta.is_none() {
-                    // A stream that dies before its first delta is a failed
-                    // request and counts toward the breaker.
+                    // A breaker failure resolves the probe under the matrix
+                    // lock; non-breaker errors merely note the error, and
+                    // finalize must still release the unresolved slot.
+                    if breaker_failure(&error) {
+                        self.probe = false;
+                    }
                     self.matrix.record_failure(&self.key, &error);
                 } else {
                     // Output was already delivered; the request stays a
                     // success and the failure is observability-only.
                     self.matrix.record_error_note(&self.key, &error);
                 }
+                self.finalize();
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
@@ -673,6 +685,31 @@ mod tests {
         assert_eq!(alpha_snapshot.total_requests, 0);
     }
 
+    #[test]
+    fn extreme_open_duration_saturates_without_panic() {
+        let health = matrix(1, u64::MAX);
+        let k = key("extreme");
+        health.record_failure(&k, &provider_error(None));
+        assert!(!health.admit(&k).allowed);
+        assert!(health.retry_in_secs(&k).unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_resolved_probe_does_not_release_a_later_probe() {
+        let health = Arc::new(matrix(1, 0));
+        let k = key("overlap");
+        health.record_failure(&k, &provider_error(None));
+        assert!(health.admit(&k).probe);
+        let inner = stream::iter([Ok(StreamDelta::TextDelta { delta: "ok".into() })]).boxed();
+        let mut old =
+            InstrumentedStream::new(health.clone(), k.clone(), Instant::now(), inner, true);
+        assert!(old.next().await.unwrap().is_ok());
+        health.record_failure(&k, &provider_error(None));
+        assert!(health.admit(&k).probe);
+        drop(old);
+        assert!(!health.admit(&k).allowed);
+    }
+
     #[tokio::test]
     async fn instrumented_stream_records_ttft_success_and_throughput() {
         let health = matrix(3, 1_000);
@@ -699,8 +736,13 @@ mod tests {
         assert_eq!(snapshot.total_requests, 1);
         let ttft = snapshot.rolling_ttft_ms.expect("ttft sample");
         assert!(ttft >= 0.0);
-        let throughput = snapshot.streaming_deltas_per_sec.expect("throughput sample");
-        assert!(throughput >= 3.0, "3 deltas should yield >= 3/sec, got {throughput}");
+        let throughput = snapshot
+            .streaming_deltas_per_sec
+            .expect("throughput sample");
+        assert!(
+            throughput >= 3.0,
+            "3 deltas should yield >= 3/sec, got {throughput}"
+        );
     }
 
     #[tokio::test]
@@ -734,8 +776,10 @@ mod tests {
     async fn pre_first_delta_stream_errors_trip_the_breaker() {
         let health = matrix(1, 1_000);
         let k = key("pre-first");
-        let inner = stream::iter(vec![Err::<StreamDelta, AthenaError>(provider_error(Some(503)))])
-            .boxed();
+        let inner = stream::iter(vec![Err::<StreamDelta, AthenaError>(provider_error(Some(
+            503,
+        )))])
+        .boxed();
         let mut stream = InstrumentedStream::new(
             Arc::new(health.clone()),
             k.clone(),

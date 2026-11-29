@@ -14,11 +14,12 @@ pub fn endpoint(base: &str, path: &str) -> String {
     }
 }
 
-/// Shared client defaults: bounded connect latency and long-lived keepalive
-/// so streaming connections survive proxies without per-request wall clocks.
+/// Shared client defaults: bounded connect/read-idle latency and keepalive,
+/// but no total request deadline for actively streaming responses.
 pub fn default_client() -> Client {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(crate::sse::CHUNK_IDLE_TIMEOUT)
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .expect("standard reqwest client configuration")
@@ -26,26 +27,35 @@ pub fn default_client() -> Client {
 
 /// Environment overrides (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`,
 /// `CUSTOM_OPENAI_BASE_URL`) apply only when the target has no explicit base.
-fn env_base_url(protocol: WireProtocol) -> Option<String> {
+pub(crate) fn env_base_url(protocol: WireProtocol) -> Option<String> {
     let variable = match protocol {
         WireProtocol::OpenaiResponses => "OPENAI_BASE_URL",
         WireProtocol::AnthropicMessages => "ANTHROPIC_BASE_URL",
         WireProtocol::OpenaiChatCompletions => "CUSTOM_OPENAI_BASE_URL",
         WireProtocol::CliBridge => return None,
     };
-    std::env::var(variable).ok().filter(|base| !base.trim().is_empty())
+    std::env::var(variable)
+        .ok()
+        .map(|base| base.trim().to_owned())
+        .filter(|base| !base.is_empty())
 }
 
 /// Accept both RFC 9110 HTTP dates and integer delay seconds.
 pub fn retry_after(value: &str) -> Option<u64> {
     value.trim().parse().ok().or_else(|| {
-        DateTime::parse_from_rfc2822(value.trim())
-            .ok()
-            .map(|date| (date.with_timezone(&Utc) - Utc::now()).num_seconds().max(0) as u64)
+        // An HTTP date denotes the earliest retry instant. Truncating a
+        // positive fractional second would authorize a retry too soon.
+        DateTime::parse_from_rfc2822(value.trim()).ok().map(|date| {
+            (date.with_timezone(&Utc) - Utc::now())
+                .to_std()
+                .map_or(0, |delay| {
+                    delay.as_secs() + u64::from(delay.subsec_nanos() > 0)
+                })
+        })
     })
 }
 
-fn is_auth_header(name: &str) -> bool {
+pub(crate) fn is_auth_header(name: &str) -> bool {
     let lowered = name.to_ascii_lowercase();
     lowered == "authorization"
         || lowered == "x-api-key"
@@ -63,7 +73,8 @@ pub async fn read_json_body(
     let mut stream = response.bytes_stream();
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| AthenaError::Protocol(format!("invalid {what} response body")))?;
+        let chunk =
+            chunk.map_err(|_| AthenaError::Protocol(format!("invalid {what} response body")))?;
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
             return Err(AthenaError::Protocol(format!(
                 "{what} response exceeded the {max_bytes}-byte safety bound"
@@ -71,7 +82,8 @@ pub async fn read_json_body(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(|_| AthenaError::Protocol(format!("invalid {what} JSON")))
+    serde_json::from_slice(&bytes)
+        .map_err(|_| AthenaError::Protocol(format!("invalid {what} JSON")))
 }
 
 pub async fn post(
@@ -155,6 +167,44 @@ pub async fn post(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn bounded_json_accepts_exact_limit_and_rejects_oversized_or_invalid_payload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in ["{}", "[0]", "xx"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                assert!(socket.read(&mut req).await.unwrap() > 0);
+                // No Content-Length: the bound must be enforced on actual bytes.
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = default_client();
+        for (index, expected) in [None, Some("exceeded"), Some("invalid")]
+            .into_iter()
+            .enumerate()
+        {
+            let response = client.get(&base).send().await.unwrap();
+            let result = read_json_body(response, 2, "test").await;
+            if let Some(message) = expected {
+                assert!(
+                    matches!(result, Err(AthenaError::Protocol(error)) if error.contains(message)),
+                    "body {index}"
+                );
+            } else {
+                assert_eq!(result.unwrap(), serde_json::json!({}));
+            }
+        }
+        server.await.unwrap();
+    }
+
     #[test]
     fn endpoints_and_retry_delays() {
         assert_eq!(

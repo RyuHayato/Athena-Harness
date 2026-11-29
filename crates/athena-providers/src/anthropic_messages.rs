@@ -55,7 +55,12 @@ impl AnthropicMessagesAdapter {
         req: ModelInvocationRequest,
         key: Option<&str>,
     ) -> Result<DeltaStream, AthenaError> {
-        let body = payload(&req)?;
+        if req.target.wire_protocol != self.wire_protocol() {
+            return Err(AthenaError::Config(
+                "Messages adapter requires an Anthropic Messages target".into(),
+            ));
+        }
+        let body = messages_payload(&req, false)?;
         let beta = beta_header(&req);
         let response = crate::transport::post(
             &self.client,
@@ -81,11 +86,16 @@ impl AnthropicMessagesAdapter {
         req: ModelInvocationRequest,
         key: Option<&str>,
     ) -> Result<CompactionResult, AthenaError> {
+        if req.target.wire_protocol != self.wire_protocol() {
+            return Err(AthenaError::Config(
+                "Messages adapter requires an Anthropic Messages target".into(),
+            ));
+        }
         // The compact endpoint replaces exactly the turns it received, so
         // pinned turns stay out of both the payload and the replaced id list.
         let mut req = req;
         req.turns.retain(|turn| !turn.pinned);
-        let mut body = payload(&req)?;
+        let mut body = messages_payload(&req, false)?;
         body["stream"] = json!(false);
         body["context_management"] = json!({"edits": [{
             "type": "compact_20260112",
@@ -114,7 +124,7 @@ impl AnthropicMessagesAdapter {
 
 impl Default for AnthropicMessagesAdapter {
     fn default() -> Self {
-        Self::new(Client::new())
+        Self::new(crate::transport::default_client())
     }
 }
 
@@ -125,13 +135,17 @@ impl ProviderAdapter for AnthropicMessagesAdapter {
     }
 
     async fn stream(&self, req: ModelInvocationRequest) -> Result<DeltaStream, AthenaError> {
-        let key = std::env::var("ANTHROPIC_API_KEY").ok();
-        self.stream_with_key(req, key.as_deref()).await
+        let key = crate::vault::AuthVault::new()
+            .acquire(crate::router::MultiProtocolRouter::pool_id(&req.target))?;
+        self.stream_with_key(req, key.as_ref().map(|key| key.secret()))
+            .await
     }
 
     async fn compact(&self, req: ModelInvocationRequest) -> Result<CompactionResult, AthenaError> {
-        let key = std::env::var("ANTHROPIC_API_KEY").ok();
-        self.compact_with_key(req, key.as_deref()).await
+        let key = crate::vault::AuthVault::new()
+            .acquire(crate::router::MultiProtocolRouter::pool_id(&req.target))?;
+        self.compact_with_key(req, key.as_ref().map(|key| key.secret()))
+            .await
     }
     async fn discover_models(
         &self,
@@ -141,12 +155,13 @@ impl ProviderAdapter for AnthropicMessagesAdapter {
             ("anthropic-version".to_owned(), "2023-06-01".to_owned()),
             ("anthropic-beta".to_owned(), BETAS.to_owned()),
         ]);
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-            headers.insert("x-api-key".into(), key);
+        if let Some(key) = crate::vault::AuthVault::new().acquire("anthropic")? {
+            headers.insert("x-api-key".into(), key.secret().to_owned());
         }
+        let configured = crate::transport::env_base_url(self.wire_protocol());
         let models = crate::discovery::discover_models(
             &self.client,
-            Some(base_url.unwrap_or(DEFAULT_BASE)),
+            Some(base_url.or(configured.as_deref()).unwrap_or(DEFAULT_BASE)),
             None,
             &headers,
         )
@@ -400,15 +415,13 @@ fn coalesce_thinking(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
                 signature: merged_signature,
             }) = coalesced.last_mut()
             {
-                merged.push_str(text);
-                if let Some(suffix) = signature.as_deref().filter(|suffix| !suffix.is_empty()) {
-                    match merged_signature {
-                        None => *merged_signature = Some(suffix.to_owned()),
-                        Some(prefix) if prefix != suffix => prefix.push_str(suffix),
-                        _ => {}
-                    }
+                // A signature seals exactly the preceding thinking block. A
+                // following thought must never be spliced into those bytes.
+                if merged_signature.as_deref().is_none_or(str::is_empty) {
+                    merged.push_str(text);
+                    *merged_signature = signature.clone();
+                    continue;
                 }
-                continue;
             }
         }
         coalesced.push(block.clone());
@@ -539,7 +552,13 @@ fn is_deferred_tool(tool: &Value) -> bool {
 }
 
 /// Serialize explicit breakpoints without mutating the caller's history.
+/// The public projection retains its historical single-tool cache marker.
+/// The HTTP transport omits that marker when the only schema is deferred.
 pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
+    messages_payload(req, true)
+}
+
+fn messages_payload(req: &ModelInvocationRequest, legacy_single_tool_marker: bool) -> Result<Value, AthenaError> {
     let mut system: Vec<Value> = req
         .static_system_blocks
         .iter()
@@ -592,7 +611,7 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
                                 && encrypted_content.starts_with(REDACTED_THINKING_TAG) =>
                         {
                             json!({"type": "redacted_thinking",
-                                "data": encrypted_content.trim_start_matches(REDACTED_THINKING_TAG)})
+                                "data": &encrypted_content[REDACTED_THINKING_TAG.len()..]})
                         }
                         ContentBlock::Compaction {
                             signature: Some(signature),
@@ -678,16 +697,13 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
     let mut remaining = 4usize.saturating_sub(marker_positions.len().min(4));
     // Tools precede system and messages on the wire, so put their 1h marker
     // before any shorter-lived system marker whenever there is a free slot.
-    // `cache_control` is invalid on deferred tools: target the newest always
-    // -loaded schema, falling back to the last tool only when every schema is
-    // deferred and no better home exists.
-    if remaining > 0 && !tools.is_empty() {
-        let marker_index = tools
-            .iter()
-            .rposition(|tool| !is_deferred_tool(tool))
-            .unwrap_or(tools.len() - 1);
-        tools[marker_index]["cache_control"] = cache_control(CacheControl::Ephemeral1h);
-        remaining -= 1;
+    if remaining > 0 {
+        let marker = tools.iter().rposition(|tool| !is_deferred_tool(tool))
+            .or_else(|| (legacy_single_tool_marker && tools.len() == 1).then_some(0));
+        if let Some(index) = marker {
+            tools[index]["cache_control"] = cache_control(CacheControl::Ephemeral1h);
+            remaining -= 1;
+        }
     }
     for block in &mut system {
         if block.get("cache_control").is_some() {
@@ -1359,6 +1375,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn messages_transport_does_not_mark_an_all_deferred_tool_list() {
+        let mut req = request();
+        for count in 1..=2 {
+            let wire = messages_payload(&req, false).unwrap();
+            let tools = wire["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), count);
+            assert!(tools.iter().all(|tool| is_deferred_tool(tool) && tool.get("cache_control").is_none()));
+            let mut next = req.tools[0].clone();
+            next.name = "second".into();
+            req.tools.push(next);
+        }
+    }
+
+    #[test]
     fn mixed_deferred_tools_inject_bm25_and_move_the_cache_marker() {
         let mut req = request();
         req.tools.push(ToolSchema {
@@ -1512,6 +1542,37 @@ pub(crate) mod tests {
         assert_eq!(first[2]["type"], "text");
         assert_eq!(first[2]["text"], "answer");
         assert!(!body.to_string().contains("anthropic_redacted:"));
+    }
+
+    #[test]
+    fn completed_thinking_blocks_keep_their_own_signatures_and_opaque_bytes() {
+        let mut req = request();
+        req.turns[0].blocks = vec![
+            ContentBlock::Thinking {
+                text: "one".into(),
+                signature: Some("seal-one".into()),
+            },
+            ContentBlock::Thinking {
+                text: "tw".into(),
+                signature: None,
+            },
+            ContentBlock::Thinking {
+                text: "o".into(),
+                signature: Some("seal-two".into()),
+            },
+            ContentBlock::EncryptedReasoning {
+                encrypted_content: format!("{REDACTED_THINKING_TAG}{REDACTED_THINKING_TAG}blob"),
+            },
+        ];
+        let body = payload(&req).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type":"thinking", "thinking":"one", "signature":"seal-one"},
+                {"type":"thinking", "thinking":"two", "signature":"seal-two"},
+                {"type":"redacted_thinking", "data":format!("{REDACTED_THINKING_TAG}blob")}
+            ])
+        );
     }
 
     #[test]

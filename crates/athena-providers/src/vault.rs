@@ -16,6 +16,18 @@ struct Pool {
     keys: Vec<KeyState>,
     cursor: usize,
 }
+impl Pool {
+    fn add(&mut self, key: String) {
+        if !self.keys.iter().any(|item| item.secret == key) {
+            self.keys.push(KeyState {
+                secret: key,
+                disabled: false,
+                cooldown: None,
+            });
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AuthVault {
     pools: Mutex<HashMap<String, Pool>>,
@@ -56,6 +68,16 @@ fn env_names(provider: &str) -> Vec<String> {
             .collect();
     }
     let prefix = provider.to_ascii_uppercase().replace('-', "_");
+    // A named endpoint must not obtain the aggregate credential through an
+    // alias such as `custom-openai`, or construct arbitrary environment names.
+    if prefix == "CUSTOM_OPENAI"
+        || prefix.is_empty()
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Vec::new();
+    }
     vec![format!("{prefix}_API_KEYS"), format!("{prefix}_API_KEY")]
 }
 
@@ -64,19 +86,18 @@ impl AuthVault {
         Self::default()
     }
     pub fn from_env() -> Self {
-        let vault = Self::new();
+        let mut pools = HashMap::new();
         // Register every `<PROVIDER>_API_KEYS` / `<PROVIDER>_API_KEY` pair so
         // pools such as OPENROUTER, GROQ, DEEPSEEK, or GEMINI work without a
         // hard-coded list. CUSTOM_OPENAI_* maps only to the `custom` pool.
-        for (name, value) in std::env::vars() {
-            let Some((provider, keys)) = env_provider_keys(&name, &value) else {
-                continue;
-            };
-            for key in keys {
-                vault.register(provider.as_str(), key);
+        for (name, _) in std::env::vars_os() {
+            if let Some(provider) = name.to_str().and_then(env_provider) {
+                Self::load_env_pool(&mut pools, &provider);
             }
         }
-        vault
+        Self {
+            pools: Mutex::new(pools),
+        }
     }
     pub fn register(&self, provider: impl Into<String>, key: impl Into<String>) {
         let key = key.into();
@@ -84,14 +105,7 @@ impl AuthVault {
             return;
         }
         let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = pools.entry(provider.into()).or_default();
-        if !pool.keys.iter().any(|item| item.secret == key) {
-            pool.keys.push(KeyState {
-                secret: key,
-                disabled: false,
-                cooldown: None,
-            });
-        }
+        pools.entry(provider.into()).or_default().add(key);
     }
     pub fn key_count(&self, provider: &str) -> usize {
         self.pools
@@ -114,18 +128,25 @@ impl AuthVault {
             })
         })
     }
-    pub fn acquire(&self, provider: &str) -> Result<Option<KeyLease>, AthenaError> {
-        if self.key_count(provider) == 0 {
-            // Dynamic pools: `<PROVIDER>_API_KEYS` / `<PROVIDER>_API_KEY` are
-            // consulted on first use so deployments never need a rebuild.
-            for name in env_names(provider) {
-                if let Ok(value) = std::env::var(&name) {
-                    for key in split_keys(&value) {
-                        self.register(provider, key);
-                    }
+    fn load_env_pool(pools: &mut HashMap<String, Pool>, provider: &str) {
+        if pools.contains_key(provider) {
+            return;
+        }
+        // Publish the whole pool at once. A concurrent 429 retry must not
+        // mistake a partially registered list for an exhausted provider.
+        let mut pool = Pool::default();
+        for name in env_names(provider) {
+            if let Ok(value) = std::env::var(name) {
+                for key in split_keys(&value) {
+                    pool.add(key.to_owned());
                 }
             }
         }
+        if !pool.keys.is_empty() {
+            pools.insert(provider.to_owned(), pool);
+        }
+    }
+    pub fn acquire(&self, provider: &str) -> Result<Option<KeyLease>, AthenaError> {
         self.acquire_excluding(provider, &HashSet::new())
     }
     pub(crate) fn acquire_excluding(
@@ -134,6 +155,7 @@ impl AuthVault {
         excluded: &HashSet<usize>,
     ) -> Result<Option<KeyLease>, AthenaError> {
         let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+        Self::load_env_pool(&mut pools, provider);
         let Some(pool) = pools.get_mut(provider) else {
             return Ok(None);
         };
@@ -202,15 +224,11 @@ impl AuthVault {
     }
 }
 
-fn env_provider_keys<'a>(name: &str, value: &'a str) -> Option<(String, Vec<&'a str>)> {
+fn env_provider(name: &str) -> Option<String> {
     let prefix = name
         .strip_suffix("_API_KEYS")
         .or_else(|| name.strip_suffix("_API_KEY"))?;
-    let keys: Vec<&str> = split_keys(value).collect();
-    if keys.is_empty() {
-        return None;
-    }
-    provider_for_env(prefix).map(|provider| (provider, keys))
+    provider_for_env(prefix)
 }
 
 /// Prices are integer microdollars per million tokens; multiplication gives
@@ -265,22 +283,27 @@ impl TokenPricing {
     /// Published per-family list pricing for the sanctioned model catalog.
     pub fn for_model(model_id: &str) -> Option<Self> {
         let model = model_id.to_ascii_lowercase();
-        if model.starts_with("gpt-6.1-sol") {
+        let family = |prefix: &str| {
+            model
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.']))
+        };
+        if family("gpt-6.1-sol") {
             return Some(Self::GPT_6_1_SOL);
         }
-        if model.starts_with("gpt-5") {
+        if family("gpt-5") {
             return Some(Self::GPT_5);
         }
-        if model.starts_with("o3") || model.starts_with("o4") {
+        if family("o3") || family("o4") {
             return Some(Self::O_SERIES);
         }
-        if model.starts_with("claude-opus") {
+        if family("claude-opus") {
             return Some(Self::CLAUDE_OPUS);
         }
-        if model.starts_with("claude-sonnet") {
+        if family("claude-sonnet") {
             return Some(Self::CLAUDE_SONNET);
         }
-        if model.starts_with("claude-haiku") {
+        if family("claude-haiku") {
             return Some(Self::CLAUDE_HAIKU);
         }
         None
@@ -379,8 +402,14 @@ mod tests {
             TokenPricing::for_model("gpt-6.1-sol-mini"),
             Some(TokenPricing::GPT_6_1_SOL)
         );
-        assert_eq!(TokenPricing::for_model("gpt-5-nano"), Some(TokenPricing::GPT_5));
-        assert_eq!(TokenPricing::for_model("o4-mini"), Some(TokenPricing::O_SERIES));
+        assert_eq!(
+            TokenPricing::for_model("gpt-5-nano"),
+            Some(TokenPricing::GPT_5)
+        );
+        assert_eq!(
+            TokenPricing::for_model("o4-mini"),
+            Some(TokenPricing::O_SERIES)
+        );
         assert_eq!(
             TokenPricing::for_model("claude-opus-4-5"),
             Some(TokenPricing::CLAUDE_OPUS)
@@ -394,6 +423,29 @@ mod tests {
             Some(TokenPricing::CLAUDE_HAIKU)
         );
         assert_eq!(TokenPricing::for_model("unknown-model"), None);
+        assert_eq!(TokenPricing::for_model("gpt-50"), None);
+        assert_eq!(TokenPricing::for_model("o30"), None);
+        assert_eq!(TokenPricing::for_model("CLAUDE-SONNETISH"), None);
+        assert_eq!(
+            TokenPricing::for_model("GPT-5.1"),
+            Some(TokenPricing::GPT_5)
+        );
+        let max = TokenPricing {
+            input: u64::MAX,
+            output: u64::MAX,
+            cache_write: u64::MAX,
+            cached_input: u64::MAX,
+        };
+        assert_eq!(
+            max.cost_picodollars_full(
+                u64::MAX,
+                0,
+                u64::MAX,
+                u64::MAX,
+                Some(ServiceTier::Ultrafast)
+            ),
+            u128::MAX
+        );
         // Sonnet: 1M plain input + 1M cache write + 1M cache read + 1M output.
         let sonnet = TokenPricing::CLAUDE_SONNET;
         assert_eq!(
@@ -403,6 +455,62 @@ mod tests {
         // Saturating arithmetic: u64::MAX token counts never panic or wrap.
         let saturated = sonnet.cost_full_usd(u64::MAX, u64::MAX, u64::MAX, u64::MAX, None);
         assert!(saturated.is_finite() && saturated > 0.0);
+    }
+
+    #[test]
+    fn lazy_and_eager_pools_use_named_credentials_and_never_alias_custom() {
+        // Isolate synthetic credentials in a child instead of mutating a
+        // multithreaded test process's environment.
+        const CHILD: &str = "ATHENA_TEST_VAULT_ENV_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "vault::tests::lazy_and_eager_pools_use_named_credentials_and_never_alias_custom"])
+                .env(CHILD, "1")
+                .env("ATHENA_SYNTHETIC_API_KEYS", " many, second ,, ")
+                .env("ATHENA_SYNTHETIC_API_KEY", "single")
+                .env("CUSTOM_OPENAI_API_KEYS", "aggregate")
+                .env_remove("CUSTOM_OPENAI_API_KEY")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "vault child failed: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        for vault in [AuthVault::new(), AuthVault::from_env()] {
+            let lease = vault
+                .acquire_excluding("athena_synthetic", &HashSet::from([0]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(lease.secret(), "second");
+            assert_eq!(
+                vault.acquire("athena_synthetic").unwrap().unwrap().secret(),
+                "single"
+            );
+            assert_eq!(
+                vault.acquire("custom").unwrap().unwrap().secret(),
+                "aggregate"
+            );
+            assert!(vault.acquire("custom-openai").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn dynamic_pool_names_are_isolated_and_normalized() {
+        assert_eq!(env_provider("GROQ_API_KEYS").as_deref(), Some("groq"));
+        assert_eq!(env_provider("GROQ_API_KEY").as_deref(), Some("groq"));
+        assert_eq!(
+            env_provider("CUSTOM_OPENAI_API_KEYS").as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            env_names("some-endpoint"),
+            ["SOME_ENDPOINT_API_KEYS", "SOME_ENDPOINT_API_KEY"]
+        );
+        assert!(env_names("custom-openai").is_empty());
+        assert!(env_names("custom_openai").is_empty());
+        assert_eq!(split_keys(" , a,, b,  ").collect::<Vec<_>>(), ["a", "b"]);
     }
 
     #[test]

@@ -57,6 +57,11 @@ impl OpenaiCompatAdapter {
         req: ModelInvocationRequest,
         key: Option<&str>,
     ) -> Result<DeltaStream, AthenaError> {
+        if req.target.wire_protocol != self.wire_protocol() {
+            return Err(AthenaError::Config(
+                "Chat Completions adapter requires a Chat Completions target".into(),
+            ));
+        }
         let body = self.payload(&req)?;
         let response = crate::transport::post(
             &self.client,
@@ -75,9 +80,18 @@ impl OpenaiCompatAdapter {
         let mut parser = CompatEventParser::new(self.capabilities)
             .with_stream_prefix(stream_prefix)
             .with_model(&req.target.model_id);
-        Ok(crate::sse::json_stream(response, move |value| {
-            parser.parse(value)
-        }))
+        Ok(crate::sse::json_stream_with_finish(
+            response,
+            move |frame| {
+                match frame {
+                    Some(value) => parser.parse_chunk(value),
+                    None if parser.finished => Ok(parser.take_tail()),
+                    // Keep an unfinished textual tag readable, but never finalize
+                    // native tool calls without a finish_reason.
+                    None => parser.fallback.finish(),
+                }
+            },
+        ))
     }
 
     pub async fn compact_with_key(
@@ -93,7 +107,7 @@ impl OpenaiCompatAdapter {
 
 impl Default for OpenaiCompatAdapter {
     fn default() -> Self {
-        Self::new(Client::new())
+        Self::new(crate::transport::default_client())
     }
 }
 
@@ -104,8 +118,10 @@ impl ProviderAdapter for OpenaiCompatAdapter {
     }
 
     async fn stream(&self, req: ModelInvocationRequest) -> Result<DeltaStream, AthenaError> {
-        let key = std::env::var("CUSTOM_OPENAI_API_KEY").ok();
-        self.stream_with_key(req, key.as_deref()).await
+        let key = crate::vault::AuthVault::new()
+            .acquire(crate::router::MultiProtocolRouter::pool_id(&req.target))?;
+        self.stream_with_key(req, key.as_ref().map(|key| key.secret()))
+            .await
     }
 
     async fn compact(&self, req: ModelInvocationRequest) -> Result<CompactionResult, AthenaError> {
@@ -116,11 +132,12 @@ impl ProviderAdapter for OpenaiCompatAdapter {
         &self,
         base_url: Option<&str>,
     ) -> Result<Vec<DiscoveredModel>, AthenaError> {
-        let key = std::env::var("CUSTOM_OPENAI_API_KEY").ok();
+        let key = crate::vault::AuthVault::new().acquire("custom")?;
+        let configured = crate::transport::env_base_url(self.wire_protocol());
         let models = crate::discovery::discover_models(
             &self.client,
-            base_url,
-            key.as_deref(),
+            base_url.or(configured.as_deref()),
+            key.as_ref().map(|key| key.secret()),
             &Default::default(),
         )
         .await?;
@@ -333,12 +350,13 @@ pub fn payload(
                 }
                 // User-side text may carry inline multimodal assets; project
                 // them into native image_url content parts.
-                ContentBlock::Text { text: body, .. }
-                    if role == "user" && image_content_parts(body).is_some() =>
-                {
-                    push_message(&mut messages, role, &mut text, &mut calls, &mut reasoning);
-                    let parts = image_content_parts(body).expect("image presence checked above");
-                    messages.push(json!({"role":role,"content":parts}));
+                ContentBlock::Text { text: body, .. } if role == "user" => {
+                    if let Some(parts) = image_content_parts(body) {
+                        push_message(&mut messages, role, &mut text, &mut calls, &mut reasoning);
+                        messages.push(json!({"role":role,"content":parts}));
+                    } else {
+                        text.push(body.clone());
+                    }
                 }
                 other => text.push(portable_text(other)),
             }
@@ -564,7 +582,9 @@ pub struct CompatEventParser {
     calls: BTreeMap<u64, NativeCall>,
     response_id: Option<String>,
     finished: bool,
+    finish_reason: Option<String>,
     usage: Option<StreamDelta>,
+    usage_emitted: bool,
     pricing: Option<crate::vault::TokenPricing>,
 }
 
@@ -576,7 +596,9 @@ impl CompatEventParser {
             calls: BTreeMap::new(),
             response_id: None,
             finished: false,
+            finish_reason: None,
             usage: None,
+            usage_emitted: false,
             pricing: None,
         }
     }
@@ -594,7 +616,31 @@ impl CompatEventParser {
     }
 
     pub fn parse(&mut self, value: Value) -> Result<Vec<StreamDelta>, AthenaError> {
-        if let Some(error) = value.get("error") {
+        // Preserve eager choice completion for standalone parser callers.
+        let mut output = self.parse_chunk(value)?;
+        if self.finished {
+            output.extend(self.take_tail());
+        }
+        Ok(output)
+    }
+
+    fn take_tail(&mut self) -> Vec<StreamDelta> {
+        let mut output = Vec::new();
+        if let Some(usage) = self.usage.take() {
+            self.usage_emitted = true;
+            output.push(usage);
+        }
+        if let Some(stop_reason) = self.finish_reason.take() {
+            output.push(StreamDelta::ResponseMeta {
+                response_id: self.response_id.clone(),
+                stop_reason,
+            });
+        }
+        output
+    }
+
+    fn parse_chunk(&mut self, value: Value) -> Result<Vec<StreamDelta>, AthenaError> {
+        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
             return Err(AthenaError::Provider {
                 provider: "openai-compatible".into(),
                 status: None,
@@ -611,7 +657,10 @@ impl CompatEventParser {
         let mut output = Vec::new();
         // Usage snapshots coalesce: keep the newest until the stream ends so
         // incremental usage chunks are emitted once, at stream completion.
-        if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
+        if let Some(usage) = value
+            .get("usage")
+            .filter(|usage| usage.is_object() && !self.usage_emitted)
+        {
             let input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
             let output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
             let cached_input_tokens = usage["prompt_tokens_details"]["cached_tokens"]
@@ -629,6 +678,9 @@ impl CompatEventParser {
                 cached_input_tokens,
                 cost_usd,
             });
+        }
+        if self.finished {
+            return Ok(output);
         }
         let Some(choices) = value["choices"].as_array() else {
             return Ok(output);
@@ -720,13 +772,7 @@ impl CompatEventParser {
                             },
                         });
                     }
-                    if let Some(usage) = self.usage.take() {
-                        output.push(usage);
-                    }
-                    output.push(StreamDelta::ResponseMeta {
-                        response_id: self.response_id.clone(),
-                        stop_reason: reason.to_owned(),
-                    });
+                    self.finish_reason = Some(reason.to_owned());
                 }
             }
         }
@@ -1112,6 +1158,49 @@ mod tests {
             name: "lookup".into(),
             args: json!({})
         }));
+    }
+
+    #[tokio::test]
+    async fn trailing_usage_only_chunk_wins_once_before_terminal_meta() {
+        for ending in ["data: [DONE]\n\n", ""] {
+            let chunks = [
+                json!({"id":"chat-test","choices":[{"delta":{"content":"ok"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1}}),
+                json!({"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":9}}}),
+            ];
+            let body = chunks
+                .iter()
+                .map(|v| format!("data: {v}\n\n"))
+                .collect::<String>()
+                + ending;
+            let (base, server) =
+                crate::anthropic_messages::tests::mock_http(body, "text/event-stream").await;
+            let mut target = ModelTarget::gpt_6_1_sol_default();
+            target.wire_protocol = WireProtocol::OpenaiChatCompletions;
+            target.base_url = Some(base);
+            let req = ModelInvocationRequest {
+                session_id: "trailer".into(),
+                target,
+                static_system_blocks: vec![],
+                tools: vec![],
+                turns: vec![],
+                previous_response_id: None,
+                store: false,
+            };
+            let events: Vec<_> = OpenaiCompatAdapter::default()
+                .stream_with_key(req, None)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert!(
+                matches!(events.as_slice(), [StreamDelta::TextDelta { delta },
+                StreamDelta::Usage { input_tokens: 15, output_tokens: 3, cached_input_tokens: 9, .. },
+                StreamDelta::ResponseMeta { stop_reason, .. }] if delta == "ok" && stop_reason == "stop")
+            );
+            server.await.unwrap();
+        }
     }
 
     #[test]

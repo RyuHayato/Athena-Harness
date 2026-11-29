@@ -455,6 +455,7 @@ async fn drive_prompt_locked(
         let mut response_text = String::new();
         let mut thinking_text = String::new();
         let mut thinking_signature: Option<String> = None;
+        let mut thinking_sealed = false;
         while let Some(delta) = deltas.next().await {
             let delta = delta?;
             if let StreamDelta::Usage {
@@ -483,37 +484,87 @@ async fn drive_prompt_locked(
             .await?;
             match delta {
                 StreamDelta::TextDelta { delta } => {
-                    flush_thinking(&mut blocks, &mut thinking_text, &mut thinking_signature);
+                    flush_thinking(
+                        &mut blocks,
+                        &mut thinking_text,
+                        &mut thinking_signature,
+                        &mut thinking_sealed,
+                    );
                     response_text.push_str(&delta);
                 }
                 StreamDelta::ThinkingDelta { delta, signature } => {
+                    // Anthropic seals each thinking block at `content_block_stop`
+                    // with an empty-text delta carrying that block's signature.
+                    // Flush before starting the next block so adjacent signed
+                    // Anthropic thinking blocks are never merged together.
+                    if (thinking_sealed && (!delta.is_empty() || signature.is_some()))
+                        || (thinking_signature.is_some()
+                            && signature.is_none()
+                            && !delta.is_empty())
+                    {
+                        flush_thinking(
+                            &mut blocks,
+                            &mut thinking_text,
+                            &mut thinking_signature,
+                            &mut thinking_sealed,
+                        );
+                    }
+                    let had_text = !thinking_text.is_empty();
                     thinking_text.push_str(&delta);
                     if let Some(signature) = signature {
                         thinking_signature
                             .get_or_insert_with(String::new)
                             .push_str(&signature);
+                        if delta.is_empty() && had_text {
+                            thinking_sealed = true;
+                        }
                     }
                 }
                 StreamDelta::EncryptedReasoning { encrypted_content } => {
-                    flush_thinking(&mut blocks, &mut thinking_text, &mut thinking_signature);
+                    flush_thinking(
+                        &mut blocks,
+                        &mut thinking_text,
+                        &mut thinking_signature,
+                        &mut thinking_sealed,
+                    );
                     blocks.push(ContentBlock::EncryptedReasoning { encrypted_content })
                 }
                 StreamDelta::ToolCall { id, name, args } => {
-                    flush_thinking(&mut blocks, &mut thinking_text, &mut thinking_signature);
+                    flush_thinking(
+                        &mut blocks,
+                        &mut thinking_text,
+                        &mut thinking_signature,
+                        &mut thinking_sealed,
+                    );
                     calls.push(PendingCall { id, name, args })
                 }
                 StreamDelta::ResponseMeta { response_id, .. } => {
-                    flush_thinking(&mut blocks, &mut thinking_text, &mut thinking_signature);
+                    flush_thinking(
+                        &mut blocks,
+                        &mut thinking_text,
+                        &mut thinking_signature,
+                        &mut thinking_sealed,
+                    );
                     if response_id.is_some() {
                         *inner.last_response_id.lock().await = response_id;
                     }
                 }
                 StreamDelta::Usage { .. } => {
-                    flush_thinking(&mut blocks, &mut thinking_text, &mut thinking_signature);
+                    flush_thinking(
+                        &mut blocks,
+                        &mut thinking_text,
+                        &mut thinking_signature,
+                        &mut thinking_sealed,
+                    );
                 }
             }
         }
-        flush_thinking(&mut blocks, &mut thinking_text, &mut thinking_signature);
+        flush_thinking(
+            &mut blocks,
+            &mut thinking_text,
+            &mut thinking_signature,
+            &mut thinking_sealed,
+        );
         let post_inv_common = hook_common(
             &inner,
             &gear.model_id,
@@ -803,6 +854,7 @@ fn flush_thinking(
     blocks: &mut Vec<ContentBlock>,
     text: &mut String,
     signature: &mut Option<String>,
+    sealed: &mut bool,
 ) {
     if !text.is_empty() || signature.is_some() {
         blocks.push(ContentBlock::Thinking {
@@ -810,6 +862,7 @@ fn flush_thinking(
             signature: signature.take(),
         });
     }
+    *sealed = false;
 }
 
 fn tools_map(
@@ -1683,6 +1736,72 @@ mod tests {
                 && later == "later"
                 && later_signature == "sig-3"
                 && response == "interstitial answer"
+        ));
+    }
+
+    #[tokio::test]
+    async fn adjacent_signed_anthropic_thinking_blocks_remain_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = vec![vec![
+            StreamDelta::ThinkingDelta {
+                delta: "block-1a ".into(),
+                signature: None,
+            },
+            StreamDelta::ThinkingDelta {
+                delta: "block-1b".into(),
+                signature: None,
+            },
+            StreamDelta::ThinkingDelta {
+                delta: String::new(),
+                signature: Some("sig-block-1".into()),
+            },
+            StreamDelta::ThinkingDelta {
+                delta: "block-2".into(),
+                signature: None,
+            },
+            StreamDelta::ThinkingDelta {
+                delta: String::new(),
+                signature: Some("sig-block-2".into()),
+            },
+            StreamDelta::TextDelta {
+                delta: "done".into(),
+            },
+        ]];
+        let (session, _) = make_session(
+            dir.path(),
+            scripts,
+            Vec::new(),
+            Arc::new(TestHooks {
+                overwrite: None,
+                continue_first: false,
+                stops: AtomicUsize::new(0),
+            }),
+        )
+        .await;
+
+        let events = collect(&session, TaskPhase::Plan).await;
+        assert!(events.iter().all(Result::is_ok));
+        let turns = session
+            .inner
+            .store
+            .turns(session.session_id())
+            .await
+            .unwrap();
+        let assistant = turns
+            .iter()
+            .find(|turn| turn.role == TurnRole::Assistant)
+            .unwrap();
+        assert!(matches!(
+            assistant.blocks.as_slice(),
+            [
+                ContentBlock::Thinking { text: first, signature: Some(sig1) },
+                ContentBlock::Thinking { text: second, signature: Some(sig2) },
+                ContentBlock::Text { text: response, .. }
+            ] if first == "block-1a block-1b"
+                && sig1 == "sig-block-1"
+                && second == "block-2"
+                && sig2 == "sig-block-2"
+                && response == "done"
         ));
     }
 

@@ -55,6 +55,11 @@ impl OpenaiResponsesAdapter {
         req: ModelInvocationRequest,
         key: Option<&str>,
     ) -> Result<DeltaStream, AthenaError> {
+        if req.target.wire_protocol != self.wire_protocol() {
+            return Err(AthenaError::Config(
+                "Responses adapter requires a Responses target".into(),
+            ));
+        }
         let body = self.payload(&req)?;
         let response = transport::post(
             &self.client,
@@ -74,6 +79,11 @@ impl OpenaiResponsesAdapter {
         req: ModelInvocationRequest,
         key: Option<&str>,
     ) -> Result<CompactionResult, AthenaError> {
+        if req.target.wire_protocol != self.wire_protocol() {
+            return Err(AthenaError::Config(
+                "Responses adapter requires a Responses target".into(),
+            ));
+        }
         // Compaction replaces exactly the turns it received; pinned turns must
         // stay out of both the compacted payload and `replaced_turn_ids`.
         let mut req = req;
@@ -124,9 +134,11 @@ fn strictly_paired_call_ids(turns: &[ConversationTurn]) -> HashSet<String> {
     for turn in turns {
         for block in &turn.blocks {
             match block {
-                ContentBlock::ToolUse { id, .. } if !id.is_empty() => {
+                ContentBlock::ToolUse { id, name, args } if !id.is_empty() => {
                     *call_count.entry(id.as_str()).or_default() += 1;
-                    outstanding.insert(id.as_str());
+                    if turn.role == TurnRole::Assistant && !name.is_empty() && args.is_object() {
+                        outstanding.insert(id.as_str());
+                    }
                 }
                 ContentBlock::ToolResult {
                     tool_call_id, ..
@@ -157,6 +169,24 @@ fn static_instructions(req: &ModelInvocationRequest) -> Result<String, AthenaErr
     Ok(parts.join("\n\n"))
 }
 
+fn native_reasoning(role: TurnRole, content: &str) -> bool {
+    role == TurnRole::Assistant
+        && !content.starts_with(crate::anthropic_messages::REDACTED_THINKING_TAG)
+}
+
+fn text_message(role: TurnRole, text: &str) -> Value {
+    json!({"role": role_name(role), "content": [{"type": if role == TurnRole::Assistant {"output_text"} else {"input_text"}, "text": text}]})
+}
+
+fn role_name(role: TurnRole) -> &'static str {
+    match role {
+        TurnRole::System => "system",
+        TurnRole::Developer => "developer",
+        TurnRole::Assistant => "assistant",
+        TurnRole::User | TurnRole::Tool => "user",
+    }
+}
+
 pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
     let mut input = Vec::new();
     let paired_calls = strictly_paired_call_ids(&req.turns);
@@ -168,7 +198,7 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
             && turn
                 .blocks
                 .iter()
-                .any(|block| matches!(block, ContentBlock::EncryptedReasoning { .. }));
+                .any(|block| matches!(block, ContentBlock::EncryptedReasoning { encrypted_content } if native_reasoning(turn.role, encrypted_content)));
         let mut pending_summaries: Vec<String> = if fold_summaries {
             turn.blocks
                 .iter()
@@ -197,7 +227,10 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
                 continue;
             }
             if let ContentBlock::EncryptedReasoning { encrypted_content } = block {
-                if !summary_emitted && !pending_summaries.is_empty() {
+                if native_reasoning(turn.role, encrypted_content)
+                    && !summary_emitted
+                    && !pending_summaries.is_empty()
+                {
                     let summaries: Vec<Value> = std::mem::take(&mut pending_summaries)
                         .into_iter()
                         .map(|text| json!({"type": "summary_text", "text": text}))
@@ -218,14 +251,8 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
             if paired {
                 append_block(&mut input, turn.role, block)?;
             } else {
-                append_block(
-                    &mut input,
-                    turn.role,
-                    &ContentBlock::Text {
-                        text: serde_json::to_string(block)?,
-                        cache_control: None,
-                    },
-                )?;
+                // Already serialized portable state is text, not image markup.
+                input.push(text_message(turn.role, &serde_json::to_string(block)?));
             }
         }
     }
@@ -255,15 +282,9 @@ fn append_block(
     role: TurnRole,
     block: &ContentBlock,
 ) -> Result<(), AthenaError> {
-    let role_name = match role {
-        TurnRole::System => "system",
-        TurnRole::Developer => "developer",
-        TurnRole::Assistant => "assistant",
-        TurnRole::User | TurnRole::Tool => "user",
-    };
-    let text_message = |text: &str| json!({"role":role_name, "content":[{"type":if role == TurnRole::Assistant {"output_text"} else {"input_text"}, "text":text}]});
+    let text_message = |text: &str| text_message(role, text);
     match block {
-        ContentBlock::Text { text, .. } if role != TurnRole::Assistant => {
+        ContentBlock::Text { text, .. } if matches!(role, TurnRole::User | TurnRole::Tool) => {
             // User-side text may carry inline multimodal assets: project the
             // recognized markers into native `input_image` parts and keep
             // every other byte of the original text verbatim.
@@ -283,11 +304,12 @@ fn append_block(
                         }),
                     })
                     .collect();
-                input.push(json!({"role":role_name, "content":content}));
+                input.push(json!({"role":role_name(role), "content":content}));
             }
         }
         ContentBlock::Text { text, .. } => input.push(text_message(text)),
         ContentBlock::Thinking { text, signature } => input.push(text_message(&json!({"thinking":text,"signature":signature}).to_string())),
+        ContentBlock::EncryptedReasoning { encrypted_content } if !native_reasoning(role, encrypted_content) => input.push(text_message(&serde_json::to_string(block)?)),
         ContentBlock::EncryptedReasoning { encrypted_content } => input.push(json!({"type":"reasoning", "encrypted_content":encrypted_content, "summary":[]})),
         ContentBlock::Compaction { payload, signature:Some(signature) } => input.push(text_message(&json!({"compaction":payload,"signature":signature}).to_string())),
         ContentBlock::Compaction { payload, signature:None } => {
@@ -379,6 +401,7 @@ impl ResponsesParser {
         &mut self,
         item: &Value,
         index: usize,
+        partial: bool,
         events: &mut Vec<StreamDelta>,
     ) -> Result<(), AthenaError> {
         let item_id = item["id"]
@@ -388,38 +411,73 @@ impl ResponsesParser {
             .unwrap_or_else(|| format!("output-{index}"));
         match item["type"].as_str().unwrap_or("") {
             "function_call" => {
-                let id = item["call_id"]
-                    .as_str()
-                    .or_else(|| item["id"].as_str())
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| AthenaError::Protocol("function call omitted id".into()))?;
-                if !self.emitted_calls.contains(id) {
-                    let name =
-                        item["name"]
-                            .as_str()
-                            .filter(|n| !n.is_empty())
-                            .ok_or_else(|| {
-                                AthenaError::Protocol("function call omitted name".into())
-                            })?;
-                    let args = match item.get("arguments") {
-                        Some(Value::String(s)) if !s.trim().is_empty() => serde_json::from_str(s)?,
-                        Some(value @ Value::Object(_)) => value.clone(),
-                        _ => match self
-                            .call_args
-                            .get(&item_id)
-                            .filter(|accumulated| !accumulated.trim().is_empty())
-                        {
-                            Some(accumulated) => serde_json::from_str(accumulated)?,
-                            None => json!({}),
-                        },
-                    };
-                    events.push(StreamDelta::ToolCall {
-                        id: id.into(),
-                        name: name.into(),
-                        args,
-                    });
-                    self.emitted_calls.insert(id.into());
+                // Never dispatch a truncated function, even if its partial
+                // arguments happen to be syntactically valid JSON.
+                if matches!(item["status"].as_str(), Some("incomplete" | "in_progress")) {
+                    return Ok(());
                 }
+                let cached = self.calls.get(&item_id);
+                let field = |name: &str| {
+                    item[name].as_str().filter(|s| !s.is_empty()).or_else(|| {
+                        cached
+                            .and_then(|v| v[name].as_str())
+                            .filter(|s| !s.is_empty())
+                    })
+                };
+                let Some(id) = field("call_id").or_else(|| field("id")) else {
+                    return if partial {
+                        Ok(())
+                    } else {
+                        Err(AthenaError::Protocol("function call omitted id".into()))
+                    };
+                };
+                if self.emitted_calls.contains(id) {
+                    return Ok(());
+                }
+                let Some(name) = field("name") else {
+                    return if partial {
+                        Ok(())
+                    } else {
+                        Err(AthenaError::Protocol("function call omitted name".into()))
+                    };
+                };
+                let explicit = item
+                    .get("arguments")
+                    .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        cached.and_then(|v| v.get("arguments")).filter(|v| {
+                            !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+                        })
+                    });
+                let args = match explicit {
+                    Some(obj @ Value::Object(_)) => Some(obj.clone()),
+                    Some(Value::String(raw)) => serde_json::from_str(raw).ok(),
+                    Some(_) => None,
+                    None => match self
+                        .call_args
+                        .get(&item_id)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(raw) => serde_json::from_str(raw).ok(),
+                        None if !partial => Some(json!({})),
+                        None => None,
+                    },
+                };
+                let Some(args) = args.filter(Value::is_object) else {
+                    return if partial {
+                        Ok(())
+                    } else {
+                        Err(AthenaError::Protocol(
+                            "function arguments must be a JSON object".into(),
+                        ))
+                    };
+                };
+                events.push(StreamDelta::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    args,
+                });
+                self.emitted_calls.insert(id.into());
             }
             "reasoning" | "compaction" => {
                 if let Some(content) = item["encrypted_content"].as_str() {
@@ -449,7 +507,9 @@ impl ResponsesParser {
             "message" => {
                 if let Some(content) = item["content"].as_array() {
                     for (index, block) in content.iter().enumerate() {
-                        if let Some(text) = block["text"].as_str() {
+                        if let Some(text) =
+                            block["text"].as_str().or_else(|| block["refusal"].as_str())
+                        {
                             if let Some(delta) = snapshot_suffix(
                                 &mut self.text_emitted,
                                 (item_id.clone(), index),
@@ -468,7 +528,26 @@ impl ResponsesParser {
     pub fn parse(&mut self, value: Value) -> Result<Vec<StreamDelta>, AthenaError> {
         let mut events = Vec::new();
         match value["type"].as_str().unwrap_or("") {
-            "response.output_text.delta" => {
+            "response.output_text.done" | "response.refusal.done" => {
+                let key = event_text_key(&value, "content_index");
+                if let Some(text) = value["text"].as_str().or_else(|| value["refusal"].as_str()) {
+                    if let Some(delta) = snapshot_suffix(&mut self.text_emitted, key, text)? {
+                        events.push(StreamDelta::TextDelta { delta });
+                    }
+                }
+            }
+            "response.reasoning_summary_text.done" => {
+                let key = event_text_key(&value, "summary_index");
+                if let Some(text) = value["text"].as_str() {
+                    if let Some(delta) = snapshot_suffix(&mut self.thinking_emitted, key, text)? {
+                        events.push(StreamDelta::ThinkingDelta {
+                            delta,
+                            signature: None,
+                        });
+                    }
+                }
+            }
+            "response.output_text.delta" | "response.refusal.delta" => {
                 let key = event_text_key(&value, "content_index");
                 self.text_emitted
                     .entry(key)
@@ -491,13 +570,20 @@ impl ResponsesParser {
                 });
             }
             "response.output_item.added" => {
-                if let Some(id) = value["item"]["id"].as_str().filter(|id| !id.is_empty()) {
-                    self.calls.insert(id.into(), value["item"].clone());
+                let item = &value["item"];
+                if item["type"] == "function_call" {
+                    let key = item["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| event_call_key(&value));
+                    self.calls.insert(key, item.clone());
                 }
             }
             "response.output_item.done" => self.item(
                 &value["item"],
                 value["output_index"].as_u64().unwrap_or(0) as usize,
+                false,
                 &mut events,
             )?,
             "response.function_call_arguments.delta" => {
@@ -512,24 +598,31 @@ impl ResponsesParser {
                 accumulated.push_str(fragment);
             }
             "response.function_call_arguments.done" => {
-                let item_id = value["item_id"].as_str().unwrap_or("");
-                let mut item = self
-                    .calls
-                    .get(item_id)
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type":"function_call", "id":item_id}));
+                let key = event_call_key(&value);
+                let index = value["output_index"].as_u64().unwrap_or(0) as usize;
+                let mut item = self.calls.remove(&key).unwrap_or_else(|| {
+                    json!({
+                        "type":"function_call", "id":value["item_id"]
+                    })
+                });
                 for name in ["arguments", "name", "call_id"] {
-                    if let Some(v) = value.get(name) {
+                    if let Some(v) = value.get(name).filter(|v| !v.is_null()) {
                         item[name] = v.clone();
                     }
                 }
-                // Some endpoints emit the function name only on item.done.
-                if item["name"].is_string() {
-                    self.item(&item, 0, &mut events)?;
+                // An added item is initially in_progress. arguments.done seals
+                // its arguments but must not invent a call_id from the item id.
+                item.as_object_mut()
+                    .expect("function item")
+                    .remove("status");
+                if item["name"].as_str().is_some_and(|s| !s.is_empty())
+                    && item["call_id"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    // A length-limited stream may still send arguments.done
+                    // with partial JSON. Defer unresolved calls to item.done.
+                    self.item(&item, index, true, &mut events)?;
                 }
-                if !item_id.is_empty() {
-                    self.calls.insert(item_id.into(), item);
-                }
+                self.calls.insert(key, item);
             }
             // An incomplete response is a finished partial turn: flush the
             // output items and usage instead of surfacing a retryable error.
@@ -538,7 +631,7 @@ impl ResponsesParser {
                 let response = &value["response"];
                 if let Some(output) = response["output"].as_array() {
                     for (index, item) in output.iter().enumerate() {
-                        self.item(item, index, &mut events)?;
+                        self.item(item, index, incomplete, &mut events)?;
                     }
                 }
                 let usage = &response["usage"];
@@ -616,10 +709,7 @@ fn event_call_key(value: &Value) -> String {
 
 fn event_text_key(value: &Value, index_field: &str) -> (String, usize) {
     (
-        value["item_id"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("output-{}", value["output_index"].as_u64().unwrap_or(0))),
+        event_call_key(value),
         value[index_field].as_u64().unwrap_or(0) as usize,
     )
 }
@@ -648,22 +738,27 @@ impl ProviderAdapter for OpenaiResponsesAdapter {
         WireProtocol::OpenaiResponses
     }
     async fn stream(&self, req: ModelInvocationRequest) -> Result<DeltaStream, AthenaError> {
-        self.stream_with_key(req, std::env::var("OPENAI_API_KEY").ok().as_deref())
+        let key = crate::vault::AuthVault::new()
+            .acquire(crate::router::MultiProtocolRouter::pool_id(&req.target))?;
+        self.stream_with_key(req, key.as_ref().map(|key| key.secret()))
             .await
     }
     async fn compact(&self, req: ModelInvocationRequest) -> Result<CompactionResult, AthenaError> {
-        self.compact_with_key(req, std::env::var("OPENAI_API_KEY").ok().as_deref())
+        let key = crate::vault::AuthVault::new()
+            .acquire(crate::router::MultiProtocolRouter::pool_id(&req.target))?;
+        self.compact_with_key(req, key.as_ref().map(|key| key.secret()))
             .await
     }
     async fn discover_models(
         &self,
         base_url: Option<&str>,
     ) -> Result<Vec<DiscoveredModel>, AthenaError> {
-        let key = std::env::var("OPENAI_API_KEY").ok();
+        let key = crate::vault::AuthVault::new().acquire("openai")?;
+        let configured = transport::env_base_url(self.wire_protocol());
         let models = crate::discovery::discover_models(
             &self.client,
-            base_url,
-            key.as_deref(),
+            base_url.or(configured.as_deref()),
+            key.as_ref().map(|key| key.secret()),
             &Default::default(),
         )
         .await?;
@@ -1192,6 +1287,131 @@ mod tests {
                 other => panic!("expected provider error, found {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn redacted_thinking_and_malformed_transactions_stay_literal_across_provider_switch() {
+        let mut req = request();
+        let turn = |role, blocks| ConversationTurn {
+            id: "test".into(),
+            parent_id: None,
+            role,
+            blocks,
+            created_at: chrono::Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        };
+        let redaction = format!("{}sealed", crate::anthropic_messages::REDACTED_THINKING_TAG);
+        req.turns = vec![
+            turn(
+                TurnRole::Assistant,
+                vec![
+                    ContentBlock::Thinking {
+                        text: "an unsigned thought".into(),
+                        signature: None,
+                    },
+                    ContentBlock::EncryptedReasoning {
+                        encrypted_content: redaction.clone(),
+                    },
+                ],
+            ),
+            turn(
+                TurnRole::User,
+                vec![
+                    ContentBlock::ToolUse {
+                        id: "bad".into(),
+                        name: "search".into(),
+                        args: json!({}),
+                    },
+                    ContentBlock::ToolResult {
+                        tool_call_id: "bad".into(),
+                        tool_name: "search".into(),
+                        content: "data:image/png;base64,AAAA".into(),
+                        is_error: false,
+                        cache_control: None,
+                    },
+                ],
+            ),
+        ];
+        let body = payload(&req).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert!(input.iter().all(
+            |item| item.get("type").is_none() && item["content"].as_array().unwrap().len() == 1
+        ));
+        for (item, expected) in input.iter().zip([
+            "an unsigned thought",
+            redaction.as_str(),
+            "search",
+            "data:image/png;base64,AAAA",
+        ]) {
+            assert!(item["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected));
+        }
+    }
+
+    #[test]
+    fn refusal_done_recovers_missing_text_without_repeating_the_terminal_snapshot() {
+        let mut parser = ResponsesParser::new("gpt-6.1-sol".into(), None);
+        let mut out = parser
+            .parse(json!({"type":"response.refusal.delta","item_id":"m1","delta":"Cannot"}))
+            .unwrap();
+        out.extend(parser.parse(json!({"type":"response.refusal.done","item_id":"m1","refusal":"Cannot comply."})).unwrap());
+        out.extend(parser.parse(json!({"type":"response.completed","response":{"output":[{"id":"m1","type":"message","content":[{"type":"refusal","refusal":"Cannot comply."}]}]}})).unwrap());
+        assert!(
+            matches!(out.as_slice(), [StreamDelta::TextDelta { delta: first }, StreamDelta::TextDelta { delta: suffix }, StreamDelta::ResponseMeta { .. }] if first == "Cannot" && suffix == " comply.")
+        );
+    }
+
+    #[test]
+    fn index_only_arguments_done_uses_the_right_parallel_call_once() {
+        let mut parser = ResponsesParser::new("gpt-6.1-sol".into(), None);
+        for index in [1, 3] {
+            parser.parse(json!({"type":"response.output_item.added","output_index":index,
+                "item":{"id":"","type":"function_call","status":"in_progress","call_id":format!("c{index}"),"name":"search"}})).unwrap();
+            parser
+                .parse(
+                    json!({"type":"response.function_call_arguments.delta","output_index":index,
+                "delta":json!({"n":index}).to_string()}),
+                )
+                .unwrap();
+        }
+        for index in [3, 1] {
+            let done = parser
+                .parse(json!({"type":"response.function_call_arguments.done","output_index":index}))
+                .unwrap();
+            assert_eq!(
+                done,
+                vec![StreamDelta::ToolCall {
+                    id: format!("c{index}"),
+                    name: "search".into(),
+                    args: json!({"n":index})
+                }]
+            );
+            assert!(parser
+                .parse(
+                    json!({"type":"response.output_item.done","output_index":index,
+                "item":{"type":"function_call","call_id":format!("c{index}"),"name":"search"}})
+                )
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn incomplete_terminal_keeps_usage_but_never_dispatches_a_partial_function() {
+        let mut parser = ResponsesParser::new("gpt-6.1-sol".into(), None);
+        let events = parser.parse(json!({"type":"response.incomplete", "response":{
+            "incomplete_details":{"reason":"max_output_tokens"}, "usage":{"output_tokens":99}, "output":[
+                {"type":"message","content":[{"type":"output_text","text":"partial"}]},
+                {"type":"function_call","status":"incomplete","call_id":"a","name":"search","arguments":"{}"},
+                {"type":"function_call","call_id":"b","name":"search","arguments":"{\"q\":"}
+            ]}})).unwrap();
+        assert!(
+            matches!(events.as_slice(), [StreamDelta::TextDelta { .. }, StreamDelta::Usage { output_tokens: 99, .. }, StreamDelta::ResponseMeta { stop_reason, .. }] if stop_reason == "max_output_tokens")
+        );
     }
 
     #[test]

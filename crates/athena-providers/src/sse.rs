@@ -10,7 +10,7 @@ const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Per-chunk idle bound. Active long-running reasoning streams keep flowing;
 /// only a provider that stops sending data for this long aborts the stream.
-const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub struct SseDecoder {
@@ -91,12 +91,33 @@ impl SseDecoder {
     }
 }
 
-pub fn json_stream<F>(response: reqwest::Response, parser: F) -> DeltaStream
+pub fn json_stream<F>(response: reqwest::Response, mut parser: F) -> DeltaStream
 where
     F: FnMut(Value) -> Result<Vec<StreamDelta>, AthenaError> + Send + 'static,
 {
+    json_stream_with_finish(response, move |frame| match frame {
+        Some(value) => parser(value),
+        None => Ok(Vec::new()),
+    })
+}
+
+/// Some providers send final usage after the finish reason. Let the adapter
+/// flush once at [DONE] or clean EOF, but never on truncation by the transport.
+pub(crate) fn json_stream_with_finish<F>(response: reqwest::Response, parser: F) -> DeltaStream
+where
+    F: FnMut(Option<Value>) -> Result<Vec<StreamDelta>, AthenaError> + Send + 'static,
+{
+    json_stream_from(response.bytes_stream(), parser, CHUNK_IDLE_TIMEOUT)
+}
+
+fn json_stream_from<S, E, F>(source: S, parser: F, idle_timeout: Duration) -> DeltaStream
+where
+    S: futures::Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: Send + 'static,
+    F: FnMut(Option<Value>) -> Result<Vec<StreamDelta>, AthenaError> + Send + 'static,
+{
     let state = (
-        response.bytes_stream().boxed(),
+        source.boxed(),
         SseDecoder::default(),
         parser,
         VecDeque::new(),
@@ -105,7 +126,7 @@ where
     );
     Box::pin(stream::unfold(
         state,
-        |(mut source, mut decoder, mut parser, mut queue, mut done, mut terminal)| async move {
+        move |(mut source, mut decoder, mut parser, mut queue, mut done, mut terminal)| async move {
             loop {
                 if let Some(item) = queue.pop_front() {
                     return Some((item, (source, decoder, parser, queue, done, terminal)));
@@ -113,7 +134,7 @@ where
                 if done {
                     return None;
                 }
-                let next = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, source.next()).await;
+                let next = tokio::time::timeout(idle_timeout, source.next()).await;
                 let frames = match next {
                     Err(_elapsed) => {
                         done = true;
@@ -121,7 +142,9 @@ where
                             provider: "sse-transport".into(),
                             status: None,
                             retry_after_secs: None,
-                            message: "SSE stream idle timeout: no chunk arrived within 120s".into(),
+                            message: format!(
+                                "SSE stream idle timeout: no chunk arrived within {idle_timeout:?}"
+                            ),
                         })
                     }
                     Ok(Some(Ok(chunk))) => decoder.push(chunk),
@@ -146,14 +169,17 @@ where
                         queue.push_back(Err(error));
                     }
                     Ok(frames) => {
+                        let mut finish = done; // EOF, including an unterminated last frame
                         for frame in frames {
                             if frame == "[DONE]" {
                                 done = true;
                                 terminal = true;
-                                continue;
+                                finish = true;
+                                break;
                             }
-                            let parsed =
-                                serde_json::from_str::<Value>(&frame).map_err(AthenaError::from);
+                            let parsed = serde_json::from_str::<Value>(&frame)
+                                .map(Some)
+                                .map_err(AthenaError::from);
                             match parsed.and_then(&mut parser) {
                                 Ok(events) => {
                                     terminal |= events.iter().any(|event| {
@@ -165,7 +191,22 @@ where
                                     queue.push_back(Err(error));
                                     done = true;
                                     terminal = true;
+                                    finish = false;
                                     break;
+                                }
+                            }
+                        }
+                        if finish {
+                            match parser(None) {
+                                Ok(events) => {
+                                    terminal |= events.iter().any(|event| {
+                                        matches!(event, StreamDelta::ResponseMeta { .. })
+                                    });
+                                    queue.extend(events.into_iter().map(Ok));
+                                }
+                                Err(error) => {
+                                    queue.push_back(Err(error));
+                                    terminal = true;
                                 }
                             }
                         }
@@ -185,6 +226,69 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn finish_flushes_once_on_done_or_eof_and_ignores_trailing_frames() {
+        for input in ["data: 1\n\ndata: [DONE]\n\ndata: garbage\n\n", "data: 1"] {
+            let source = stream::iter([Ok::<_, ()>(Bytes::from_static(input.as_bytes()))]);
+            let mut flushed = false;
+            let mut deltas = json_stream_from(
+                source,
+                move |frame| match frame {
+                    Some(value) => Ok(vec![StreamDelta::TextDelta {
+                        delta: value.to_string(),
+                    }]),
+                    None => {
+                        assert!(!flushed);
+                        flushed = true;
+                        Ok(vec![StreamDelta::ResponseMeta {
+                            response_id: None,
+                            stop_reason: "stop".into(),
+                        }])
+                    }
+                },
+                CHUNK_IDLE_TIMEOUT,
+            );
+            assert!(
+                matches!(deltas.next().await, Some(Ok(StreamDelta::TextDelta { delta })) if delta == "1")
+            );
+            assert!(matches!(
+                deltas.next().await,
+                Some(Ok(StreamDelta::ResponseMeta { .. }))
+            ));
+            assert!(deltas.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_and_transport_failure_do_not_flush_or_silently_complete() {
+        let sources = [
+            stream::pending::<Result<Bytes, ()>>().boxed(),
+            stream::iter([Err::<Bytes, ()>(())]).boxed(),
+        ];
+        for source in sources {
+            let mut deltas = json_stream_from(
+                source,
+                |_| panic!("unexpected finish"),
+                Duration::from_millis(5),
+            );
+            assert!(matches!(
+                deltas.next().await,
+                Some(Err(AthenaError::Provider { status: None, .. }))
+            ));
+            assert!(deltas.next().await.is_none());
+        }
+        let mut truncated = json_stream_from(
+            stream::empty::<Result<Bytes, ()>>(),
+            |_| Ok(Vec::new()),
+            CHUNK_IDLE_TIMEOUT,
+        );
+        assert!(matches!(
+            truncated.next().await,
+            Some(Err(AthenaError::Protocol(_)))
+        ));
+        assert!(truncated.next().await.is_none());
+    }
+
     #[test]
     fn every_packet_split_preserves_unicode_and_multiline() {
         let raw = "event: ignored\r\n: heartbeat\r\ndata: {\"text\":\r\ndata: \"☃\"}\r\n\r\ndata: [DONE]\n\n";

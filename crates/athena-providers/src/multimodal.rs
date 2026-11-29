@@ -74,28 +74,20 @@ pub fn is_plain_text(segments: &[TextSegment]) -> bool {
 /// inclusive start, exclusive end, and parsed image. Malformed candidates
 /// are skipped past, never shadowing later valid markers.
 fn next_image(text: &str, from: usize) -> Option<(usize, usize, InlineImage)> {
-    let mut cursor = from;
-    while cursor < text.len() {
-        let data_at = text[cursor..]
-            .find(DATA_URI_PREFIX)
-            .map(|at| cursor + at);
-        let attach_at = text[cursor..].find(ATTACHMENT_TAG).map(|at| cursor + at);
-        let start = match (data_at, attach_at) {
-            (Some(data), Some(attach)) => data.min(attach),
-            (Some(data), None) => data,
-            (None, Some(attach)) => attach,
-            (None, None) => return None,
-        };
-        if text[start..].starts_with(DATA_URI_PREFIX) {
-            if let Some((end, image)) = parse_data_uri(text, start) {
-                return Some((start, end, image));
-            }
-            cursor = start + DATA_URI_PREFIX.len();
+    // A single pass also avoids repeatedly searching the entire suffix for
+    // the absent marker style in long same-format image batches.
+    for (at, _) in text[from..].match_indices(['d', '<']) {
+        let start = from + at;
+        let rest = &text[start..];
+        let parsed = if rest.starts_with(DATA_URI_PREFIX) {
+            parse_data_uri(text, start)
+        } else if rest.starts_with(ATTACHMENT_TAG) {
+            parse_attachment_tag(text, start)
         } else {
-            if let Some((end, image)) = parse_attachment_tag(text, start) {
-                return Some((start, end, image));
-            }
-            cursor = start + ATTACHMENT_TAG.len();
+            None
+        };
+        if let Some((end, image)) = parsed {
+            return Some((start, end, image));
         }
     }
     None
@@ -121,7 +113,7 @@ fn parse_data_uri(text: &str, start: usize) -> Option<(usize, InlineImage)> {
             break;
         }
     }
-    if data_end == 0 {
+    if !valid_base64(&separator[..data_end]) {
         return None;
     }
     let end = start + DATA_URI_PREFIX.len() + index + BASE64_SEPARATOR.len() + data_end;
@@ -136,14 +128,43 @@ fn parse_data_uri(text: &str, start: usize) -> Option<(usize, InlineImage)> {
 
 fn parse_attachment_tag(text: &str, start: usize) -> Option<(usize, InlineImage)> {
     let rest = &text[start + ATTACHMENT_TAG.len()..];
-    let close_rel = rest.find('>')?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None; // e.g. <attachments> or <attachment-preview>
+    }
+    let close_rel = rest.find(['<', '>'])?;
+    if rest.as_bytes()[close_rel] != b'>' {
+        return None; // An unclosed tag cannot consume the next valid one.
+    }
     let attributes = &rest[..close_rel];
-    let media_type = attribute_value(attributes, "media_type")?
-        .to_ascii_lowercase();
-    let data_base64 = attribute_value(attributes, "data")?;
-    if !media_type.starts_with("image/") || data_base64.is_empty() {
+    let mut attrs = attributes.strip_suffix('/').unwrap_or(attributes);
+    let (mut media_type, mut data_base64) = (None, None);
+    // Parse attributes in sequence: a name embedded in another value is
+    // not an attribute, and duplicate required fields are ambiguous.
+    while !attrs.trim().is_empty() {
+        let trimmed = attrs.trim_start();
+        if trimmed.len() == attrs.len() {
+            return None;
+        }
+        let (key, value) = trimmed.split_once('=')?;
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            return None;
+        }
+        let (value, next) = value.strip_prefix('"')?.split_once('"')?;
+        match key {
+            "media_type" if media_type.is_none() => media_type = Some(value.to_ascii_lowercase()),
+            "data" if data_base64.is_none() => data_base64 = Some(value),
+            "media_type" | "data" => return None,
+            _ => {}
+        }
+        attrs = next;
+    }
+    let media_type = media_type?;
+    let subtype = media_type.strip_prefix("image/")?;
+    let data_base64 = data_base64?;
+    if subtype.is_empty() || !subtype.bytes().all(is_subtype_char) || !valid_base64(data_base64) {
         return None;
     }
+    let data_base64 = data_base64.to_owned();
     let tag_start = start + ATTACHMENT_TAG.len();
     if close_rel > 0 && rest.as_bytes()[close_rel - 1] == b'/' {
         return Some((
@@ -170,25 +191,16 @@ fn parse_attachment_tag(text: &str, start: usize) -> Option<(usize, InlineImage)
     ))
 }
 
-fn attribute_value(attributes: &str, name: &str) -> Option<String> {
-    let pattern = format!("{name}=\"");
-    let mut search_from = 0usize;
-    while let Some(rel) = attributes[search_from..].find(&pattern) {
-        let at = search_from + rel;
-        // Attribute names must open at a boundary, not inside another value.
-        let boundary = attributes[..at]
-            .chars()
-            .next_back()
-            .is_none_or(|ch| ch.is_whitespace());
-        let value_start = at + pattern.len();
-        if boundary {
-            if let Some(end) = attributes[value_start..].find('"') {
-                return Some(attributes[value_start..value_start + end].to_owned());
-            }
-        }
-        search_from = value_start;
-    }
-    None
+fn valid_base64(data: &str) -> bool {
+    let unpadded = data.trim_end_matches('=');
+    let padding = data.len() - unpadded.len();
+    !unpadded.is_empty()
+        && unpadded.len() % 4 != 1
+        && padding <= 2
+        && (padding == 0 || data.len().is_multiple_of(4))
+        && unpadded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
 }
 
 #[cfg(test)]
@@ -258,6 +270,32 @@ mod tests {
             assert!(
                 is_plain_text(&split_at_images(&text)),
                 "expected plain text for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn lookalike_or_malformed_tags_do_not_shadow_valid_images() {
+        for invalid in [
+            r#"<attachments media_type="image/png" data="AAAA"/>"#,
+            r#"<attachment media_type="image/" data="AAAA"/>"#,
+            r#"<attachment media_type="image/png" data="not base64"/>"#,
+            r#"<attachment media_type="image/png" data="AAAA" data="BBBB"/>"#,
+            r#"<attachment note="foo media_type="image/png"" data="AAAA"/>"#,
+            "data:image/png;base64,AA=A",
+            "<attachment broken",
+        ] {
+            let prefix = format!("{invalid} Ω ");
+            let text = format!("{prefix}<attachment media_type=\"image/png\" data=\"eA==\"/>");
+            assert_eq!(
+                split_at_images(&text),
+                vec![
+                    TextSegment::Text(prefix),
+                    TextSegment::Image(InlineImage {
+                        media_type: "image/png".into(),
+                        data_base64: "eA==".into(),
+                    })
+                ]
             );
         }
     }

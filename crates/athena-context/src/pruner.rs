@@ -7,6 +7,8 @@
 //! markers. The raw stored turns are never mutated: pruning happens on the
 //! assembled projection only, so the store always retains original payloads.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use athena_contract::{ContentBlock, ConversationTurn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,8 +30,47 @@ const PRUNABLE_TOOLS: [&str; 2] = ["read_file", "grep_search"];
 /// Substrings that identify a mutating tool in a `ToolUse` name.
 const MUTATING_TOOL_MARKERS: [&str; 5] = ["edit", "write", "patch", "replace", "move"];
 
-/// Argument keys that turn a `read_file` into a ranged (partial) read.
-const RANGED_READ_KEYS: [&str; 4] = ["start_line", "end_line", "offset", "limit"];
+/// A partial observation only supersedes an earlier range it fully covers,
+/// in the same coordinate system. Unknown or mixed ranges never qualify.
+#[derive(Clone, Copy, Debug)]
+enum ReadScope {
+    Full,
+    Lines(u64, u64),
+    Offsets(u64, u64),
+    Unknown,
+}
+
+impl ReadScope {
+    fn from_args(args: &Value) -> Self {
+        let has = |key: &str| args.get(key).is_some();
+        let bound = |key: &str, default: u64| args.get(key).map_or(Some(default), Value::as_u64);
+        match (
+            has("start_line") || has("end_line"),
+            has("offset") || has("limit"),
+        ) {
+            (false, false) => Self::Full,
+            (true, false) => match (bound("start_line", 1), bound("end_line", u64::MAX)) {
+                (Some(start), Some(end)) if start >= 1 && end >= start => Self::Lines(start, end),
+                _ => Self::Unknown,
+            },
+            (false, true) => match (bound("offset", 0), bound("limit", u64::MAX)) {
+                (Some(start), Some(count)) => Self::Offsets(start, start.saturating_add(count)),
+                _ => Self::Unknown,
+            },
+            _ => Self::Unknown,
+        }
+    }
+
+    fn covers(self, earlier: Self) -> bool {
+        match (self, earlier) {
+            (Self::Full, _) => true,
+            (Self::Lines(a, b), Self::Lines(c, d)) | (Self::Offsets(a, b), Self::Offsets(c, d)) => {
+                a <= c && b >= d
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PruneStats {
@@ -43,16 +84,15 @@ pub struct PruneStats {
 struct ToolCall {
     /// Every path the call touches (an `apply_patch` may touch many).
     paths: Vec<String>,
-    /// True when a `read_file` used start/end/offset/limit arguments.
-    ranged: bool,
+    scope: ReadScope,
 }
 
 /// Compare paths by meaning, not by spelling: strip a leading `./` and
 /// normalize Windows separators.
 fn normalize_path(path: &str) -> String {
     path.trim()
-        .trim_start_matches("./")
         .replace('\\', "/")
+        .trim_start_matches("./")
         .to_owned()
 }
 
@@ -75,18 +115,18 @@ fn tool_paths(name: &str, args: &Value) -> Vec<String> {
     Vec::new()
 }
 
-/// Extract every path from `*** Update File: ` / `*** Add File: ` /
-/// `*** Delete File: ` headers in an apply-patch payload.
+/// Extract actual file directives, not indented context lines from a hunk.
 fn patch_paths(patch: &str) -> Vec<String> {
-    const MARKERS: [&str; 3] = [
+    const MARKERS: [&str; 4] = [
         "*** Update File: ",
         "*** Add File: ",
         "*** Delete File: ",
+        "*** Move to: ",
     ];
     let mut paths = Vec::new();
-    for line in patch.lines() {
+    for line in patch.lines().take_while(|line| *line != "*** End Patch") {
         for marker in MARKERS {
-            if let Some(path) = line.trim_start().strip_prefix(marker) {
+            if let Some(path) = line.strip_prefix(marker) {
                 let path = path.trim();
                 if !path.is_empty() {
                     paths.push(normalize_path(path));
@@ -120,30 +160,38 @@ pub fn prune_stale_tool_outputs(turns: &mut [ConversationTurn]) -> PruneStats {
     }
     // One pass to index every ToolUse by call id for path resolution, and
     // every paired ToolResult for failure detection.
-    let mut calls: Vec<(String, ToolCall)> = Vec::new();
-    let mut result_error: std::collections::BTreeMap<String, bool> = Default::default();
-    for turn in turns.iter() {
+    let mut calls = BTreeMap::new();
+    let mut failed = BTreeSet::new();
+    // Keep chronological order per path so the marker identifies the first
+    // usable successor, without repeatedly parsing multi-file patches.
+    let mut successors: BTreeMap<String, Vec<(usize, String, ReadScope)>> = BTreeMap::new();
+    for (index, turn) in turns.iter().enumerate() {
         for block in &turn.blocks {
             match block {
                 ContentBlock::ToolUse { id, name, args } => {
-                    calls.push((
-                        id.clone(),
-                        ToolCall {
-                            paths: tool_paths(name, args),
-                            ranged: RANGED_READ_KEYS
-                                .iter()
-                                .any(|key| args.get(key).is_some()),
-                        },
-                    ));
+                    let paths = tool_paths(name, args);
+                    let scope = if name == "read_file" {
+                        ReadScope::from_args(args)
+                    } else {
+                        ReadScope::Full
+                    };
+                    if name == "read_file" || is_mutating_tool(name) {
+                        for path in &paths {
+                            successors.entry(path.clone()).or_default().push((
+                                index,
+                                id.clone(),
+                                scope,
+                            ));
+                        }
+                    }
+                    calls.insert(id.clone(), ToolCall { paths, scope });
                 }
                 ContentBlock::ToolResult {
                     tool_call_id,
-                    is_error,
+                    is_error: true,
                     ..
                 } => {
-                    result_error
-                        .entry(tool_call_id.clone())
-                        .or_insert(*is_error);
+                    failed.insert(tool_call_id.clone());
                 }
                 _ => {}
             }
@@ -170,21 +218,21 @@ pub fn prune_stale_tool_outputs(turns: &mut [ConversationTurn]) -> PruneStats {
             {
                 continue;
             }
-            let Some((_, call)) = calls.iter().find(|(id, _)| id == tool_call_id) else {
+            let Some(call) = calls.get(tool_call_id) else {
                 continue;
             };
-            // A full-file read is only superseded by a *complete* successor;
-            // ranged reads cover their own earlier ranged reads.
-            let candidate_is_full_read = tool_name == "read_file" && !call.ranged;
-            let superseding = call.paths.iter().find_map(|path| {
-                superseding_turn_index(
-                    turns,
-                    index,
-                    path,
-                    candidate_is_full_read,
-                    &result_error,
-                )
-            });
+            let superseding = call
+                .paths
+                .iter()
+                .filter_map(|path| {
+                    let candidates = successors.get(path)?;
+                    let later = candidates.partition_point(|(turn, _, _)| *turn <= index);
+                    candidates[later..]
+                        .iter()
+                        .find(|(_, id, scope)| !failed.contains(id) && scope.covers(call.scope))
+                        .map(|(turn, _, _)| *turn)
+                })
+                .min();
             let Some(superseding) = superseding else {
                 continue;
             };
@@ -203,46 +251,6 @@ pub fn prune_stale_tool_outputs(turns: &mut [ConversationTurn]) -> PruneStats {
         }
     }
     stats
-}
-
-fn superseding_turn_index(
-    turns: &[ConversationTurn],
-    candidate_index: usize,
-    path: &str,
-    candidate_is_full_read: bool,
-    result_error: &std::collections::BTreeMap<String, bool>,
-) -> Option<usize> {
-    for (index, turn) in turns.iter().enumerate().skip(candidate_index + 1) {
-        for block in &turn.blocks {
-            if let ContentBlock::ToolUse { id, name, args } = block {
-                let same_path = tool_paths(name, args)
-                    .iter()
-                    .any(|candidate| candidate == path);
-                if !same_path {
-                    continue;
-                }
-                // A ranged read never clobbers an earlier full-file read;
-                // full reads and mutating tools supersede everything.
-                let superseder_ranged =
-                    RANGED_READ_KEYS.iter().any(|key| args.get(key).is_some());
-                let ranged_clobber =
-                    name == "read_file" && superseder_ranged && candidate_is_full_read;
-                if ranged_clobber {
-                    continue;
-                }
-                if !(name == "read_file" || is_mutating_tool(name)) {
-                    continue;
-                }
-                // A superseding call whose own paired result failed did not
-                // actually observe or rewrite the path; it supersedes nothing.
-                if result_error.get(id).copied() == Some(true) {
-                    continue;
-                }
-                return Some(index);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
