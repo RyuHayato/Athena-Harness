@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/athena-contract",
+    "crates/athena-providers",
+    "crates/athena-context",
+    "crates/athena-tools",
+    "crates/athena-runtime",
+    "crates/athena-protocols",
+    "crates/athena-cli",
+    "crates/athena-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+[workspace.dependencies]
+athena-contract = { path = "crates/athena-contract" }
+athena-providers = { path = "crates/athena-providers" }
+athena-context = { path = "crates/athena-context" }
+athena-tools = { path = "crates/athena-tools" }
+athena-runtime = { path = "crates/athena-runtime" }
+athena-protocols = { path = "crates/athena-protocols" }
+athena-cli = { path = "crates/athena-cli" }
+
+tokio = { version = "1.43", features = ["full"] }
+async-trait = "0.1"
+futures = "0.3"
+pin-project-lite = "0.2"
+bytes = "1.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls", "gzip"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+thiserror = "2.0"
+anyhow = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
+regex = "1.11"
+ignore = "0.4"
+walkdir = "2.5"
+uuid = { version = "1.12", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tempfile = "3.15"
+dirs = "6.0"
