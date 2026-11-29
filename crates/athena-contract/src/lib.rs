@@ -408,6 +408,66 @@ pub struct SessionSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub provider_id: String,
+    pub model_id: String,
+    pub wire_protocol: WireProtocol,
+    pub context_window: Option<usize>,
+    pub supports_tools: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectoryFormat {
+    AtroposJsonl,
+    OpenhandsJsonl,
+    Markdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSpec {
+    pub slug: String,
+    pub prompt: String,
+    pub phase: TaskPhase,
+    pub target: Option<ModelTarget>,
+    pub isolate_worktree: bool,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentResult {
+    pub slug: String,
+    pub session_id: String,
+    pub worktree_path: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub final_response: String,
+    pub diff_summary: String,
+    pub succeeded: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticEntry {
+    pub file: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub severity: String,
+    pub code: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheTelemetrySnapshot {
+    pub session_id: String,
+    pub total_input_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cost_usd: f64,
+    pub estimated_savings_usd: f64,
+    pub prefix_invalidations: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillSummary {
     pub name: String,
     pub description: String,
@@ -472,6 +532,12 @@ pub trait ProviderAdapter: Send + Sync {
     fn wire_protocol(&self) -> WireProtocol;
     async fn stream(&self, req: ModelInvocationRequest) -> Result<DeltaStream, AthenaError>;
     async fn compact(&self, req: ModelInvocationRequest) -> Result<CompactionResult, AthenaError>;
+    async fn discover_models(
+        &self,
+        _base_url: Option<&str>,
+    ) -> Result<Vec<DiscoveredModel>, AthenaError> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -520,6 +586,44 @@ pub trait ContextEngine: Send + Sync {
     ) -> ModelInvocationRequest;
 
     fn model_context_tools(&self) -> Vec<Arc<dyn Tool>>;
+
+    fn estimate_token_pressure(
+        &self,
+        turns: &[ConversationTurn],
+        max_context_tokens: usize,
+    ) -> f32 {
+        if max_context_tokens == 0 {
+            return 0.0;
+        }
+        let approx_chars: usize = turns
+            .iter()
+            .flat_map(|t| &t.blocks)
+            .map(|b| match b {
+                ContentBlock::Text { text, .. } | ContentBlock::Thinking { text, .. } => text.len(),
+                ContentBlock::EncryptedReasoning { encrypted_content } => {
+                    encrypted_content.len() / 2
+                }
+                ContentBlock::Compaction { payload, .. } => payload.len(),
+                ContentBlock::ToolUse { name, args, .. } => name.len() + args.to_string().len(),
+                ContentBlock::ToolResult { content, .. } => content.len(),
+            })
+            .sum();
+        ((approx_chars / 4) as f32 / max_context_tokens as f32).clamp(0.0, 1.0)
+    }
+
+    fn record_usage(
+        &self,
+        _session_id: &str,
+        _input_tokens: u64,
+        _cached_tokens: u64,
+        _output_tokens: u64,
+        _cost_usd: f64,
+    ) {
+    }
+
+    fn cache_telemetry(&self, _session_id: &str) -> Option<CacheTelemetrySnapshot> {
+        None
+    }
 }
 
 #[async_trait]
@@ -528,6 +632,13 @@ pub trait ToolsetProvider: Send + Sync {
     async fn snapshot_workspace(&self, cwd: &Path, label: &str) -> Result<String, AthenaError>;
     async fn restore_snapshot(&self, cwd: &Path, sha: &str) -> Result<(), AthenaError>;
     async fn generate_repo_map(&self, root: &Path) -> Result<String, AthenaError>;
+    async fn collect_diagnostics(
+        &self,
+        _cwd: &Path,
+        _changed_paths: &[PathBuf],
+    ) -> Result<Vec<DiagnosticEntry>, AthenaError> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -597,6 +708,32 @@ pub trait HarnessKernel: Send + Sync {
         session_id: &str,
     ) -> Result<Arc<dyn HarnessSession>, AthenaError>;
     async fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, AthenaError>;
+    async fn run_swarm(
+        &self,
+        _cwd: PathBuf,
+        _specs: Vec<SubagentSpec>,
+        _max_concurrency: usize,
+    ) -> Result<Vec<SubagentResult>, AthenaError> {
+        Err(AthenaError::Tool {
+            tool: "swarm".into(),
+            message: "swarm coordinator not configured".into(),
+        })
+    }
+    async fn export_trajectory(
+        &self,
+        _session_id: &str,
+        _format: TrajectoryFormat,
+    ) -> Result<String, AthenaError> {
+        Err(AthenaError::Storage(
+            "trajectory export not configured".into(),
+        ))
+    }
+    async fn discover_models(
+        &self,
+        _base_url: Option<&str>,
+    ) -> Result<Vec<DiscoveredModel>, AthenaError> {
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(test)]
