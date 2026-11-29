@@ -1,5 +1,8 @@
 //! Polymorphic editing and workspace tools.
+pub mod diagnostics;
 pub mod edit;
+pub mod list_dir;
+pub mod preview_diff;
 pub mod repomap;
 pub mod shadow_git;
 pub mod shell;
@@ -9,8 +12,8 @@ pub mod truncator;
 pub mod worktree;
 use async_trait::async_trait;
 use athena_contract::{
-    ApprovalDecision, ApprovalGate, ApprovalRequest, AthenaError, EditStrategy, SandboxMode, Tool,
-    ToolExecutionContext, ToolOutput, ToolSchema, ToolsetProvider,
+    ApprovalDecision, ApprovalGate, ApprovalRequest, AthenaError, DiagnosticEntry, EditStrategy,
+    SandboxMode, Tool, ToolExecutionContext, ToolOutput, ToolSchema, ToolsetProvider,
 };
 use serde_json::{json, Value};
 use std::{
@@ -82,12 +85,12 @@ fn path_in_ctx(
     }
 }
 fn future_path_in_ctx(raw: &str, ctx: &ToolExecutionContext) -> Result<PathBuf, AthenaError> {
-    let root = ctx.cwd.canonicalize()?;
-    let input = Path::new(raw);
+    let root = strip_verbatim(&ctx.cwd.canonicalize()?);
+    let input = strip_verbatim(Path::new(raw));
     let candidate = if input.is_absolute() {
         input.to_path_buf()
     } else {
-        root.join(input)
+        root.join(&input)
     };
     if ctx.sandbox_mode == SandboxMode::Restricted {
         if candidate
@@ -112,7 +115,7 @@ fn future_path_in_ctx(raw: &str, ctx: &ToolExecutionContext) -> Result<PathBuf, 
                 message: "invalid worktree path".into(),
             })?;
         }
-        if !existing.canonicalize()?.starts_with(&root) {
+        if !strip_verbatim(&existing.canonicalize()?).starts_with(&root) {
             return Err(AthenaError::Tool {
                 tool: "worktree".into(),
                 message: "worktree path escapes workspace through a symlink".into(),
@@ -121,6 +124,17 @@ fn future_path_in_ctx(raw: &str, ctx: &ToolExecutionContext) -> Result<PathBuf, 
     }
     Ok(candidate)
 }
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(plain) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(plain)
+    } else {
+        path.to_path_buf()
+    }
+}
 struct ReadTool;
 struct WriteFileTool;
 struct EditTool {
@@ -128,16 +142,215 @@ struct EditTool {
 }
 struct ShellTool;
 struct GrepTool;
+struct DiagnosticsTool;
+struct ListDirTool;
+struct PreviewDiffTool;
 struct WorktreeCreateTool;
 struct WorktreeListTool;
 struct WorktreeDiffTool;
 struct WorktreePruneTool;
+
+fn parse_hash_edits(args: &Value) -> Result<Vec<edit::hashline::HashEdit>, AthenaError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EditArgs {
+        operation: String,
+        start_line: usize,
+        start_hash: String,
+        end_line: Option<usize>,
+        end_hash: Option<String>,
+        #[serde(default)]
+        replacement: String,
+    }
+    let fail = |message: String| AthenaError::Tool {
+        tool: "hashline_edit".into(),
+        message,
+    };
+    let raw = if let Some(edits) = args.get("edits") {
+        if [
+            "operation",
+            "start_line",
+            "start_hash",
+            "end_line",
+            "end_hash",
+            "replacement",
+        ]
+        .iter()
+        .any(|key| args.get(*key).is_some())
+        {
+            return Err(fail(
+                "provide either edits or a single edit, not both".into(),
+            ));
+        }
+        let edits = edits
+            .as_array()
+            .ok_or_else(|| fail("edits must be an array".into()))?;
+        if edits.is_empty() {
+            return Err(fail("edits must not be empty".into()));
+        }
+        edits.clone()
+    } else {
+        let mut edit = args
+            .as_object()
+            .cloned()
+            .ok_or_else(|| fail("expected object arguments".into()))?;
+        edit.remove("path");
+        vec![Value::Object(edit)]
+    };
+    raw.into_iter()
+        .map(|item| {
+            let item: EditArgs =
+                serde_json::from_value(item).map_err(|error| fail(error.to_string()))?;
+            let kind = match item.operation.as_str() {
+                "replace_range" => edit::hashline::HashEditKind::ReplaceRange,
+                "insert_after" => edit::hashline::HashEditKind::InsertAfter,
+                "delete_range" => edit::hashline::HashEditKind::DeleteRange,
+                _ => return Err(fail(format!("unknown operation: {}", item.operation))),
+            };
+            Ok(edit::hashline::HashEdit {
+                kind,
+                start_line: item.start_line,
+                start_hash: item.start_hash,
+                end_line: item.end_line,
+                end_hash: item.end_hash,
+                replacement: item.replacement,
+            })
+        })
+        .collect()
+}
+
+#[async_trait]
+impl Tool for DiagnosticsTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "diagnostics".into(),
+            description: "Collect structured compiler diagnostics for changed files, or detect workspace languages when no paths are supplied".into(),
+            input_schema: json!({"type":"object","properties":{"changed_paths":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}),
+            defer_loading: false, read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let mut paths = Vec::new();
+        if let Some(raw_paths) = args.get("changed_paths") {
+            let raw_paths = raw_paths.as_array().ok_or_else(|| AthenaError::Tool {
+                tool: "diagnostics".into(),
+                message: "changed_paths must be an array of paths".into(),
+            })?;
+            for path in raw_paths {
+                let path = path.as_str().ok_or_else(|| AthenaError::Tool {
+                    tool: "diagnostics".into(),
+                    message: "changed_paths entries must be strings".into(),
+                })?;
+                // Deleted paths are useful language signals too.
+                paths.push(future_path_in_ctx(path, ctx)?);
+            }
+        }
+        let diagnostics = diagnostics::collect_diagnostics(&ctx.cwd, &paths).await?;
+        output(serde_json::to_string(&diagnostics)?)
+    }
+}
+
+#[async_trait]
+impl Tool for ListDirTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "list_dir".into(),
+            description: "List a bounded, gitignore-aware directory tree with file sizes".into(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"max_depth":{"type":"integer","minimum":0},"max_entries":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":0}},"additionalProperties":false}),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let raw_path = if args.get("path").is_some() {
+            argstr(&args, "path")?
+        } else {
+            "."
+        };
+        let path = path_in_ctx(raw_path, ctx, true)?;
+        output(list_dir::list_dir(
+            &path,
+            bounded_usize(&args, "max_depth", 4, 32)?,
+            bounded_usize(&args, "max_entries", 500, 10_000)?,
+            bounded_usize(&args, "max_bytes", 32_768, 131_072)?,
+        )?)
+    }
+}
+
+fn bounded_usize(
+    args: &Value,
+    key: &str,
+    default: usize,
+    maximum: usize,
+) -> Result<usize, AthenaError> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .map(|n| n.min(maximum as u64) as usize)
+            .ok_or_else(|| AthenaError::Tool {
+                tool: "arguments".into(),
+                message: format!("{key} must be a nonnegative integer"),
+            }),
+    }
+}
+
+#[async_trait]
+impl Tool for PreviewDiffTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "preview_diff".into(),
+            description: "Preview a structured patch or unique string replacement as a unified diff without changing files".into(),
+            input_schema: json!({"type":"object","properties":{"patch":{"type":"string"},"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"max_bytes":{"type":"integer","minimum":0}},"oneOf":[{"required":["patch"],"not":{"anyOf":[{"required":["path"]},{"required":["old_string"]},{"required":["new_string"]}]}},{"required":["path","old_string","new_string"],"not":{"required":["patch"]}}],"additionalProperties":false}),
+            defer_loading: false, read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let max_bytes = bounded_usize(&args, "max_bytes", 65_536, 262_144)?;
+        let root = ctx.cwd.canonicalize()?;
+        let changes = if args.get("patch").is_some() {
+            if ["path", "old_string", "new_string"]
+                .iter()
+                .any(|key| args.get(*key).is_some())
+            {
+                return Err(AthenaError::Tool {
+                    tool: "preview_diff".into(),
+                    message: "provide a patch or a replacement, not both".into(),
+                });
+            }
+            edit::apply_patch::preview_patch(&root, argstr(&args, "patch")?)?
+        } else {
+            let path = path_in_ctx(argstr(&args, "path")?, ctx, true)?;
+            let original = std::fs::read_to_string(&path)?;
+            let changed = edit::str_replace::preview_replace(
+                &original,
+                argstr(&args, "old_string")?,
+                argstr(&args, "new_string")?,
+            )?;
+            std::collections::BTreeMap::from([(path, Some(changed))])
+        };
+        output(preview_diff::render_changes(&root, &changes, max_bytes)?)
+    }
+}
 #[async_trait]
 impl Tool for WriteFileTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "write_file".into(),
-            description: "Create a new UTF-8 file or overwrite an existing file inside the workspace".into(),
+            description:
+                "Create a new UTF-8 file or overwrite an existing file inside the workspace".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -167,7 +380,11 @@ impl Tool for WriteFileTool {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&candidate, content)?;
-        output(format!("wrote {} bytes to {}", content.len(), candidate.display()))
+        output(format!(
+            "wrote {} bytes to {}",
+            content.len(),
+            candidate.display()
+        ))
     }
 }
 #[async_trait]
@@ -226,7 +443,7 @@ impl Tool for EditTool {
             ),
             EditStrategy::StrReplace => (
                 "str_replace",
-                "Replace an exact unique string occurrence in an existing file",
+                "Replace a unique string, tolerating line endings and a uniform indentation shift when exact matching fails",
                 json!({
                     "type": "object",
                     "properties": {
@@ -250,9 +467,32 @@ impl Tool for EditTool {
                         "start_hash": { "type": "string" },
                         "end_line": { "type": "integer" },
                         "end_hash": { "type": "string" },
-                        "replacement": { "type": "string" }
+                        "replacement": { "type": "string" },
+                        "edits": {
+                            "type": "array", "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "operation": { "type": "string", "enum": ["replace_range", "insert_after", "delete_range"] },
+                                    "start_line": { "type": "integer", "minimum": 1 },
+                                    "start_hash": { "type": "string" },
+                                    "end_line": { "type": "integer", "minimum": 1 },
+                                    "end_hash": { "type": "string" },
+                                    "replacement": { "type": "string" }
+                                },
+                                "required": ["operation", "start_line", "start_hash"],
+                                "additionalProperties": false
+                            }
+                        }
                     },
-                    "required": ["path", "operation", "start_line", "start_hash"],
+                    "required": ["path"],
+                    "oneOf": [
+                        { "required": ["operation", "start_line", "start_hash"], "not": { "required": ["edits"] } },
+                        { "required": ["edits"], "not": { "anyOf": [
+                            {"required":["operation"]}, {"required":["start_line"]}, {"required":["start_hash"]},
+                            {"required":["end_line"]}, {"required":["end_hash"]}, {"required":["replacement"]}
+                        ] } }
+                    ],
                     "additionalProperties": false
                 }),
             ),
@@ -283,33 +523,19 @@ impl Tool for EditTool {
             }
             EditStrategy::Hashline => {
                 let p = path_in_ctx(argstr(&a, "path")?, c, true)?;
-                let kind = match argstr(&a, "operation")? {
-                    "replace_range" => edit::hashline::HashEditKind::ReplaceRange,
-                    "insert_after" => edit::hashline::HashEditKind::InsertAfter,
-                    "delete_range" => edit::hashline::HashEditKind::DeleteRange,
-                    _ => {
-                        return Err(AthenaError::Tool {
-                            tool: "hashline_edit".into(),
-                            message: "unknown operation".into(),
-                        })
-                    }
-                };
-                let e = edit::hashline::HashEdit {
-                    kind,
-                    start_line: a["start_line"].as_u64().unwrap_or(0) as usize,
-                    start_hash: argstr(&a, "start_hash")?.into(),
-                    end_line: a
-                        .get("end_line")
-                        .and_then(Value::as_u64)
-                        .map(|x| x as usize),
-                    end_hash: a.get("end_hash").and_then(Value::as_str).map(str::to_owned),
-                    replacement: a
-                        .get("replacement")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                };
-                edit::hashline::apply_hashline_edits(p, &[e])?;
+                let edits = parse_hash_edits(&a).map_err(|error| {
+                    let text = std::fs::read_to_string(&p).unwrap_or_default();
+                    edit::error_with_neighborhood(
+                        "hashline_edit",
+                        error,
+                        &text,
+                        "",
+                        a.get("start_line")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| usize::try_from(n).ok()),
+                    )
+                })?;
+                edit::hashline::apply_hashline_edits(p, &edits).map_err(edit::render_error)?;
                 "edit applied".to_string()
             }
         };
@@ -476,6 +702,9 @@ impl ToolsetProvider for AthenaToolset {
             Arc::new(EditTool { strategy }),
             Arc::new(ShellTool),
             Arc::new(GrepTool),
+            Arc::new(DiagnosticsTool),
+            Arc::new(ListDirTool),
+            Arc::new(PreviewDiffTool),
             Arc::new(WorktreeCreateTool),
             Arc::new(WorktreeListTool),
             Arc::new(WorktreeDiffTool),
@@ -490,5 +719,12 @@ impl ToolsetProvider for AthenaToolset {
     }
     async fn generate_repo_map(&self, root: &Path) -> Result<String, AthenaError> {
         Ok(repomap::generate_repo_map(root, 12_000))
+    }
+    async fn collect_diagnostics(
+        &self,
+        cwd: &Path,
+        changed_paths: &[PathBuf],
+    ) -> Result<Vec<DiagnosticEntry>, AthenaError> {
+        diagnostics::collect_diagnostics(cwd, changed_paths).await
     }
 }

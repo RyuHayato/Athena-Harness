@@ -201,3 +201,37 @@ pub fn pressure_with_input_override(
         (estimated_input_tokens as f64 / estimate.available_input_tokens as f64).min(1.0) as f32
     }
 }
+
+/// Evaluate cumulative session usage against a `BudgetPolicy`. Returns the
+/// complete `session budget exceeded: ...` message when either cap is
+/// exceeded, or `None` while the session remains within budget. Non-finite
+/// or negative cost caps are treated as unconfigured.
+pub fn budget_violation(
+    policy: &BudgetPolicy,
+    session_tokens: u64,
+    session_cost_usd: f64,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let max_cost = policy
+        .max_session_cost_usd
+        .filter(|limit| limit.is_finite() && *limit >= 0.0);
+    if max_cost.is_some_and(|limit| session_cost_usd > limit) {
+        parts.push(format!(
+            "cumulative cost ${:.6} exceeds cap ${:.6}",
+            session_cost_usd,
+            max_cost.expect("cost cap checked above")
+        ));
+    }
+    if let Some(limit) = policy.max_session_tokens {
+        if session_tokens > limit {
+            parts.push(format!(
+                "cumulative {session_tokens} tokens exceeds cap {limit} tokens"
+            ));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("session budget exceeded: {}", parts.join("; ")))
+    }
+}

@@ -17,20 +17,31 @@ use tokio::{
     time::timeout,
 };
 
+use crate::{a2a::A2aHub, bench};
+
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const BENCH_TIMEOUT: Duration = Duration::from_secs(600);
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 #[derive(Clone)]
 pub struct GatewayServer {
     kernel: Arc<dyn HarnessKernel>,
     bearer_token: Option<Arc<str>>,
     sessions: Arc<Mutex<HashMap<String, Arc<dyn HarnessSession>>>>,
+    a2a: Arc<A2aHub>,
 }
 
 impl GatewayServer {
     pub fn new(kernel: Arc<dyn HarnessKernel>, bearer_token: Option<String>) -> Self {
-        Self { kernel, bearer_token: bearer_token.map(Arc::from), sessions: Arc::new(Mutex::new(HashMap::new())) }
+        let a2a = Arc::new(A2aHub::new(kernel.clone()));
+        Self {
+            kernel,
+            bearer_token: bearer_token.map(Arc::from),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            a2a,
+        }
     }
 
     /// Serve accepted connections until the listener closes or this future is cancelled.
@@ -65,17 +76,32 @@ impl GatewayServer {
                 return Ok(());
             }
         }
+        let path = request.path.split('?').next().unwrap_or(&request.path).to_owned();
         let body: Value = if request.body.is_empty() { json!({}) } else {
             match serde_json::from_slice(&request.body) {
                 Ok(value) => value,
-                Err(error) => { write_response(&mut write, 400, json!({"error":format!("invalid JSON: {error}")})).await?; return Ok(()); }
+                Err(error) => {
+                    if path == "/a2a" { write_response(&mut write, 400, crate::a2a::parse_error_response()).await?; }
+                    else { write_response(&mut write, 400, json!({"error":format!("invalid JSON: {error}")})).await?; }
+                    return Ok(());
+                }
             }
         };
-        let path = request.path.split('?').next().unwrap_or(&request.path);
-        match (request.method.as_str(), path) {
+        match (request.method.as_str(), path.as_str()) {
             ("GET", "/v1/health") => write_response(&mut write, 200, json!({"status":"ok"})).await?,
             ("POST", "/v1/sessions") => self.create_session(body, &mut write).await?,
             ("POST", "/v1/swarm") => self.run_swarm(body, &mut write).await?,
+            ("GET", "/.well-known/agent.json") => {
+                let host = request.headers.get("host").cloned().unwrap_or_default();
+                let base = if host.is_empty() { "http://localhost".to_owned() } else { format!("http://{host}") };
+                write_response(&mut write, 200, serde_json::to_value(self.a2a.agent_card(&base))?).await?
+            }
+            ("POST", "/a2a") => {
+                let (status, payload) = self.a2a.handle_rpc(&body).await;
+                write_response(&mut write, status, payload).await?
+            }
+            ("GET", "/dashboard") => write_raw(&mut write, 200, "text/html; charset=utf-8", DASHBOARD_HTML.as_bytes()).await?,
+            ("POST", "/v1/bench") => self.run_bench(body, &mut write).await?,
             ("POST", route) if route.starts_with("/v1/sessions/") && route.ends_with("/prompt") => {
                 let id = &route["/v1/sessions/".len()..route.len() - "/prompt".len()];
                 if id.is_empty() || id.contains('/') { write_response(&mut write, 404, json!({"error":"session not found"})).await?; }
@@ -175,6 +201,20 @@ impl GatewayServer {
         }
     }
 
+    async fn run_bench<W: AsyncWrite + Unpin>(&self, body: Value, writer: &mut W) -> Result<(), AthenaError> {
+        let tasks = match bench::parse_eval_tasks(&body) {
+            Ok(tasks) => tasks,
+            Err(error) => { write_response(writer, 400, json!({"error":error.to_string()})).await?; return Ok(()); }
+        };
+        let k = bench::parse_k(&body);
+        let max_concurrency = bench::parse_concurrency(&body);
+        match timeout(BENCH_TIMEOUT, self.kernel.run_eval_suite(tasks, k, max_concurrency)).await {
+            Ok(Ok(report)) => write_response(writer, 200, serde_json::to_value(report)?).await,
+            Ok(Err(error)) => write_response(writer, 500, json!({"error":error.to_string()})).await,
+            Err(_) => write_response(writer, 504, json!({"error":"benchmark suite timed out after 600 seconds"})).await,
+        }
+    }
+
     async fn session(&self, id: &str) -> Option<Arc<dyn HarnessSession>> { self.sessions.lock().await.get(id).cloned() }
 }
 
@@ -238,9 +278,13 @@ async fn read_request<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> io::Re
 
 async fn write_response<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, body: Value) -> Result<(), AthenaError> {
     let payload = serde_json::to_vec(&body)?;
+    write_raw(writer, status, "application/json", &payload).await
+}
+
+async fn write_raw<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, content_type: &str, payload: &[u8]) -> Result<(), AthenaError> {
     let reason = match status { 200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found", 408 => "Request Timeout", 500 => "Internal Server Error", 504 => "Gateway Timeout", _ => "Error" };
-    writer.write_all(format!("HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", payload.len()).as_bytes()).await?;
-    writer.write_all(&payload).await?; writer.flush().await?; Ok(())
+    writer.write_all(format!("HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", payload.len()).as_bytes()).await?;
+    writer.write_all(payload).await?; writer.flush().await?; Ok(())
 }
 
 async fn write_chunk<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> Result<(), AthenaError> {

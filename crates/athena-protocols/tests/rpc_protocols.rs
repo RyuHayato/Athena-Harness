@@ -36,7 +36,7 @@ async fn rpc_newline_framing_round_trips_json_without_stdout_side_channels() {
 fn rpc_server_exposes_only_athena_tools_with_json_schemas() {
     let tools = server::tool_definitions();
     let tools = tools.as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 9);
     for tool in tools {
         assert!(tool["name"].as_str().unwrap().starts_with("athena_"));
         assert_eq!(tool["inputSchema"]["type"], "object");

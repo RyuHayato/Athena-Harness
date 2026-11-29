@@ -141,7 +141,7 @@ pub async fn run_shell(
         c.as_std_mut().process_group(0);
     }
     let mut child = c
-        .current_dir(&ctx.cwd)
+        .current_dir(crate::strip_verbatim(&ctx.cwd))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -82,14 +82,23 @@ struct SessionState {
     wire_protocol: Option<WireProtocol>,
     budget_estimate: Option<BudgetEstimate>,
     budget_policy: BudgetPolicy,
+    /// Per-session guardrail override installed by `context_set_budget`.
+    /// Survives engine-policy refreshes across assemblies.
+    dynamic_budget_policy: Option<BudgetPolicy>,
     budget_target_key: Option<String>,
     last_assembled_target: Option<ModelTarget>,
     last_assembled_target_key: Option<String>,
     last_assembled_prefix_fingerprint: Option<String>,
+    last_request_at: Option<chrono::DateTime<chrono::Utc>>,
     telemetry_by_target: BTreeMap<String, CacheTelemetry>,
 }
 
 impl SessionState {
+    /// Dynamic `context_set_budget` caps win over the engine-wide policy.
+    fn effective_budget_policy(&self) -> BudgetPolicy {
+        self.dynamic_budget_policy.unwrap_or(self.budget_policy)
+    }
+
     fn turns_since_compaction(&self) -> usize {
         self.seen_turn_ids
             .len()
@@ -273,12 +282,50 @@ impl ContextStore {
         ))
     }
 
+    /// The guardrail policy that governs this session: a dynamic
+    /// `context_set_budget` override when present, otherwise the engine-wide
+    /// policy observed during the latest assembly.
+    pub(crate) fn effective_budget_policy(
+        &self,
+        session_id: &str,
+        fallback: BudgetPolicy,
+    ) -> BudgetPolicy {
+        self.sessions
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_id)
+            .map(SessionState::effective_budget_policy)
+            .unwrap_or(fallback)
+    }
+
+    /// Cumulative `(input + output) tokens` and cost recorded for a session
+    /// across every model target it has touched.
+    pub(crate) fn cumulative_session_usage(&self, session_id: &str) -> (u64, f64) {
+        let sessions = self.sessions.read().unwrap_or_else(|p| p.into_inner());
+        sessions
+            .get(session_id)
+            .map(|state| {
+                state
+                    .telemetry_by_target
+                    .values()
+                    .fold((0u64, 0.0f64), |(tokens, cost), telemetry| {
+                        (
+                            tokens
+                                .saturating_add(telemetry.input_tokens)
+                                .saturating_add(telemetry.output_tokens),
+                            finite_saturating_add(cost, telemetry.cost_usd),
+                        )
+                    })
+            })
+            .unwrap_or((0, 0.0))
+    }
+
     pub(crate) fn assemble_turns(
         &self,
         session_id: &str,
         target: &ModelTarget,
         mut turns: Vec<ConversationTurn>,
-    ) -> Vec<ConversationTurn> {
+    ) -> (Vec<ConversationTurn>, Option<i64>) {
         let mut sessions = self
             .sessions
             .write()
@@ -308,7 +355,14 @@ impl ContextStore {
         }
         state.apply_overrides(&mut turns);
         state.turns = turns;
-        state.projected_turns()
+        // Observed inter-request idle gap drives adaptive Anthropic cache
+        // TTL selection for the static prefix.
+        let now = Utc::now();
+        let idle_gap_secs = state
+            .last_request_at
+            .map(|last| (now - last).num_seconds());
+        state.last_request_at = Some(now);
+        (state.projected_turns(), idle_gap_secs)
     }
 
     pub fn apply_compaction(
@@ -521,6 +575,7 @@ pub fn model_context_tools(store: ContextStore) -> Vec<Arc<dyn Tool>> {
         ContextToolKind::Inspect,
         ContextToolKind::Fold,
         ContextToolKind::Pin,
+        ContextToolKind::SetBudget,
     ]
     .into_iter()
     .map(|kind| {
@@ -537,6 +592,7 @@ enum ContextToolKind {
     Inspect,
     Fold,
     Pin,
+    SetBudget,
 }
 
 struct ContextTool {
@@ -550,6 +606,7 @@ impl ContextToolKind {
             Self::Inspect => "context_inspect",
             Self::Fold => "context_fold",
             Self::Pin => "context_pin",
+            Self::SetBudget => "context_set_budget",
         }
     }
 }
@@ -569,6 +626,10 @@ impl Tool for ContextTool {
             ContextToolKind::Pin => (
                 "Pin critical architecture or error turns to protect them from folding. Set pinned=false to unpin.",
                 json!({"type":"object","properties":{"turn_ids":{"type":"array","items":{"type":"string"},"minItems":1},"pinned":{"type":"boolean","default":true}},"required":["turn_ids"],"additionalProperties":false}),
+            ),
+            ContextToolKind::SetBudget => (
+                "Inspect or dynamically cap this session's spend: set max_session_cost_usd and/or max_session_tokens to install a hard budget guardrail, pass null to clear a cap, or call with no arguments to report current caps and cumulative usage.",
+                json!({"type":"object","properties":{"max_session_cost_usd":{"type":["number","null"],"minimum":0},"max_session_tokens":{"type":["integer","null"],"minimum":0}},"additionalProperties":false}),
             ),
         };
         ToolSchema {
@@ -598,6 +659,91 @@ impl Tool for ContextTool {
             .ok_or_else(|| tool_error(self.kind.name(), "unknown session"))?;
         let output = match self.kind {
             ContextToolKind::Inspect => inspect(state),
+            ContextToolKind::SetBudget => {
+                // Unspecified fields keep their current values; explicit null
+                // clears a cap. The starting point is the session's current
+                // effective policy so unrelated caps carry over.
+                let mut policy = state.effective_budget_policy();
+                let mut updated = false;
+                match args.get("max_session_cost_usd") {
+                    None => {}
+                    Some(Value::Null) => {
+                        policy.max_session_cost_usd = None;
+                        updated = true;
+                    }
+                    Some(Value::Number(value)) => {
+                        let limit = value.as_f64().ok_or_else(|| {
+                            tool_error(
+                                self.kind.name(),
+                                "max_session_cost_usd must be a finite number",
+                            )
+                        })?;
+                        if !limit.is_finite() || limit < 0.0 {
+                            return Err(tool_error(
+                                self.kind.name(),
+                                "max_session_cost_usd must be a nonnegative finite number",
+                            ));
+                        }
+                        policy.max_session_cost_usd = Some(limit);
+                        updated = true;
+                    }
+                    Some(_) => {
+                        return Err(tool_error(
+                            self.kind.name(),
+                            "max_session_cost_usd must be a number or null",
+                        ))
+                    }
+                }
+                match args.get("max_session_tokens") {
+                    None => {}
+                    Some(Value::Null) => {
+                        policy.max_session_tokens = None;
+                        updated = true;
+                    }
+                    Some(Value::Number(value)) => {
+                        let limit = value.as_u64().ok_or_else(|| {
+                            tool_error(
+                                self.kind.name(),
+                                "max_session_tokens must be a nonnegative integer",
+                            )
+                        })?;
+                        policy.max_session_tokens = Some(limit);
+                        updated = true;
+                    }
+                    Some(_) => {
+                        return Err(tool_error(
+                            self.kind.name(),
+                            "max_session_tokens must be an integer or null",
+                        ))
+                    }
+                }
+                if updated {
+                    state.dynamic_budget_policy = Some(policy);
+                }
+                let effective = state.effective_budget_policy();
+                let (tokens, cost) = state
+                    .telemetry_by_target
+                    .values()
+                    .fold((0u64, 0.0f64), |(tokens, cost), telemetry| {
+                        (
+                            tokens
+                                .saturating_add(telemetry.input_tokens)
+                                .saturating_add(telemetry.output_tokens),
+                            finite_saturating_add(cost, telemetry.cost_usd),
+                        )
+                    });
+                let violated = crate::budget::budget_violation(&effective, tokens, cost);
+                json!({
+                    "max_session_cost_usd": effective
+                        .max_session_cost_usd
+                        .filter(|limit| limit.is_finite() && *limit >= 0.0),
+                    "max_session_tokens": effective.max_session_tokens,
+                    "cumulative_session_cost_usd": cost,
+                    "cumulative_session_tokens": tokens,
+                    "budget_exceeded": violated.is_some(),
+                    "policy_updated": updated,
+                })
+            }
             ContextToolKind::Pin => {
                 let ids = turn_ids(&args, self.kind.name())?;
                 validate_ids(state, &ids, self.kind.name(), true)?;
@@ -667,7 +813,7 @@ impl Tool for ContextTool {
 }
 
 fn inspect(state: &SessionState) -> Value {
-    let policy = state.budget_policy;
+    let policy = state.effective_budget_policy();
     let cache = crate::telemetry::session_snapshot("", state.telemetry_by_target.values());
     let cache_hit_fraction =
         cached_input_fraction(cache.total_input_tokens, cache.total_cached_tokens);

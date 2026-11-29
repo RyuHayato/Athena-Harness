@@ -4,6 +4,7 @@ pub mod assembler;
 pub mod budget;
 pub mod context_tools;
 pub mod gearbox;
+pub mod pruner;
 pub mod telemetry;
 
 use std::sync::Arc;
@@ -13,15 +14,20 @@ use athena_contract::{
     ModelTarget, TaskPhase, Tool, ToolSchema,
 };
 
-pub use assembler::prefix_fingerprint;
+pub use assembler::{prefix_fingerprint, CacheTtlPolicy};
 pub use budget::{BudgetEstimate, BudgetPolicy, TurnBudget};
 pub use context_tools::{CacheTelemetry, ContextStore, SessionContextSnapshot, UsageTelemetry};
+pub use pruner::{
+    prune_stale_tool_outputs, PruneStats, PRUNE_MIN_PAYLOAD_CHARS, PRUNE_PRESSURE_THRESHOLD,
+    PRUNE_RECENT_TURN_WINDOW,
+};
 
 /// A clone shares per-session context with every tool it has issued.
 #[derive(Clone, Default)]
 pub struct AthenaContextEngine {
     state: ContextStore,
     budget_policy: BudgetPolicy,
+    cache_ttl_policy: CacheTtlPolicy,
 }
 
 impl AthenaContextEngine {
@@ -33,6 +39,7 @@ impl AthenaContextEngine {
         Self {
             state,
             budget_policy: BudgetPolicy::default(),
+            cache_ttl_policy: CacheTtlPolicy::default(),
         }
     }
 
@@ -43,6 +50,31 @@ impl AthenaContextEngine {
 
     pub fn budget_policy(&self) -> BudgetPolicy {
         self.budget_policy
+    }
+
+    /// Configure adaptive Anthropic cache TTL selection for static prefixes.
+    pub fn with_cache_ttl_policy(mut self, policy: CacheTtlPolicy) -> Self {
+        self.cache_ttl_policy = policy;
+        self
+    }
+
+    pub fn cache_ttl_policy(&self) -> CacheTtlPolicy {
+        self.cache_ttl_policy
+    }
+
+    /// Hard budget guardrail: `AthenaError::Config("session budget exceeded:
+    /// ...")` once cumulative session cost or tokens exceed the effective
+    /// `BudgetPolicy` (a dynamic `context_set_budget` override wins over the
+    /// engine-wide policy). Unknown sessions have no usage and pass.
+    pub fn check_budget(&self, session_id: &str) -> Result<(), AthenaError> {
+        let policy = self
+            .state
+            .effective_budget_policy(session_id, self.budget_policy);
+        let (tokens, cost) = self.state.cumulative_session_usage(session_id);
+        match budget::budget_violation(&policy, tokens, cost) {
+            Some(message) => Err(AthenaError::Config(message)),
+            None => Ok(()),
+        }
     }
 
     pub fn estimate_budget(&self, request: &ModelInvocationRequest) -> BudgetEstimate {
@@ -158,8 +190,8 @@ impl ContextEngine for AthenaContextEngine {
         turns: Vec<ConversationTurn>,
         previous_response_id: Option<String>,
     ) -> ModelInvocationRequest {
-        let turns = self.state.assemble_turns(session_id, target, turns);
-        let request = assembler::assemble_request(
+        let (turns, idle_gap_secs) = self.state.assemble_turns(session_id, target, turns);
+        let request = assembler::assemble_request_with_cache_ttl(
             session_id,
             target,
             system_instructions,
@@ -167,7 +199,17 @@ impl ContextEngine for AthenaContextEngine {
             tools,
             turns,
             previous_response_id,
+            self.cache_ttl_policy.static_ttl_for(idle_gap_secs),
+            self.cache_ttl_policy.turn_breakpoint_ttl,
         );
+        let mut request = request;
+        // Before any full-history compaction, deterministically drop
+        // superseded heavy tool outputs from the projection. The store keeps
+        // the originals; only this request sees the compact markers.
+        let pressure = budget::estimate_budget(&request, self.budget_policy).token_pressure;
+        if pressure >= pruner::PRUNE_PRESSURE_THRESHOLD {
+            pruner::prune_stale_tool_outputs(&mut request.turns);
+        }
         self.state.observe_request(&request, self.budget_policy);
         request
     }

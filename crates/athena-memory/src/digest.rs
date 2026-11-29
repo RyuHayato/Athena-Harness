@@ -1,0 +1,694 @@
+//! Stable prompt prefixes and local, lossless Markdown interchange.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use athena_contract::{AthenaError, MemoryCategory, MemoryEntry};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::store::{normalize_workspace, reject_secrets, validate_entry};
+use crate::AthenaMemoryStore;
+
+const RECORD_FENCE: &str = "```athena-memory";
+const FORMAT_MARKER: &str = "<!-- athena-memory-v1 -->";
+
+#[derive(Serialize, Deserialize)]
+struct MarkdownRecord {
+    #[serde(flatten)]
+    entry: MemoryEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_fingerprint: Option<String>,
+}
+
+fn entry_fingerprint(entry: &MemoryEntry) -> Result<String, AthenaError> {
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(entry)?)))
+}
+
+pub(crate) async fn render_prompt_digest(
+    store: &AthenaMemoryStore,
+    cwd: &Path,
+    max_bytes: usize,
+) -> Result<String, AthenaError> {
+    if max_bytes == 0 {
+        return Ok(String::new());
+    }
+    Ok(render_digest_entries(
+        store.active_entries(cwd).await?,
+        max_bytes,
+    ))
+}
+
+fn category_order(category: MemoryCategory) -> usize {
+    match category {
+        MemoryCategory::UserPreference => 0,
+        MemoryCategory::ArchitectureFact => 1,
+        MemoryCategory::CommandRecipe => 2,
+        MemoryCategory::BugPostmortem => 3,
+    }
+}
+
+fn category_heading(category: MemoryCategory) -> &'static str {
+    match category {
+        MemoryCategory::UserPreference => "User preferences",
+        MemoryCategory::ArchitectureFact => "Architecture facts",
+        MemoryCategory::CommandRecipe => "Command recipes",
+        MemoryCategory::BugPostmortem => "Bug postmortems",
+    }
+}
+
+fn sort_entries(entries: &mut Vec<MemoryEntry>) {
+    entries.retain(|entry| entry.superseded_by.is_none());
+    entries.sort_by(|a, b| {
+        category_order(a.category)
+            .cmp(&category_order(b.category))
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.workspace.cmp(&b.workspace))
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.content.cmp(&b.content))
+    });
+}
+
+fn render_digest_entries(mut entries: Vec<MemoryEntry>, max_bytes: usize) -> String {
+    sort_entries(&mut entries);
+    if entries.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let mut output = String::from("## Persistent memory\n");
+    let mut previous_category = None;
+    for entry in entries {
+        if previous_category != Some(entry.category) {
+            output.push_str("\n### ");
+            output.push_str(category_heading(entry.category));
+            output.push('\n');
+            previous_category = Some(entry.category);
+        }
+        output.push_str("- ");
+        output.push_str(&entry.key.replace(['\r', '\n'], " "));
+        output.push_str(": ");
+        output.push_str(&entry.content.replace("\r\n", "\n").replace('\n', "\n  "));
+        output.push('\n');
+    }
+    let mut end = max_bytes.min(output.len());
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.truncate(end);
+    output
+}
+
+impl AthenaMemoryStore {
+    /// Import both local Markdown files as one atomic, secret-checked batch.
+    ///
+    /// Structured `athena-memory` fenced records retain all entry metadata.
+    /// Editing a record creates a successor with a new immutable identity.
+    /// Ordinary bullets and paragraphs are also accepted: USER.md defaults to
+    /// global user preferences, and MEMORY.md to workspace architecture facts.
+    /// Category headings can select command recipes or bug postmortems.
+    /// Files that do not exist are ignored; omissions never retire other facts.
+    pub async fn import_markdown_files(&self, cwd: &Path) -> Result<(), AthenaError> {
+        let cwd = cwd.to_path_buf();
+        let entries = tokio::task::spawn_blocking(move || {
+            let cwd = normalize_workspace(&cwd)?;
+            let mut entries = Vec::new();
+            for (name, user_file) in [("USER.md", true), ("MEMORY.md", false)] {
+                let path = cwd.join(name);
+                let text = match fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(AthenaError::Io(error)),
+                };
+                // Scan everything, including headings and ignored comments,
+                // before any record from either file reaches the database.
+                reject_secrets(&text)?;
+                let modified = fs::metadata(&path)?.modified()?;
+                entries.extend(parse_markdown(
+                    &text,
+                    &cwd,
+                    user_file,
+                    DateTime::<Utc>::from(modified),
+                )?);
+            }
+            for entry in &entries {
+                validate_entry(entry)?;
+            }
+            Ok::<_, AthenaError>(entries)
+        })
+        .await
+        .map_err(|error| {
+            AthenaError::Storage(format!("Markdown import worker failed: {error}"))
+        })??;
+        self.import_entries(entries).await
+    }
+
+    /// Export one active snapshot to USER.md and MEMORY.md.
+    ///
+    /// Fenced JSON is valid Markdown, editable by hand, and losslessly preserves
+    /// multiline content and provenance. Global records stay global on import;
+    /// workspace records bind to the workspace receiving the files. Both files
+    /// are staged before replacing either destination.
+    pub async fn export_markdown_files(&self, cwd: &Path) -> Result<(), AthenaError> {
+        let cwd = cwd.to_path_buf();
+        let mut entries = self.active_entries(&cwd).await?;
+        tokio::task::spawn_blocking(move || {
+            let cwd = normalize_workspace(&cwd)?;
+            sort_entries(&mut entries);
+            for entry in &entries {
+                validate_entry(entry)?;
+            }
+            let user = render_markdown(
+                entries
+                    .iter()
+                    .filter(|entry| entry.category == MemoryCategory::UserPreference),
+                true,
+            )?;
+            let memory = render_markdown(
+                entries
+                    .iter()
+                    .filter(|entry| entry.category != MemoryCategory::UserPreference),
+                false,
+            )?;
+            write_markdown_pair(&cwd, &user, &memory)
+        })
+        .await
+        .map_err(|error| AthenaError::Storage(format!("Markdown export worker failed: {error}")))?
+    }
+}
+
+fn render_markdown<'a>(
+    entries: impl Iterator<Item = &'a MemoryEntry>,
+    user_file: bool,
+) -> Result<String, AthenaError> {
+    let mut output = format!(
+        "# {}\n\n{FORMAT_MARKER}\n",
+        if user_file {
+            "User memory"
+        } else {
+            "Workspace memory"
+        }
+    );
+    let mut previous_category = None;
+    for entry in entries {
+        if previous_category != Some(entry.category) {
+            output.push_str("\n## ");
+            output.push_str(category_heading(entry.category));
+            output.push('\n');
+            previous_category = Some(entry.category);
+        }
+        output.push('\n');
+        output.push_str(RECORD_FENCE);
+        output.push('\n');
+        output.push_str(&serde_json::to_string_pretty(&MarkdownRecord {
+            entry: entry.clone(),
+            source_fingerprint: Some(entry_fingerprint(entry)?),
+        })?);
+        output.push_str("\n```\n");
+    }
+    reject_secrets(&output)?;
+    Ok(output)
+}
+
+fn heading_category(heading: &str) -> Option<MemoryCategory> {
+    let normalized: String = heading
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    match normalized.as_str() {
+        "userpreference" | "userpreferences" | "preferences" => {
+            Some(MemoryCategory::UserPreference)
+        }
+        "architecture" | "architecturefact" | "architecturefacts" => {
+            Some(MemoryCategory::ArchitectureFact)
+        }
+        "command" | "commands" | "commandrecipe" | "commandrecipes" | "recipes" => {
+            Some(MemoryCategory::CommandRecipe)
+        }
+        "bug" | "bugs" | "bugpostmortem" | "bugpostmortems" | "postmortems" => {
+            Some(MemoryCategory::BugPostmortem)
+        }
+        _ => None,
+    }
+}
+
+struct PlainRecord {
+    text: String,
+    category: MemoryCategory,
+    heading: String,
+}
+
+fn parse_markdown(
+    text: &str,
+    cwd: &Path,
+    user_file: bool,
+    modified: DateTime<Utc>,
+) -> Result<Vec<MemoryEntry>, AthenaError> {
+    reject_secrets(text)?;
+    let mut entries = Vec::new();
+    let mut category = if user_file {
+        MemoryCategory::UserPreference
+    } else {
+        MemoryCategory::ArchitectureFact
+    };
+    let mut heading = String::new();
+    let mut pending: Option<PlainRecord> = None;
+    let mut counters = [0usize; 4];
+    let mut lines = text.lines();
+    let mut plain_fence = false;
+    let mut in_comment = false;
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if !plain_fence && (in_comment || trimmed.starts_with("<!--")) {
+            in_comment = !trimmed.contains("-->");
+            continue;
+        }
+        if !plain_fence && trimmed == RECORD_FENCE {
+            flush_plain(
+                &mut pending,
+                &mut entries,
+                &mut counters,
+                cwd,
+                user_file,
+                modified,
+            );
+            let mut json = String::new();
+            let mut closed = false;
+            for record_line in lines.by_ref() {
+                if record_line.trim() == "```" {
+                    closed = true;
+                    break;
+                }
+                json.push_str(record_line);
+                json.push('\n');
+            }
+            if !closed {
+                return Err(AthenaError::Storage(
+                    "Unclosed athena-memory Markdown record".into(),
+                ));
+            }
+            let record: MarkdownRecord = serde_json::from_str(&json)?;
+            let mut entry = record.entry;
+            let fingerprint = entry_fingerprint(&entry)?;
+            let edited = record
+                .source_fingerprint
+                .as_ref()
+                .is_some_and(|original| original != &fingerprint);
+            let moved = entry
+                .workspace
+                .as_deref()
+                .is_some_and(|workspace| workspace != cwd);
+            if entry.workspace.is_some() {
+                entry.workspace = Some(cwd.to_path_buf());
+            }
+            if edited || moved {
+                // A hand-edited snapshot is a new revision, never an overwrite
+                // of the immutable ID exported with the old fact.
+                entry.updated_at = modified;
+                entry.id = format!("markdown-{}", entry_fingerprint(&entry)?);
+            }
+            validate_entry(&entry)?;
+            entries.push(entry);
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            plain_fence = !plain_fence;
+            append_plain(&mut pending, line, category, &heading);
+            continue;
+        }
+        if plain_fence {
+            append_plain(&mut pending, line, category, &heading);
+            continue;
+        }
+        if let Some(title) = trimmed.strip_prefix('#') {
+            flush_plain(
+                &mut pending,
+                &mut entries,
+                &mut counters,
+                cwd,
+                user_file,
+                modified,
+            );
+            heading = title.trim_start_matches('#').trim().to_string();
+            if let Some(selected) = heading_category(&heading) {
+                category = selected;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_plain(
+                &mut pending,
+                &mut entries,
+                &mut counters,
+                cwd,
+                user_file,
+                modified,
+            );
+            continue;
+        }
+        if let Some(bullet) = strip_bullet(trimmed) {
+            flush_plain(
+                &mut pending,
+                &mut entries,
+                &mut counters,
+                cwd,
+                user_file,
+                modified,
+            );
+            append_plain(&mut pending, bullet, category, &heading);
+        } else {
+            append_plain(&mut pending, line, category, &heading);
+        }
+    }
+    if plain_fence {
+        return Err(AthenaError::Storage("Unclosed Markdown code fence".into()));
+    }
+    flush_plain(
+        &mut pending,
+        &mut entries,
+        &mut counters,
+        cwd,
+        user_file,
+        modified,
+    );
+    Ok(entries)
+}
+
+fn strip_bullet(line: &str) -> Option<&str> {
+    for prefix in ["- ", "* ", "+ "] {
+        if let Some(content) = line.strip_prefix(prefix) {
+            return Some(content);
+        }
+    }
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        return line[digits..].strip_prefix(". ");
+    }
+    None
+}
+
+fn append_plain(
+    pending: &mut Option<PlainRecord>,
+    line: &str,
+    category: MemoryCategory,
+    heading: &str,
+) {
+    let record = pending.get_or_insert_with(|| PlainRecord {
+        text: String::new(),
+        category,
+        heading: heading.into(),
+    });
+    if !record.text.is_empty() {
+        record.text.push('\n');
+    }
+    record.text.push_str(line.trim_end());
+}
+
+fn flush_plain(
+    pending: &mut Option<PlainRecord>,
+    entries: &mut Vec<MemoryEntry>,
+    counters: &mut [usize; 4],
+    cwd: &Path,
+    user_file: bool,
+    modified: DateTime<Utc>,
+) {
+    let Some(record) = pending.take() else { return };
+    let text = record.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let index = category_order(record.category);
+    counters[index] += 1;
+    let explicit = text.split_once(':').filter(|(key, value)| {
+        !value.trim().is_empty()
+            && !key.trim().is_empty()
+            && !key.contains(['\n', '/', '\\'])
+            && key.chars().count() <= 100
+    });
+    let (key, content) = match explicit {
+        Some((key, content)) => (
+            key.trim().trim_matches(['*', '`', '_']).trim().to_string(),
+            content.trim().to_string(),
+        ),
+        None => (
+            format!(
+                "markdown/{}/{:04}",
+                if record.heading.is_empty() {
+                    category_heading(record.category)
+                } else {
+                    &record.heading
+                },
+                counters[index]
+            ),
+            text.to_string(),
+        ),
+    };
+    let workspace = (!user_file).then(|| cwd.to_path_buf());
+    let mut identity = Sha256::new();
+    for part in [
+        workspace
+            .as_deref()
+            .map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+        index.to_string(),
+        key.clone(),
+        content.clone(),
+        modified.to_rfc3339(),
+    ] {
+        identity.update((part.len() as u64).to_le_bytes());
+        identity.update(part.as_bytes());
+    }
+    entries.push(MemoryEntry {
+        id: format!("markdown-{}", hex::encode(identity.finalize())),
+        workspace,
+        category: record.category,
+        key,
+        content,
+        confidence: 1.0,
+        provenance_session_id: None,
+        updated_at: modified,
+        superseded_by: None,
+    });
+}
+
+struct StagedFile(PathBuf);
+
+impl StagedFile {
+    fn create(cwd: &Path, filename: &str, contents: &str) -> Result<Self, AthenaError> {
+        let path = cwd.join(format!(".{filename}.athena-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let staged = Self(path);
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        Ok(staged)
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn write_markdown_pair(cwd: &Path, user: &str, memory: &str) -> Result<(), AthenaError> {
+    let user_stage = StagedFile::create(cwd, "USER.md", user)?;
+    let memory_stage = StagedFile::create(cwd, "MEMORY.md", memory)?;
+    fs::rename(&user_stage.0, cwd.join("USER.md"))?;
+    fs::rename(&memory_stage.0, cwd.join("MEMORY.md"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use athena_contract::MemoryEngine;
+    use chrono::TimeZone;
+
+    fn entry(id: &str, category: MemoryCategory, key: &str, content: &str) -> MemoryEntry {
+        MemoryEntry {
+            id: id.into(),
+            workspace: None,
+            category,
+            key: key.into(),
+            content: content.into(),
+            confidence: 0.75,
+            provenance_session_id: Some("session-markdown".into()),
+            updated_at: Utc.timestamp_opt(1_700_000_000, 123).unwrap(),
+            superseded_by: None,
+        }
+    }
+
+    #[test]
+    fn digest_has_stable_category_key_order_and_utf8_prefixes() {
+        let entries = vec![
+            entry(
+                "bug",
+                MemoryCategory::BugPostmortem,
+                "unicode",
+                "修復 🚀 café",
+            ),
+            entry(
+                "command",
+                MemoryCategory::CommandRecipe,
+                "test",
+                "cargo test",
+            ),
+            entry("arch-z", MemoryCategory::ArchitectureFact, "zeta", "SQLite"),
+            entry("user", MemoryCategory::UserPreference, "style", "日本語"),
+            entry("arch-a", MemoryCategory::ArchitectureFact, "alpha", "WAL"),
+        ];
+        let full = render_digest_entries(entries.clone(), usize::MAX);
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        assert_eq!(full, render_digest_entries(reversed, usize::MAX));
+        assert!(full.find("User preferences") < full.find("Architecture facts"));
+        assert!(full.find("Architecture facts") < full.find("Command recipes"));
+        assert!(full.find("Command recipes") < full.find("Bug postmortems"));
+        assert!(full.find("alpha") < full.find("zeta"));
+        for budget in 0..=full.len() + 1 {
+            let digest = render_digest_entries(entries.clone(), budget);
+            assert!(digest.len() <= budget);
+            assert!(full.starts_with(&digest));
+            assert!(digest.is_char_boundary(digest.len()));
+        }
+    }
+
+    #[test]
+    fn structured_markdown_roundtrips_multiline_metadata_and_rebinds_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = normalize_workspace(temp.path()).unwrap();
+        let mut record = entry(
+            "exact",
+            MemoryCategory::ArchitectureFact,
+            "storage",
+            "Quotes \" and code:\n```rust\nlet x = 1;\n```\n\n末尾\n",
+        );
+        record.workspace = Some(cwd.clone());
+        let mut global = entry("global", MemoryCategory::UserPreference, "editor", "Neovim");
+        let exported = render_markdown([&record, &global].into_iter(), false).unwrap();
+        let imported = parse_markdown(&exported, &cwd, false, Utc::now()).unwrap();
+        assert_eq!(imported, vec![record, global.clone()]);
+        let copied = parse_markdown(&exported, &cwd.join("copy"), false, Utc::now()).unwrap();
+        assert_eq!(copied[0].workspace, Some(cwd.join("copy")));
+        assert_ne!(copied[0].id, "exact");
+        assert_eq!(copied[1], global);
+        global.superseded_by = Some("retired".into());
+        assert!(render_digest_entries(vec![global], 1024).is_empty());
+    }
+
+    #[test]
+    fn plain_markdown_imports_bullets_paragraphs_and_typed_fenced_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = normalize_workspace(temp.path()).unwrap();
+        let stamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let user = parse_markdown(
+            "# Preferences\n- **editor**: Neovim\n- Keep answers concise.\n",
+            &cwd,
+            true,
+            stamp,
+        )
+        .unwrap();
+        assert_eq!(user.len(), 2);
+        assert_eq!(user[0].key, "editor");
+        assert_eq!(user[0].content, "Neovim");
+        assert!(user.iter().all(|record| record.workspace.is_none()));
+        assert!(user
+            .iter()
+            .all(|record| record.category == MemoryCategory::UserPreference));
+        assert_eq!(
+            user,
+            parse_markdown(
+                "# Preferences\n- **editor**: Neovim\n- Keep answers concise.\n",
+                &cwd,
+                true,
+                stamp
+            )
+            .unwrap()
+        );
+        let memory = parse_markdown("# Architecture\n- db: SQLite WAL\n\n## Command recipes\n```sh\ncargo test\n\n# A code comment\n```\n\n## Bug postmortems\nAn async call previously blocked.\nUse the dedicated writer.\n",
+            &cwd, false, stamp).unwrap();
+        assert_eq!(memory.len(), 3);
+        assert_eq!(memory[0].category, MemoryCategory::ArchitectureFact);
+        assert_eq!(memory[1].category, MemoryCategory::CommandRecipe);
+        assert!(memory[1].content.contains("# A code comment"));
+        assert_eq!(memory[2].category, MemoryCategory::BugPostmortem);
+        assert!(memory
+            .iter()
+            .all(|record| record.workspace.as_deref() == Some(cwd.as_path())));
+    }
+
+    #[test]
+    fn malformed_record_and_secret_in_ignored_comment_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(parse_markdown("```athena-memory\n{}", temp.path(), false, Utc::now()).is_err());
+        assert!(parse_markdown(
+            "<!-- Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -->\n- safe: prose",
+            temp.path(),
+            false,
+            Utc::now()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn editing_exported_content_creates_a_stable_successor_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = entry(
+            "preference",
+            MemoryCategory::UserPreference,
+            "editor",
+            "OldEditor",
+        );
+        let exported = render_markdown([&original].into_iter(), true).unwrap();
+        let edited = exported.replace("OldEditor", "NewEditor");
+        let stamp = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let imported = parse_markdown(&edited, temp.path(), true, stamp).unwrap();
+        assert_eq!(imported[0].key, original.key);
+        assert_eq!(imported[0].content, "NewEditor");
+        assert_eq!(imported[0].updated_at, stamp);
+        assert_ne!(imported[0].id, original.id);
+        assert_eq!(
+            imported,
+            parse_markdown(&edited, temp.path(), true, stamp).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_exports_replace_existing_files_and_remove_staging_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = AthenaMemoryStore::open(temp.path().join("memory.sqlite")).unwrap();
+        let user = entry("user", MemoryCategory::UserPreference, "editor", "Neovim");
+        let mut memory = entry(
+            "memory",
+            MemoryCategory::ArchitectureFact,
+            "db",
+            "SQLite WAL",
+        );
+        memory.workspace = Some(temp.path().to_path_buf());
+        store.remember(user).await.unwrap();
+        store.remember(memory).await.unwrap();
+        fs::write(temp.path().join("USER.md"), "Old user file").unwrap();
+        fs::write(temp.path().join("MEMORY.md"), "Old memory file").unwrap();
+        store.export_markdown_files(temp.path()).await.unwrap();
+        let first_user = fs::read(temp.path().join("USER.md")).unwrap();
+        let first_memory = fs::read(temp.path().join("MEMORY.md")).unwrap();
+        assert!(String::from_utf8_lossy(&first_user).contains("Neovim"));
+        assert!(String::from_utf8_lossy(&first_memory).contains("SQLite WAL"));
+        store.export_markdown_files(temp.path()).await.unwrap();
+        assert_eq!(first_user, fs::read(temp.path().join("USER.md")).unwrap());
+        assert_eq!(
+            first_memory,
+            fs::read(temp.path().join("MEMORY.md")).unwrap()
+        );
+        assert!(fs::read_dir(temp.path()).unwrap().all(|file| {
+            !file
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".athena-")
+        }));
+    }
+}

@@ -1,5 +1,8 @@
-//! Antigravity customization, lifecycle hooks, MCP/ACP, and verified skills.
+//! Antigravity customization, lifecycle hooks, MCP/ACP/A2A protocols, the gateway
+//! control plane with its embedded dashboard, benchmark suite plumbing, and verified skills.
+pub mod a2a;
 pub mod acp;
+pub mod bench;
 pub mod cron;
 pub mod customizations;
 pub mod gateway;

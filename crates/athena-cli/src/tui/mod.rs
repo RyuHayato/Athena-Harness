@@ -2,7 +2,7 @@
 pub mod state;
 
 use std::{io::{self, IsTerminal}, path::PathBuf, sync::{Arc, Once}, time::Duration};
-use athena_contract::{CustomizationProvider, HarnessEvent, HarnessKernel, HarnessSession, TaskPhase};
+use athena_contract::{CustomizationProvider, HarnessEvent, HarnessKernel, HarnessSession, MemoryQuery, TaskPhase};
 use athena_protocols::AthenaProtocolHub;
 use crossterm::{event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
 use futures::StreamExt;
@@ -175,6 +175,16 @@ async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn Ha
             state.push(SegmentKind::Notice, if listing.is_empty() { "No scheduled jobs. Use `athena cron add` to create one.\n".into() } else { listing });
         }
         Action::Gateway => state.push(SegmentKind::Notice, "Gateway control plane: `athena gateway serve --bind 127.0.0.1:7878`; set ATHENA_GATEWAY_TOKEN for bearer authentication.\n"),
+        Action::Memory(query) => {
+            let engine = kernel.memory_engine().ok_or_else(|| anyhow::anyhow!("memory engine not configured; open the kernel with .with_memory(..)"))?;
+            let query = MemoryQuery { query, workspace: Some(state.cwd.clone()), category: None, limit: 8 };
+            let results = engine.recall(&query).await?;
+            let listing = results.iter()
+                .map(|entry| format!("[{}] {} — {}\n", crate::commands::category_slug(entry.category), entry.key, entry.content.lines().next().unwrap_or_default()))
+                .collect::<String>();
+            state.push(SegmentKind::Notice, if listing.is_empty() { "No memories matched.\n".into() } else { listing });
+        }
+        Action::Bench => state.push(SegmentKind::Notice, "Benchmarks: `athena bench --suite <JSON> --k 1 --max-concurrency 4` renders pass@1 / pass@k / pass^k (JSON via --output-format json). The gateway serves POST /v1/bench + GET /dashboard, and MCP exposes athena_run_benchmark.\n"),
         Action::Compact => state.push(SegmentKind::Notice, "Compaction is managed by the active model context engine when context pressure requires it.\n"),
         Action::Checkpoint => {
             state.push(SegmentKind::Notice, state.checkpoint.as_deref().map_or("No checkpoint has been created yet.\n".into(), |sha| format!("Checkpoint {sha}\n")));
@@ -189,10 +199,10 @@ async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn Ha
         Action::Cache => {
             state.push(SegmentKind::Notice, format!("Cache hit {:.1}% · estimated savings ${:.5}\n", state.cache_hit_percent(), state.estimated_savings_usd));
         }
-        Action::Help => state.push(SegmentKind::Notice, "/model <profile|model> · /gear <effort> [tier] · /undo · /fork [turn] · /worktree [name] · /approvals · /skills · /search <query> · /inspect · /checkpoint · /verify · /tools · /cache · /help · /exit\nEsc interrupt · y allow once · p allow prefix · n deny · Alt+Enter/Ctrl+J newline · Tab toggle thinking\n"),
+        Action::Help => state.push(SegmentKind::Notice, "/model <profile|model> · /gear <effort> [tier] · /undo · /fork [turn] · /worktree [name] · /approvals · /skills · /search <query> · /inspect · /checkpoint · /verify · /tools · /cache · /memory <query> · /bench · /help · /exit\nEsc interrupt · y allow once · p allow prefix · n deny · Alt+Enter/Ctrl+J newline · Tab toggle thinking\n"),
         _ => {}
     }
-    if wave2_help { state.push(SegmentKind::Notice, "/models Â· /swarm Â· /export <atropos|openhands|markdown> Â· /cron Â· /gateway Â· /compact hint\n"); }
+    if wave2_help { state.push(SegmentKind::Notice, "/models · /swarm · /export <atropos|openhands|markdown> · /memory <query> · /bench · /cron · /gateway · /compact hint\n"); }
     state.dirty = true; Ok(())
 }
 fn clean(text: &str) -> String { text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect() }

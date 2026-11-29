@@ -2,6 +2,7 @@ use crate::{
     anthropic_messages::AnthropicMessagesAdapter,
     cascade::{fallback_chain_from_env, normalize_request},
     cli_bridge::CliBridge,
+    health::{HealthKey, HealthMatrix, HealthPolicy, InstrumentedStream, ProviderHealthSnapshot},
     openai_compat::{CompatCapabilities, OpenaiCompatAdapter},
     openai_responses::OpenaiResponsesAdapter,
     vault::AuthVault,
@@ -17,6 +18,7 @@ use reqwest::Client;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 #[derive(Default)]
@@ -54,6 +56,7 @@ pub struct MultiProtocolRouter {
     anthropic: AnthropicMessagesAdapter,
     compat: OpenaiCompatAdapter,
     cli: CliBridge,
+    health: Arc<HealthMatrix>,
     sessions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<SessionState>>>>,
     compaction_interval: usize,
     max_attempts: usize,
@@ -76,6 +79,7 @@ impl MultiProtocolRouter {
             anthropic: AnthropicMessagesAdapter::new(client.clone()),
             compat: OpenaiCompatAdapter::new(client),
             cli: CliBridge::new(),
+            health: Arc::new(HealthMatrix::new()),
             sessions: Mutex::new(HashMap::new()),
             compaction_interval: 60,
             max_attempts: 8,
@@ -128,6 +132,20 @@ impl MultiProtocolRouter {
     pub fn with_cli_bridge(mut self, cli: CliBridge) -> Self {
         self.cli = cli;
         self
+    }
+    /// Share an externally configured breaker matrix (tests pre-trip circuits,
+    /// orchestrators aggregate fleet telemetry across router clones).
+    pub fn with_health_matrix(mut self, matrix: Arc<HealthMatrix>) -> Self {
+        self.health = matrix;
+        self
+    }
+    pub fn with_health_policy(self, policy: HealthPolicy) -> Self {
+        self.with_health_matrix(Arc::new(HealthMatrix::with_policy(policy)))
+    }
+    /// Per-`(provider_id, model_id)` circuit state and rolling telemetry for
+    /// observability dashboards, sorted deterministically by target identity.
+    pub fn health_snapshots(&self) -> Vec<ProviderHealthSnapshot> {
+        self.health.snapshots()
     }
     pub fn vault(&self) -> &Arc<AuthVault> {
         &self.vault
@@ -186,6 +204,23 @@ impl MultiProtocolRouter {
         );
         let mut last_error = None;
         for target in targets {
+            let health_key: HealthKey =
+                (target.provider_id.clone(), target.model_id.clone());
+            // A tripped circuit costs zero timeout delay: skip straight to the
+            // next cascade entry instead of waiting on a known-dead target.
+            let admission = self.health.admit(&health_key);
+            if !admission.allowed {
+                last_error = Some(AthenaError::Provider {
+                    provider: target.provider_id.clone(),
+                    status: Some(503),
+                    retry_after_secs: self.health.retry_in_secs(&health_key),
+                    message: format!(
+                        "circuit open for {}/{}; skipping to the next fallback target",
+                        target.provider_id, target.model_id
+                    ),
+                });
+                continue;
+            }
             let candidate = self.normalize_for_target(&req, &target).await;
             // A fallback may have a much smaller context window than the
             // primary. Re-evaluate pressure against its own capabilities.
@@ -197,7 +232,10 @@ impl MultiProtocolRouter {
                 }
                 Err(error) => return Err(error),
             };
-            match self.dispatch_stream_target(candidate).await {
+            match self
+                .dispatch_stream_target(candidate, admission.probe)
+                .await
+            {
                 Ok(stream) => {
                     // The runtime will persist this stream's response id.
                     // Remember the actual provider, rather than the originally
@@ -236,49 +274,76 @@ impl MultiProtocolRouter {
     async fn dispatch_stream_target(
         &self,
         req: ModelInvocationRequest,
+        mut probe: bool,
     ) -> Result<DeltaStream, AthenaError> {
+        let health_key: HealthKey =
+            (req.target.provider_id.clone(), req.target.model_id.clone());
         if req.target.wire_protocol == WireProtocol::CliBridge {
-            let mut stream = self.cli.stream(req).await?;
+            let started = Instant::now();
+            let inner = self.cli.stream(req).await?;
+            let mut stream =
+                InstrumentedStream::new(self.health.clone(), health_key, started, inner, probe);
             return match stream.next().await {
                 Some(Ok(first)) => Ok(stream::iter([Ok(first)]).chain(stream).boxed()),
                 Some(Err(error)) => Err(error),
-                None => Ok(stream),
+                None => Ok(stream.boxed()),
             };
         }
         let provider = self.pool_id(&req);
         let mut excluded = HashSet::new();
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
+            // A circuit tripped mid-dispatch must not keep burning retries
+            // against an open target; cascade onward immediately instead.
+            if attempt > 0 && !self.health.admit(&health_key).allowed {
+                break;
+            }
             let lease = match self.vault.acquire_excluding(&provider, &excluded) {
                 Ok(lease) => lease,
                 Err(error) => return Err(last_error.unwrap_or(error)),
             };
+            let started = Instant::now();
             match self
                 .invoke_stream(req.clone(), lease.as_ref().map(|key| key.secret()))
                 .await
             {
-                Ok(mut stream) => match stream.next().await {
-                    Some(Ok(first)) => {
-                        return Ok(stream::iter([Ok(first)]).chain(stream).boxed());
-                    }
-                    None => return Ok(stream),
-                    Some(Err(error)) => {
-                        if !retryable(&error) {
-                            return Err(error);
+                Ok(inner) => {
+                    let mut stream = InstrumentedStream::new(
+                        self.health.clone(),
+                        health_key.clone(),
+                        started,
+                        inner,
+                        probe,
+                    );
+                    probe = false;
+                    match stream.next().await {
+                        Some(Ok(first)) => {
+                            return Ok(stream::iter([Ok(first)]).chain(stream).boxed());
                         }
-                        let (status, delay) = error_status(&error);
-                        if let Some(lease) = lease {
-                            self.vault.report_status(&provider, &lease, status, delay);
-                            if matches!(status, 401 | 403 | 429) {
-                                excluded.insert(lease.index);
+                        None => return Ok(stream.boxed()),
+                        Some(Err(error)) => {
+                            // Stream-phase outcomes were already recorded by
+                            // the instrumented wrapper.
+                            if !retryable(&error) {
+                                return Err(error);
                             }
-                        } else if matches!(status, 401 | 403 | 429) {
-                            return Err(error);
+                            let (status, delay) = error_status(&error);
+                            if let Some(lease) = lease {
+                                self.vault.report_status(&provider, &lease, status, delay);
+                                if matches!(status, 401 | 403 | 429) {
+                                    excluded.insert(lease.index);
+                                }
+                            } else if matches!(status, 401 | 403 | 429) {
+                                return Err(error);
+                            }
+                            last_error = Some(error);
                         }
-                        last_error = Some(error);
                     }
-                },
+                }
                 Err(error) => {
+                    // Pre-stream failures (connect errors, HTTP status) are
+                    // the breaker's primary trip signal.
+                    self.health.record_failure(&health_key, &error);
                     if !retryable(&error) {
                         return Err(error);
                     }
@@ -423,7 +488,7 @@ impl MultiProtocolRouter {
         // The compaction dispatcher owns fallback and origin tracking.
         // Re-entering the generation cascade here would lose that origin and
         // recursively apply pressure compaction to the summary request.
-        let mut stream = self.dispatch_stream_target(req).await?;
+        let mut stream = self.dispatch_stream_target(req, false).await?;
         let mut payload = String::new();
         while let Some(delta) = stream.next().await {
             if let StreamDelta::TextDelta { delta } = delta? {

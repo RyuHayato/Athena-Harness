@@ -5,6 +5,8 @@
 pub mod approvals;
 pub mod session;
 pub mod store;
+pub mod swarm;
+pub mod trajectory;
 pub mod verifier;
 
 use std::path::{Path, PathBuf};
@@ -12,9 +14,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use athena_contract::{
-    AthenaError, ContextEngine, CustomizationProvider, EvalEngine, EvalSuiteReport, EvalTaskSpec,
-    HarnessKernel, HarnessSession, LifecycleHookBridge, MemoryEngine, ModelTarget, ProviderAdapter,
-    SessionSummary, ToolsetProvider,
+    AthenaError, ContextEngine, CustomizationProvider, DiscoveredModel, EvalEngine,
+    EvalSuiteReport, EvalTaskSpec, HarnessKernel, HarnessSession, LifecycleHookBridge,
+    MemoryEngine, ModelTarget, ProviderAdapter, SessionSummary, SubagentResult, SubagentSpec,
+    ToolsetProvider, TrajectoryFormat,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -23,6 +26,7 @@ use approvals::ApprovalQueue;
 use session::Session;
 use store::EventStore;
 
+#[derive(Clone)]
 pub struct AthenaKernel {
     store: EventStore,
     provider: Arc<dyn ProviderAdapter>,
@@ -66,6 +70,17 @@ impl AthenaKernel {
     }
 
     fn make_session(&self, id: String, cwd: PathBuf, target: ModelTarget) -> Session {
+        self.make_configured_session(id, cwd, target, false, None)
+    }
+
+    fn make_configured_session(
+        &self,
+        id: String,
+        cwd: PathBuf,
+        target: ModelTarget,
+        read_only: bool,
+        worktree_path: Option<PathBuf>,
+    ) -> Session {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let approvals = Arc::new(ApprovalQueue::new(id.clone(), event_tx));
         Session::new(
@@ -81,6 +96,37 @@ impl AthenaKernel {
             approvals,
             event_rx,
         )
+        .with_runtime(
+            self.memory.clone(),
+            Some(Arc::new(self.clone())),
+            read_only,
+            worktree_path,
+        )
+    }
+
+    pub(crate) async fn create_swarm_session(
+        &self,
+        cwd: PathBuf,
+        target: ModelTarget,
+        read_only: bool,
+        worktree_path: Option<PathBuf>,
+    ) -> Result<Arc<dyn HarnessSession>, AthenaError> {
+        let id = Uuid::new_v4().to_string();
+        self.store
+            .create_session(&id, &cwd, "Swarm subagent")
+            .await?;
+        self.store
+            .set_session_policy(
+                &id,
+                store::SessionPolicy {
+                    read_only,
+                    worktree_path: worktree_path.clone(),
+                },
+            )
+            .await?;
+        let session = self.make_configured_session(id, cwd, target, read_only, worktree_path);
+        session.load_turns().await?;
+        Ok(Arc::new(session))
     }
 }
 
@@ -107,10 +153,13 @@ impl HarnessKernel for AthenaKernel {
             .session_details(session_id)
             .await?
             .ok_or_else(|| AthenaError::Storage(format!("unknown session {session_id}")))?;
-        let session = self.make_session(
+        let policy = self.store.session_policy(session_id).await?;
+        let session = self.make_configured_session(
             session_id.to_owned(),
             cwd,
             ModelTarget::gpt_6_1_sol_default(),
+            policy.read_only,
+            policy.worktree_path,
         );
         session.load_turns().await?;
         Ok(Arc::new(session))
@@ -118,6 +167,30 @@ impl HarnessKernel for AthenaKernel {
 
     async fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, AthenaError> {
         self.store.search_sessions(query, 100).await
+    }
+
+    async fn run_swarm(
+        &self,
+        cwd: PathBuf,
+        specs: Vec<SubagentSpec>,
+        max_concurrency: usize,
+    ) -> Result<Vec<SubagentResult>, AthenaError> {
+        swarm::run(self, cwd, specs, max_concurrency).await
+    }
+
+    async fn export_trajectory(
+        &self,
+        session_id: &str,
+        format: TrajectoryFormat,
+    ) -> Result<String, AthenaError> {
+        trajectory::export(&self.store, session_id, format).await
+    }
+
+    async fn discover_models(
+        &self,
+        base_url: Option<&str>,
+    ) -> Result<Vec<DiscoveredModel>, AthenaError> {
+        self.provider.discover_models(base_url).await
     }
 
     fn memory_engine(&self) -> Option<Arc<dyn MemoryEngine>> {

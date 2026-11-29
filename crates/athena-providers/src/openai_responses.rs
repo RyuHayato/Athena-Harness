@@ -162,6 +162,29 @@ fn append_block(
     };
     let text_message = |text: &str| json!({"role":role_name, "content":[{"type":if role == TurnRole::Assistant {"output_text"} else {"input_text"}, "text":text}]});
     match block {
+        ContentBlock::Text { text, .. } if role != TurnRole::Assistant => {
+            // User-side text may carry inline multimodal assets: project the
+            // recognized markers into native `input_image` parts and keep
+            // every other byte of the original text verbatim.
+            let segments = crate::multimodal::split_at_images(text);
+            if crate::multimodal::is_plain_text(&segments) {
+                input.push(text_message(text));
+            } else {
+                let content: Vec<Value> = segments
+                    .into_iter()
+                    .map(|segment| match segment {
+                        crate::multimodal::TextSegment::Text(text) => {
+                            json!({"type":"input_text", "text":text})
+                        }
+                        crate::multimodal::TextSegment::Image(image) => json!({
+                            "type":"input_image",
+                            "image_url": format!("data:{};base64,{}", image.media_type, image.data_base64)
+                        }),
+                    })
+                    .collect();
+                input.push(json!({"role":role_name, "content":content}));
+            }
+        }
         ContentBlock::Text { text, .. } => input.push(text_message(text)),
         ContentBlock::Thinking { text, signature } => input.push(text_message(&json!({"thinking":text,"signature":signature}).to_string())),
         ContentBlock::EncryptedReasoning { encrypted_content } => input.push(json!({"type":"reasoning", "encrypted_content":encrypted_content, "summary":[]})),
@@ -623,5 +646,82 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("seal"));
+    }
+
+    const WAVE3_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn user_text_with_data_uri_projects_native_input_image_parts() {
+        let mut req = request();
+        req.turns.push(athena_contract::ConversationTurn {
+            id: "u1".into(),
+            parent_id: None,
+            role: TurnRole::User,
+            blocks: vec![
+                ContentBlock::Text {
+                    text: format!("before data:image/png;base64,{WAVE3_PNG} after"),
+                    cache_control: None,
+                },
+                ContentBlock::Text {
+                    text: format!("<attachment media_type=\"image/jpeg\" data=\"{WAVE3_PNG}\"/>"),
+                    cache_control: None,
+                },
+                ContentBlock::Text {
+                    text: "plain words only".into(),
+                    cache_control: None,
+                },
+            ],
+            created_at: chrono::Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        });
+        let body = payload(&req).unwrap();
+        let input = body["input"].as_array().unwrap();
+        let first = &input[0]["content"];
+        assert_eq!(first.as_array().unwrap().len(), 3);
+        assert_eq!(first[0]["type"], "input_text");
+        assert_eq!(first[0]["text"], "before ");
+        assert_eq!(first[1]["type"], "input_image");
+        assert_eq!(
+            first[1]["image_url"],
+            format!("data:image/png;base64,{WAVE3_PNG}")
+        );
+        assert_eq!(first[2]["type"], "input_text");
+        assert_eq!(first[2]["text"], " after");
+        let second = &input[1]["content"];
+        assert_eq!(second.as_array().unwrap().len(), 1);
+        assert_eq!(second[0]["type"], "input_image");
+        assert_eq!(
+            second[0]["image_url"],
+            format!("data:image/jpeg;base64,{WAVE3_PNG}")
+        );
+        // Ordinary text remains a byte-identical single input_text part.
+        let third = &input[2]["content"];
+        assert_eq!(third.as_array().unwrap().len(), 1);
+        assert_eq!(third[0]["type"], "input_text");
+        assert_eq!(third[0]["text"], "plain words only");
+    }
+
+    #[test]
+    fn assistant_text_and_embedded_state_never_project_images() {
+        let mut req = request();
+        let inline = format!("assistant sees data:image/png;base64,{WAVE3_PNG} inline");
+        req.turns.push(athena_contract::ConversationTurn {
+            id: "a1".into(),
+            parent_id: None,
+            role: TurnRole::Assistant,
+            blocks: vec![ContentBlock::Text {
+                text: inline.clone(),
+                cache_control: None,
+            }],
+            created_at: chrono::Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        });
+        let body = payload(&req).unwrap();
+        let content = &body["input"][0]["content"];
+        assert_eq!(content.as_array().unwrap().len(), 1);
+        assert_eq!(content[0]["type"], "output_text");
+        assert_eq!(content[0]["text"], inline);
     }
 }

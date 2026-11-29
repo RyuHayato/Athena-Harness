@@ -188,6 +188,7 @@ async fn shadow_restore_does_not_touch_users_git() {
     let r = d.path();
     let init = std::process::Command::new("git")
         .current_dir(r)
+        .stdin(std::process::Stdio::null())
         .args(["init", "-q"])
         .status()
         .unwrap();
@@ -195,6 +196,7 @@ async fn shadow_restore_does_not_touch_users_git() {
     std::fs::write(r.join("file"), "before").unwrap();
     let add = std::process::Command::new("git")
         .current_dir(r)
+        .stdin(std::process::Stdio::null())
         .args(["add", "--", "file"])
         .status()
         .unwrap();
@@ -220,6 +222,7 @@ async fn worktree_tools_expose_valid_schemas_and_execute_operations() {
     ] {
         assert!(std::process::Command::new("git")
             .current_dir(root)
+            .stdin(std::process::Stdio::null())
             .args(args)
             .status()
             .unwrap()
@@ -229,6 +232,7 @@ async fn worktree_tools_expose_valid_schemas_and_execute_operations() {
     for args in [vec!["add", "seed.txt"], vec!["commit", "-m", "initial"]] {
         assert!(std::process::Command::new("git")
             .current_dir(root)
+            .stdin(std::process::Stdio::null())
             .args(args)
             .status()
             .unwrap()
@@ -333,4 +337,160 @@ fn truncator_keeps_output_within_byte_budget_and_preserves_diagnostics() {
     assert!(unicode.len() <= 7);
     assert!(truncator::smart_truncate("🙂🙂🙂", 1).len() <= 1);
     assert!(std::str::from_utf8(unicode.as_bytes()).is_ok());
+}
+
+#[tokio::test]
+async fn hashline_tool_batches_validate_every_anchor_before_atomic_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("batch.txt");
+    let original = "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n";
+    std::fs::write(&file, original).unwrap();
+    let context = ctx(dir.path());
+    let tool = AthenaToolset::new()
+        .tools_for_strategy(EditStrategy::Hashline)
+        .into_iter()
+        .find(|tool| tool.schema().name == "hashline_edit")
+        .unwrap();
+    let batch = json!({"path":"batch.txt","edits":[
+        {"operation":"replace_range","start_line":2,"start_hash":edit::read_file::line_hash("two"),"replacement":"TWO\nextra"},
+        {"operation":"delete_range","start_line":4,"start_hash":edit::read_file::line_hash("four")}
+    ]});
+    let mut stale = batch.clone();
+    stale["edits"][1]["start_hash"] = json!("stale");
+    let error = tool.execute(stale, &context).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains(&format!("4:{}|", edit::read_file::line_hash("four"))));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    tool.execute(batch, &context).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "one\r\nTWO\r\nextra\r\nthree\r\nfive\r\n"
+    );
+    // Legacy single-edit arguments remain accepted.
+    tool.execute(json!({"path":"batch.txt","operation":"insert_after","start_line":1,"start_hash":edit::read_file::line_hash("one"),"replacement":"inserted"}), &context).await.unwrap();
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .starts_with("one\r\ninserted\r\n"));
+    let error = tool
+        .execute(json!({"path":"batch.txt","edits":[]}), &context)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("1:"));
+}
+
+#[tokio::test]
+async fn preview_tools_are_read_only_and_never_modify_disk_on_success_or_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("original.txt");
+    let original = "before\nunchanged\n";
+    std::fs::write(&file, original).unwrap();
+    let context = ctx(dir.path());
+    for strategy in [
+        EditStrategy::ApplyPatch,
+        EditStrategy::StrReplace,
+        EditStrategy::Hashline,
+    ] {
+        let tools = AthenaToolset::new().tools_for_strategy(strategy);
+        for name in ["diagnostics", "list_dir", "preview_diff"] {
+            assert!(
+                tools
+                    .iter()
+                    .find(|tool| tool.schema().name == name)
+                    .unwrap()
+                    .schema()
+                    .read_only
+            );
+        }
+    }
+    let tools = AthenaToolset::new().tools_for_strategy(EditStrategy::ApplyPatch);
+    let preview = tools
+        .iter()
+        .find(|tool| tool.schema().name == "preview_diff")
+        .unwrap();
+    let patch = "*** Begin Patch\n*** Update File: original.txt\n@@\n-before\n+after\n*** Move to: nested/moved.txt\n*** Add File: new.txt\n+added\n*** End Patch";
+    let diff = preview
+        .execute(json!({"patch":patch}), &context)
+        .await
+        .unwrap()
+        .output;
+    assert!(diff.contains("--- a/original.txt"));
+    assert!(diff.contains("+++ b/nested/moved.txt"));
+    assert!(diff.contains("+after"));
+    assert!(!dir.path().join("nested").exists());
+    assert!(!dir.path().join("new.txt").exists());
+    let replacement = preview
+        .execute(
+            json!({"path":"original.txt","old_string":"before","new_string":"AFTER"}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert!(replacement.output.contains("-before\n+AFTER\n"));
+    assert!(preview
+        .execute(
+            json!({"path":"original.txt","old_string":"missing","new_string":"AFTER"}),
+            &context
+        )
+        .await
+        .is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let list = tools
+        .iter()
+        .find(|tool| tool.schema().name == "list_dir")
+        .unwrap();
+    let tree = list.execute(json!({}), &context).await.unwrap().output;
+    assert!(tree.contains("original.txt") && tree.contains("17 bytes"));
+    assert!(preview
+        .execute(json!({"patch":patch,"path":"original.txt"}), &context)
+        .await
+        .is_err());
+    assert!(list
+        .execute(json!({"max_depth":-1}), &context)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn diagnostics_provider_and_tool_handle_an_unrecognized_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let toolset = AthenaToolset::new();
+    assert!(toolset
+        .collect_diagnostics(dir.path(), &[PathBuf::from("notes.txt")])
+        .await
+        .unwrap()
+        .is_empty());
+    let tool = toolset
+        .tools_for_strategy(EditStrategy::Hashline)
+        .into_iter()
+        .find(|tool| tool.schema().name == "diagnostics")
+        .unwrap();
+    assert_eq!(
+        tool.execute(json!({}), &ctx(dir.path()))
+            .await
+            .unwrap()
+            .output,
+        "[]"
+    );
+    let absolute_deleted_path = dir.path().join("deleted/note.txt");
+    assert_eq!(
+        tool.execute(
+            json!({"changed_paths":[absolute_deleted_path]}),
+            &ctx(dir.path())
+        )
+        .await
+        .unwrap()
+        .output,
+        "[]"
+    );
+    assert!(tool
+        .execute(json!({"changed_paths":["../escape.txt"]}), &ctx(dir.path()))
+        .await
+        .is_err());
+    assert!(tool
+        .execute(json!({"changed_paths":[42]}), &ctx(dir.path()))
+        .await
+        .is_err());
 }

@@ -215,6 +215,43 @@ fn portable_block(block: &ContentBlock) -> Value {
     value
 }
 
+/// Project user-side text into native `text` + `image` content blocks. Only
+/// explicit `data:image/...;base64,...` URIs and `<attachment .../>` tags are
+/// lifted; ordinary text stays verbatim. An explicit cache breakpoint on the
+/// source block moves onto the final projected block so it still covers the
+/// whole original range.
+fn projected_text_blocks(block: &ContentBlock) -> Vec<Value> {
+    let ContentBlock::Text {
+        text,
+        cache_control: control,
+    } = block
+    else {
+        return vec![block_value(block)];
+    };
+    let segments = crate::multimodal::split_at_images(text);
+    if crate::multimodal::is_plain_text(&segments) {
+        return vec![block_value(block)];
+    }
+    let mut blocks: Vec<Value> = segments
+        .into_iter()
+        .map(|segment| match segment {
+            crate::multimodal::TextSegment::Text(text) => json!({"type":"text","text":text}),
+            crate::multimodal::TextSegment::Image(image) => json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": image.media_type,
+                    "data": image.data_base64,
+                }
+            }),
+        })
+        .collect();
+    if let (Some(control), Some(last)) = (control, blocks.last_mut()) {
+        last["cache_control"] = cache_control(*control);
+    }
+    blocks
+}
+
 fn push_block(messages: &mut Vec<Value>, role: &str, block: Value) {
     if messages
         .last()
@@ -343,26 +380,35 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
                 _ if turn.role == TurnRole::Assistant => "assistant",
                 _ => "user",
             };
-            let mut value = match block {
-                ContentBlock::Thinking {
-                    signature: Some(signature),
-                    ..
-                } if role == "assistant" && !signature.is_empty() => block_value(block),
-                ContentBlock::Thinking { .. } => portable_block(block),
-                ContentBlock::Compaction {
-                    signature: Some(signature),
-                    ..
-                } if role == "assistant" && !signature.is_empty() => block_value(block),
-                ContentBlock::Compaction { .. } => portable_block(block),
-                _ => block_value(block),
+            let values: Vec<Value> = match block {
+                // User-side text may carry inline multimodal assets.
+                ContentBlock::Text { .. } if role == "user" => projected_text_blocks(block),
+                _ => {
+                    let mut value = match block {
+                        ContentBlock::Thinking {
+                            signature: Some(signature),
+                            ..
+                        } if role == "assistant" && !signature.is_empty() => block_value(block),
+                        ContentBlock::Thinking { .. } => portable_block(block),
+                        ContentBlock::Compaction {
+                            signature: Some(signature),
+                            ..
+                        } if role == "assistant" && !signature.is_empty() => block_value(block),
+                        ContentBlock::Compaction { .. } => portable_block(block),
+                        _ => block_value(block),
+                    };
+                    if matches!(
+                        block,
+                        ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                    ) {
+                        value["_athena_portable"] = json!(json!(block).to_string());
+                    }
+                    vec![value]
+                }
             };
-            if matches!(
-                block,
-                ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
-            ) {
-                value["_athena_portable"] = json!(json!(block).to_string());
+            for value in values {
+                push_block(&mut messages, role, value);
             }
-            push_block(&mut messages, role, value);
         }
     }
     normalize_tool_transactions(&mut messages);
@@ -923,6 +969,78 @@ pub(crate) mod tests {
         assert!(
             parse_compaction(&req, &json!({"content":[{"type":"text","text":"summary"}]})).is_err()
         );
+    }
+
+    const WAVE3_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn user_text_with_data_uri_projects_native_base64_image_blocks() {
+        let mut req = request();
+        req.turns = vec![ConversationTurn {
+            id: "u-img".into(),
+            parent_id: None,
+            role: TurnRole::User,
+            blocks: vec![ContentBlock::Text {
+                text: format!("before data:image/png;base64,{WAVE3_PNG} after"),
+                cache_control: Some(CacheControl::Ephemeral5m),
+            }],
+            created_at: Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        }];
+        let body = payload(&req).unwrap();
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "before ");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], WAVE3_PNG);
+        assert_eq!(content[2]["type"], "text");
+        assert_eq!(content[2]["text"], " after");
+        // The URI form must be gone from the wire, replaced by the structured
+        // source, and the cache breakpoint lands on the final projected block.
+        assert!(!body.to_string().contains("data:image/"));
+        assert_eq!(content[2]["cache_control"]["ttl"], "5m");
+        assert!(content[0].get("cache_control").is_none());
+        // Plain user text stays untouched, and assistant text never projects.
+        let mut plain = request();
+        plain.turns = vec![ConversationTurn {
+            id: "plain".into(),
+            parent_id: None,
+            role: TurnRole::User,
+            blocks: vec![ContentBlock::Text {
+                text: "just words".into(),
+                cache_control: None,
+            }],
+            created_at: Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        }];
+        let plain_body = payload(&plain).unwrap();
+        let plain_content = &plain_body["messages"][0]["content"];
+        assert_eq!(plain_content.as_array().unwrap().len(), 1);
+        assert_eq!(plain_content[0]["text"], "just words");
+        let mut assistant = request();
+        let inline = format!("assistant sees data:image/png;base64,{WAVE3_PNG} inline");
+        assistant.turns = vec![ConversationTurn {
+            id: "a-img".into(),
+            parent_id: None,
+            role: TurnRole::Assistant,
+            blocks: vec![ContentBlock::Text {
+                text: inline.clone(),
+                cache_control: None,
+            }],
+            created_at: Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        }];
+        let assistant_body = payload(&assistant).unwrap();
+        let assistant_content = &assistant_body["messages"][0]["content"];
+        assert_eq!(assistant_content.as_array().unwrap().len(), 1);
+        assert_eq!(assistant_content[0]["type"], "text");
+        assert_eq!(assistant_content[0]["text"], inline);
     }
 
     #[tokio::test]

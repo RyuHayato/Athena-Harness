@@ -3,7 +3,7 @@ use std::{collections::VecDeque, path::PathBuf};
 use athena_contract::{ApprovalDecision, ApprovalRequest, ContentBlock, HarnessEvent, ModelTarget, StreamDelta, TurnRole};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-pub const SLASH_COMMANDS: &[&str] = &["/model", "/models", "/gear", "/undo", "/fork", "/worktree", "/approvals", "/skills", "/search", "/swarm", "/inspect", "/checkpoint", "/verify", "/tools", "/cache", "/export", "/cron", "/gateway", "/compact", "/help", "/exit"];
+pub const SLASH_COMMANDS: &[&str] = &["/model", "/models", "/gear", "/undo", "/fork", "/worktree", "/approvals", "/skills", "/search", "/swarm", "/inspect", "/checkpoint", "/verify", "/tools", "/cache", "/export", "/memory", "/bench", "/cron", "/gateway", "/compact", "/help", "/exit"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentKind { Text, Thinking, User, Tool, Notice, Diff }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,7 +11,7 @@ pub struct Segment { pub kind: SegmentKind, pub text: String }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Submit(String), Model(String), Gear(String, Option<String>), Undo, Fork(String), Worktree(String),
-    Approvals, Skills, Search(String), Inspector, Swarm, Models, Export(String), Cron, Gateway, Compact, Checkpoint, Verify, Tools, Cache, Help, Exit, Interrupt, Approve(String, ApprovalDecision),
+    Approvals, Skills, Search(String), Inspector, Swarm, Models, Export(String), Memory(String), Bench, Cron, Gateway, Compact, Checkpoint, Verify, Tools, Cache, Help, Exit, Interrupt, Approve(String, ApprovalDecision),
 }
 pub fn slash_command(input: &str) -> anyhow::Result<Action> {
     let mut fields = input.trim().split_whitespace();
@@ -36,6 +36,8 @@ pub fn slash_command(input: &str) -> anyhow::Result<Action> {
         "/swarm" => Action::Swarm,
         "/models" => Action::Models,
         "/export" if !argument.is_empty() => Action::Export(argument.into()),
+        "/memory" if !argument.is_empty() => Action::Memory(argument.into()),
+        "/bench" => Action::Bench,
         "/cron" => Action::Cron,
         "/gateway" => Action::Gateway,
         "/compact" => Action::Compact,
@@ -47,6 +49,7 @@ pub fn slash_command(input: &str) -> anyhow::Result<Action> {
         "/exit" => Action::Exit,
         "/model" => anyhow::bail!("usage: /model <profile-or-model>"),
         "/export" => anyhow::bail!("usage: /export <atropos|openhands|markdown>"),
+        "/memory" => anyhow::bail!("usage: /memory <query>"),
         "/gear" => anyhow::bail!("usage: /gear <low|medium|high|xhigh|max> [flex|standard|fast|ultrafast]"),
         _ => anyhow::bail!("unknown command; use /help"),
     })

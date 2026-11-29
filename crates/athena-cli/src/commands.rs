@@ -1,6 +1,6 @@
 //! Command dispatch and native Antigravity bundle validation.
 use std::{path::{Path, PathBuf}, sync::Arc};
-use athena_contract::{HarnessKernel, TrajectoryFormat, SubagentSpec};
+use athena_contract::{HarnessKernel, MemoryCategory, MemoryEntry, MemoryQuery, SubagentSpec, TrajectoryFormat};
 use clap::Subcommand;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -16,6 +16,17 @@ pub enum Command {
     Swarm { #[arg(long)] spec_file: PathBuf, #[arg(long, default_value_t = 3)] max_concurrency: usize },
     Gateway { #[command(subcommand)] command: GatewayCommand },
     Cron { #[command(subcommand)] command: CronCommand },
+    /// Run a pass@k / pass^k benchmark suite from a JSON spec file.
+    Bench {
+        /// Path to a suite document: {"tasks":[EvalTaskSpec...]} or a bare task array.
+        #[arg(long)] suite: PathBuf,
+        #[arg(long, default_value_t = 1)] k: usize,
+        #[arg(long, default_value_t = 4)] max_concurrency: usize,
+        /// Write the full EvalSuiteReport JSON to this path.
+        #[arg(long)] output: Option<PathBuf>,
+    },
+    /// Remember, recall, and forget durable workspace memories.
+    Memory { #[command(subcommand)] command: MemoryCommand },
     Plugin { #[command(subcommand)] command: PluginCommand },
     Doctor,
     /// Consume sidecar events without persisting payloads or writing to stdout.
@@ -29,6 +40,45 @@ pub enum GatewayCommand { Serve { #[arg(long, default_value = "127.0.0.1:7878")]
 pub enum SessionCommand { Search { query: String } }
 #[derive(Debug, Subcommand)]
 pub enum ModelsCommand { List, Discover { #[arg(long)] base_url: Option<String> } }
+#[derive(Debug, Subcommand)]
+pub enum MemoryCommand {
+    Remember {
+        #[arg(long)] category: MemoryCategoryArg,
+        #[arg(long)] key: String,
+        #[arg(long)] content: String,
+        /// Store without a workspace scope so every workspace recalls it.
+        #[arg(long)] global: bool,
+    },
+    Recall {
+        query: String,
+        #[arg(long)] global: bool,
+        #[arg(long, default_value_t = 10)] limit: usize,
+    },
+    Forget { id: String },
+}
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum MemoryCategoryArg { ArchitectureFact, UserPreference, BugPostmortem, CommandRecipe }
+
+impl From<MemoryCategoryArg> for MemoryCategory {
+    fn from(value: MemoryCategoryArg) -> Self {
+        match value {
+            MemoryCategoryArg::ArchitectureFact => Self::ArchitectureFact,
+            MemoryCategoryArg::UserPreference => Self::UserPreference,
+            MemoryCategoryArg::BugPostmortem => Self::BugPostmortem,
+            MemoryCategoryArg::CommandRecipe => Self::CommandRecipe,
+        }
+    }
+}
+
+/// kebab-case category slug used by CLI/TUI output and the A2A/MCP surface.
+pub fn category_slug(category: MemoryCategory) -> &'static str {
+    match category {
+        MemoryCategory::ArchitectureFact => "architecture-fact",
+        MemoryCategory::UserPreference => "user-preference",
+        MemoryCategory::BugPostmortem => "bug-postmortem",
+        MemoryCategory::CommandRecipe => "command-recipe",
+    }
+}
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum ExportFormat { #[value(name = "atropos", alias = "atropos-jsonl")] AtroposJsonl, #[value(name = "openhands", alias = "openhands-jsonl")] OpenhandsJsonl, Markdown }
 impl From<ExportFormat> for TrajectoryFormat {
@@ -89,6 +139,8 @@ pub async fn run(command: Command, kernel: Arc<dyn HarnessKernel>, cwd: &Path, f
             athena_protocols::gateway::GatewayServer::new(kernel, token).serve(listener).await?;
         }
         Command::Cron { command } => run_cron(command, kernel, cwd, format).await?,
+        Command::Bench { suite, k, max_concurrency, output } => run_bench(BenchOptions { suite, k, max_concurrency, output }, kernel, cwd, format).await?,
+        Command::Memory { command } => run_memory(command, kernel, cwd, format).await?,
         Command::Plugin { command: PluginCommand::Validate { path } } => {
             let report = validate_plugin(&if path.is_absolute() { path } else { cwd.join(path) })?;
             if format == OutputFormat::Text { println!("Validated plugin {} ({} components)", report.name, report.components.len()); }
@@ -160,6 +212,76 @@ async fn run_cron(command: CronCommand, kernel: Arc<dyn HarnessKernel>, cwd: &Pa
     }
     Ok(())
 }
+struct BenchOptions { suite: PathBuf, k: usize, max_concurrency: usize, output: Option<PathBuf> }
+
+async fn run_bench(options: BenchOptions, kernel: Arc<dyn HarnessKernel>, cwd: &Path, format: OutputFormat) -> anyhow::Result<()> {
+    use athena_protocols::bench;
+    anyhow::ensure!((1..=64).contains(&options.k), "k must be between 1 and 64");
+    anyhow::ensure!((1..=64).contains(&options.max_concurrency), "max-concurrency must be between 1 and 64");
+    let path = if options.suite.is_absolute() { options.suite } else { cwd.join(&options.suite) };
+    let raw: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|error| anyhow::anyhow!("cannot read suite {}: {error}", path.display()))?)
+        .map_err(|error| anyhow::anyhow!("suite {} is not valid JSON: {error}", path.display()))?;
+    let tasks = bench::parse_eval_tasks(&raw)?;
+    let report = kernel.run_eval_suite(tasks, options.k, options.max_concurrency).await?;
+    if let Some(output) = options.output {
+        let output = if output.is_absolute() { output } else { cwd.join(output) };
+        std::fs::write(&output, serde_json::to_vec_pretty(&report)?)?;
+    }
+    match format {
+        OutputFormat::Text => print!("{}", bench::render_suite_table(&report)),
+        _ => println!("{}", serde_json::to_string_pretty(&report)?),
+    }
+    Ok(())
+}
+
+fn require_memory_engine(kernel: &Arc<dyn HarnessKernel>) -> anyhow::Result<Arc<dyn athena_contract::MemoryEngine>> {
+    kernel.memory_engine().ok_or_else(|| anyhow::anyhow!(
+        "memory engine not configured; open the kernel with AthenaKernel::open(..).with_memory(..)"
+    ))
+}
+
+async fn run_memory(command: MemoryCommand, kernel: Arc<dyn HarnessKernel>, cwd: &Path, format: OutputFormat) -> anyhow::Result<()> {
+    let engine = require_memory_engine(&kernel)?;
+    match command {
+        MemoryCommand::Remember { category, key, content, global } => {
+            let slug = category_slug(category.into());
+            let key_display = key.clone();
+            let entry = MemoryEntry {
+                id: String::new(),
+                workspace: (!global).then(|| cwd.to_path_buf()),
+                category: category.into(),
+                key,
+                content,
+                confidence: 1.0,
+                provenance_session_id: None,
+                updated_at: chrono::Utc::now(),
+                superseded_by: None,
+            };
+            let id = engine.remember(entry).await?;
+            if format == OutputFormat::Text { println!("Remembered {id} ({slug} · {key_display})"); }
+            else { println!("{}", serde_json::to_string(&json!({"remembered":true,"id":id}))?); }
+        }
+        MemoryCommand::Recall { query, global, limit } => {
+            anyhow::ensure!((1..=100).contains(&limit), "limit must be between 1 and 100");
+            let query = MemoryQuery { query, workspace: (!global).then(|| cwd.to_path_buf()), category: None, limit };
+            let entries = engine.recall(&query).await?;
+            if format == OutputFormat::Text {
+                if entries.is_empty() { println!("No memories matched."); }
+                for entry in entries {
+                    println!("{}\t{}\t{}\t{}", entry.id, category_slug(entry.category), entry.key, entry.content.replace(['\n', '\t'], " "));
+                }
+            } else { println!("{}", serde_json::to_string(&entries)?); }
+        }
+        MemoryCommand::Forget { id } => {
+            let removed = engine.forget(&id).await?;
+            anyhow::ensure!(removed, "memory entry not found: {id}");
+            if format == OutputFormat::Text { println!("Forgot {id}"); }
+            else { println!("{}", serde_json::to_string(&json!({"forgotten":true,"id":id}))?); }
+        }
+    }
+    Ok(())
+}
+
 pub async fn telemetry<R: tokio::io::AsyncRead + Unpin>(reader: R) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     // Bound allocation per line and avoid retaining the contents of any event.
@@ -231,16 +353,18 @@ pub fn validate_plugin(path: &Path) -> anyhow::Result<PluginValidation> {
     validate_skill_header(&skill)?;
     let swarm_skill = std::fs::read_to_string(root.join("skills/athena-swarm/SKILL.md"))?;
     validate_skill_header(&swarm_skill)?;
+    let eval_skill = std::fs::read_to_string(root.join("skills/athena-eval/SKILL.md"))?;
+    validate_skill_header(&eval_skill)?;
     let readme = std::fs::read_to_string(root.join("README.md"))?;
     anyhow::ensure!(!readme.trim().is_empty(), "plugin README cannot be empty");
     let sidecar = read_json(&root.join("sidecars/athena-telemetry/sidecar.json"))?;
     nonempty(&sidecar, "command")?;
     anyhow::ensure!(sidecar["args"].as_array().is_some_and(|args| args.iter().all(Value::is_string)), "sidecar args must be an array of strings");
     anyhow::ensure!(matches!(sidecar["restart_policy"].as_str(), Some("always" | "on-failure" | "never")), "invalid restart_policy");
-    for relative in ["plugin.json", "hooks.json", "mcp_config.json", "README.md", "rules/AGENTS.md", "skills/athena-workhorse/SKILL.md", "skills/athena-swarm/SKILL.md", "sidecars/athena-telemetry/sidecar.json"] {
+    for relative in ["plugin.json", "hooks.json", "mcp_config.json", "README.md", "rules/AGENTS.md", "skills/athena-workhorse/SKILL.md", "skills/athena-swarm/SKILL.md", "skills/athena-eval/SKILL.md", "sidecars/athena-telemetry/sidecar.json"] {
         anyhow::ensure!(std::fs::canonicalize(root.join(relative))?.starts_with(&root), "plugin component escapes root: {relative}");
     }
-    Ok(PluginValidation { name, components: ["manifest", "root hooks", "MCP", "rules", "workhorse skill", "swarm skill", "sidecar", "README"].map(str::to_string).to_vec() })
+    Ok(PluginValidation { name, components: ["manifest", "root hooks", "MCP", "rules", "workhorse skill", "swarm skill", "eval skill", "sidecar", "README"].map(str::to_string).to_vec() })
 }
 fn is_event(s: &str) -> bool { matches!(s, "SessionStart" | "PreToolUse" | "PostToolUse" | "PreInvocation" | "PostInvocation" | "Stop") }
 fn validate_event(event: &str, value: &Value) -> anyhow::Result<()> {

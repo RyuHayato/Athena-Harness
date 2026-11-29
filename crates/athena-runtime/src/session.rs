@@ -3,12 +3,12 @@ use crate::{approvals::ApprovalQueue, store::EventStore, verifier::ProtectedFile
 use athena_contract::{
     ApprovalDecision, ApprovalGate, ApprovalRequest, AthenaError, ContentBlock, ContextEngine,
     CustomizationBundle, CustomizationProvider, EditStrategy, EventStream, HarnessEvent,
-    HarnessSession, HookInputCommon, LifecycleHookBridge, ModelTarget, ProviderAdapter,
-    StreamDelta, TaskPhase, Tool, ToolExecutionContext, ToolOutput, ToolSchema, ToolsetProvider,
-    TurnRole,
+    HarnessKernel, HarnessSession, HookInputCommon, LifecycleHookBridge, MemoryEngine, ModelTarget,
+    ProviderAdapter, StreamDelta, TaskPhase, Tool, ToolExecutionContext, ToolOutput, ToolSchema,
+    ToolsetProvider, TurnRole,
 };
 use chrono::Utc;
-use futures::{StreamExt, stream};
+use futures::{stream, StreamExt};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, RwLock},
     time::Instant,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
 const MAX_MODEL_STEPS: usize = 64;
@@ -35,6 +35,10 @@ struct SessionInner {
     toolset: Arc<dyn ToolsetProvider>,
     hooks: Arc<dyn LifecycleHookBridge>,
     customizations: Arc<dyn CustomizationProvider>,
+    memory: Option<Arc<dyn MemoryEngine>>,
+    kernel: Option<Arc<dyn HarnessKernel>>,
+    read_only: bool,
+    worktree_path: Option<PathBuf>,
     approval_gate: Arc<ApprovalQueue>,
     store: EventStore,
     turns: Mutex<Vec<athena_contract::ConversationTurn>>,
@@ -106,6 +110,10 @@ impl Session {
                 toolset,
                 hooks,
                 customizations,
+                memory: None,
+                kernel: None,
+                read_only: false,
+                worktree_path: None,
                 approval_gate,
                 store,
                 turns: Mutex::new(Vec::new()),
@@ -118,6 +126,20 @@ impl Session {
                 last_response_id: Mutex::new(None),
             }),
         }
+    }
+    pub(crate) fn with_runtime(
+        mut self,
+        memory: Option<Arc<dyn MemoryEngine>>,
+        kernel: Option<Arc<dyn HarnessKernel>>,
+        read_only: bool,
+        worktree_path: Option<PathBuf>,
+    ) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("configure session before sharing it");
+        inner.memory = memory;
+        inner.kernel = kernel;
+        inner.read_only = read_only;
+        inner.worktree_path = worktree_path;
+        self
     }
     pub async fn load_turns(&self) -> Result<(), AthenaError> {
         *self.inner.turns.lock().await = self.inner.store.turns(&self.inner.id).await?;
@@ -149,7 +171,9 @@ impl HarnessSession for Session {
         };
         let inner = self.inner.clone();
         tokio::spawn(async move {
+            let id = inner.id.clone();
             if let Err(e) = drive_prompt(inner, prompt, phase, emitter.clone()).await {
+                let _ = notice(&id, format!("Session failed: {e}"), &emitter).await;
                 let _ = emitter.tx.send(Err(e)).await;
             }
         });
@@ -220,10 +244,14 @@ async fn drive_prompt(
     let mut stop_continuations = 0;
     for step in 0..MAX_MODEL_STEPS {
         let base = inner.target.read().expect("target lock poisoned").clone();
-        let gear = inner.context.select_gear(&base, phase, 0.0, retry);
-        let tools = tools_map(&inner, &setup.bundle, gear.preferred_edit_strategy);
-        let schemas = tools.values().map(|t| t.schema()).collect();
         let turns = inner.turns.lock().await.clone();
+        let pressure = inner
+            .context
+            .estimate_token_pressure(&turns, base.max_context_tokens);
+        let gear = inner.context.select_gear(&base, phase, pressure, retry);
+        let tools = tools_map(&inner, &setup.bundle, gear.preferred_edit_strategy);
+        let mut schemas: Vec<_> = tools.values().map(|t| t.schema()).collect();
+        schemas.sort_by(|a, b| a.name.cmp(&b.name));
         let previous_response_id = inner.last_response_id.lock().await.clone();
         let request = inner.context.assemble_request(
             &inner.id,
@@ -240,6 +268,21 @@ async fn drive_prompt(
         let mut response_text = String::new();
         while let Some(delta) = deltas.next().await {
             let delta = delta?;
+            if let StreamDelta::Usage {
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                cost_usd,
+            } = &delta
+            {
+                inner.context.record_usage(
+                    &inner.id,
+                    *input_tokens,
+                    *cached_input_tokens,
+                    *output_tokens,
+                    *cost_usd,
+                );
+            }
             emit(
                 &tx,
                 HarnessEvent::StreamDelta {
@@ -268,7 +311,7 @@ async fn drive_prompt(
                         *inner.last_response_id.lock().await = response_id;
                     }
                 }
-                _ => {}
+                StreamDelta::Usage { .. } => {}
             }
         }
         if !response_text.is_empty() {
@@ -307,7 +350,9 @@ async fn drive_prompt(
                 let verification = verifier.verify(&inner.cwd, &approved);
                 drop(approved);
                 match verification {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        notice(&inner.id, "Verification passed.".into(), &tx).await?;
+                    }
                     Err(AthenaError::VerificationBlocked {
                         reason,
                         tampered_files,
@@ -365,6 +410,7 @@ async fn drive_prompt(
                 .await?;
                 continue;
             }
+            notice(&inner.id, "Session completed.".into(), &tx).await?;
             return Ok(());
         }
         let pre_common = hook_common(&inner, &gear.model_id, Some(prompt.clone()), "PreToolUse");
@@ -376,12 +422,30 @@ async fn drive_prompt(
             .filter(|p| p.schema.as_ref().is_some_and(|s| s.read_only))
             .cloned()
             .collect();
-        let ro_out = futures::future::join_all(
-            readonly
-                .iter()
-                .map(|p| execute(&inner, &post_common, p, step, &tx)),
-        )
-        .await;
+        // One pump serves the whole concurrent batch. Individual read-only tools
+        // may request approval too; never serialize their execution on this lock.
+        let ro_out = {
+            let read_execution = futures::future::join_all(
+                readonly
+                    .iter()
+                    .map(|p| execute(&inner, &post_common, p, step, &tx)),
+            );
+            tokio::pin!(read_execution);
+            let mut receiver = inner.approval_events.lock().await;
+            let outputs = loop {
+                tokio::select! {
+                    outputs = &mut read_execution => break outputs,
+                    event = receiver.recv() => {
+                        if let Some(event) = event { emit(&tx, event).await?; }
+                        else { return Err(AthenaError::Storage("approval event receiver closed".into())); }
+                    }
+                }
+            };
+            while let Ok(event) = receiver.try_recv() {
+                emit(&tx, event).await?;
+            }
+            outputs
+        };
         for (p, out) in readonly.into_iter().zip(ro_out) {
             outcomes.push((p, out?));
         }
@@ -389,7 +453,10 @@ async fn drive_prompt(
             .into_iter()
             .filter(|p| !p.schema.as_ref().is_some_and(|s| s.read_only))
             .collect();
-        if !writes.is_empty() {
+        if writes
+            .iter()
+            .any(|p| p.denied.is_none() && p.tool.is_some())
+        {
             let sha = inner
                 .toolset
                 .snapshot_workspace(&inner.cwd, &format!("before-turn-{}", Uuid::new_v4()))
@@ -465,7 +532,10 @@ async fn drive_prompt(
         &tx,
     )
     .await?;
-    Ok(())
+    Err(AthenaError::Tool {
+        tool: "session".into(),
+        message: format!("reached the {MAX_MODEL_STEPS}-step session limit"),
+    })
 }
 
 fn tools_map(
@@ -480,7 +550,24 @@ fn tools_map(
         .into_iter()
         .chain(inner.context.model_context_tools())
         .chain(inner.customizations.skill_tools(bundle))
+        .chain(
+            inner
+                .memory
+                .as_ref()
+                .map(|m| m.memory_tools())
+                .unwrap_or_default(),
+        )
+        .chain(
+            inner
+                .kernel
+                .as_ref()
+                .map(|k| crate::swarm::tools(k.clone()))
+                .unwrap_or_default(),
+        )
     {
+        if inner.read_only && !tool.schema().read_only {
+            continue;
+        }
         out.entry(tool.schema().name.clone()).or_insert(tool);
     }
     out
@@ -608,7 +695,7 @@ async fn execute(
         let ctx = ToolExecutionContext {
             session_id: inner.id.clone(),
             cwd: inner.cwd.clone(),
-            worktree_path: None,
+            worktree_path: inner.worktree_path.clone(),
             sandbox_mode: athena_contract::SandboxMode::Restricted,
             edit_strategy: inner
                 .target
@@ -621,7 +708,7 @@ async fn execute(
         tokio::pin!(execution);
         if p.schema.as_ref().is_some_and(|schema| !schema.read_only) {
             let mut receiver = inner.approval_events.lock().await;
-            loop {
+            let result = loop {
                 tokio::select! {
                     result = &mut execution => break result,
                     event = receiver.recv() => {
@@ -629,7 +716,11 @@ async fn execute(
                         else { break Err(AthenaError::Storage("approval event receiver closed".into())); }
                     }
                 }
+            };
+            while let Ok(event) = receiver.try_recv() {
+                emit(tx, event).await?;
             }
+            result
         } else {
             execution.await
         }
@@ -652,7 +743,7 @@ async fn execute(
             err.as_deref(),
         )
         .await?;
-    let output = match result {
+    let mut output = match result {
         Ok(o) => o,
         Err(e) => ToolOutput {
             output: e.to_string(),
@@ -660,6 +751,46 @@ async fn execute(
             metadata: Default::default(),
         },
     };
+    if p.denied.is_none()
+        && p.tool.is_some()
+        && matches!(
+            p.call.name.as_str(),
+            "write_file" | "apply_patch" | "str_replace" | "hashline_edit"
+        )
+    {
+        let changed_paths = changed_paths(&inner.cwd, &p.args, &output);
+        match inner
+            .toolset
+            .collect_diagnostics(&inner.cwd, &changed_paths)
+            .await
+        {
+            Ok(diagnostics) => {
+                for diagnostic in diagnostics
+                    .into_iter()
+                    .filter(|d| d.severity.eq_ignore_ascii_case("error"))
+                {
+                    output.output.push_str(&format!(
+                        "\nDiagnostic error: {}{}{}{}: {}",
+                        diagnostic.file,
+                        diagnostic.line.map(|n| format!(":{n}")).unwrap_or_default(),
+                        diagnostic
+                            .column
+                            .map(|n| format!(":{n}"))
+                            .unwrap_or_default(),
+                        diagnostic
+                            .code
+                            .map(|c| format!(" [{c}]"))
+                            .unwrap_or_default(),
+                        diagnostic.message
+                    ));
+                    output.is_error = true;
+                }
+            }
+            Err(error) => output
+                .output
+                .push_str(&format!("\nDiagnostics unavailable: {error}")),
+        }
+    }
     emit(
         tx,
         HarnessEvent::ToolCompleted {
@@ -674,6 +805,58 @@ async fn execute(
     .await?;
     Ok(output)
 }
+
+/// Collect edited files from tool arguments and structured output, including patch moves.
+fn changed_paths(cwd: &std::path::Path, args: &Value, output: &ToolOutput) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut add = |raw: &str| {
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "/dev/null" {
+            return;
+        }
+        let path = PathBuf::from(raw);
+        paths.push(if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        });
+    };
+    for key in ["path", "file_path"] {
+        if let Some(path) = args.get(key).and_then(Value::as_str) {
+            add(path);
+        }
+    }
+    for key in ["changed_paths", "modified_paths", "paths"] {
+        for source in [args.get(key), output.metadata.get(key)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(list) = source.as_array() {
+                for path in list.iter().filter_map(Value::as_str) {
+                    add(path);
+                }
+            }
+        }
+    }
+    if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+        for line in patch.lines() {
+            for prefix in [
+                "*** Add File: ",
+                "*** Update File: ",
+                "*** Delete File: ",
+                "*** Move to: ",
+            ] {
+                if let Some(path) = line.strip_prefix(prefix) {
+                    add(path);
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 async fn ensure_setup(
     inner: &SessionInner,
     prompt: &str,
@@ -684,6 +867,13 @@ async fn ensure_setup(
         return Ok(s.clone());
     }
     let mut bundle = inner.customizations.load_customizations(&inner.cwd).await?;
+    if let Some(memory) = &inner.memory {
+        let digest = memory.render_prompt_digest(&inner.cwd, 4096).await?;
+        if !digest.is_empty() {
+            bundle.merged_rules_markdown.push_str("\n\n");
+            bundle.merged_rules_markdown.push_str(&digest);
+        }
+    }
     let memory = crate::store::load_memory_files(&inner.cwd, 32 * 1024)?;
     if !memory.is_empty() {
         bundle
@@ -885,6 +1075,7 @@ mod tests {
     }
     enum Behavior {
         Fanout(Arc<FanoutState>),
+        Approval,
         Record(Arc<AsyncMutex<Option<Value>>>),
         Fail,
         Write(PathBuf, String),
@@ -906,9 +1097,29 @@ mod tests {
         async fn execute(
             &self,
             args: Value,
-            _: &ToolExecutionContext,
+            ctx: &ToolExecutionContext,
         ) -> Result<ToolOutput, AthenaError> {
             match &self.behavior {
+                Behavior::Approval => {
+                    let decision = ctx
+                        .approval_gate
+                        .request_approval(ApprovalRequest {
+                            id: Uuid::new_v4().to_string(),
+                            session_id: ctx.session_id.clone(),
+                            tool_name: self.schema.name.clone(),
+                            summary: "Allow sensitive read".into(),
+                            command_or_path: "sensitive.txt".into(),
+                            prefix_rule_candidate: None,
+                            created_at: Utc::now(),
+                        })
+                        .await?;
+                    if matches!(decision, ApprovalDecision::Deny { .. }) {
+                        return Err(AthenaError::Tool {
+                            tool: self.schema.name.clone(),
+                            message: "read denied".into(),
+                        });
+                    }
+                }
                 Behavior::Fanout(s) => {
                     let n = s.active.fetch_add(1, Ordering::SeqCst) + 1;
                     s.maximum.fetch_max(n, Ordering::SeqCst);
@@ -1088,6 +1299,72 @@ mod tests {
             .unwrap()
             .collect()
             .await
+    }
+
+    #[tokio::test]
+    async fn parallel_read_tools_forward_and_persist_their_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _) = make_session(
+            dir.path(),
+            vec![
+                vec![
+                    tool_call("a", "read_a", json!({})),
+                    tool_call("b", "read_b", json!({})),
+                ],
+                response("done"),
+            ],
+            vec![
+                tool("read_a", true, Behavior::Approval),
+                tool("read_b", true, Behavior::Approval),
+            ],
+            Arc::new(TestHooks {
+                overwrite: None,
+                continue_first: false,
+                stops: AtomicUsize::new(0),
+            }),
+        )
+        .await;
+        let events = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut events = session
+                .submit_prompt("read".into(), TaskPhase::Plan)
+                .await
+                .unwrap();
+            let mut collected = Vec::new();
+            while let Some(event) = events.next().await {
+                let event = event.unwrap();
+                if let HarnessEvent::ApprovalQueued { request, .. } = &event {
+                    session
+                        .resolve_approval(&request.id, ApprovalDecision::Deny { feedback: None })
+                        .await
+                        .unwrap();
+                }
+                collected.push(event);
+            }
+            collected
+        })
+        .await
+        .expect("read tool approvals must not deadlock the concurrent batch");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, HarnessEvent::ApprovalQueued { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, HarnessEvent::ApprovalResolved { .. }))
+                .count(),
+            2
+        );
+        let jsonl = session
+            .inner
+            .store
+            .export_jsonl(session.session_id())
+            .await
+            .unwrap();
+        assert_eq!(jsonl.matches("approval_resolved").count(), 2);
     }
 
     #[tokio::test]

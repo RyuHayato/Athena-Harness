@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Athena Harness · Live Control Center</title>
+<style>
+  :root { --bg:#0b0e14; --panel:#11151f; --edge:#1e2534; --text:#d7dce6; --dim:#8a93a6;
+          --accent:#5eead4; --accent2:#818cf8; --warn:#fbbf24; --err:#f87171; --ok:#34d399; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; }
+  header { padding:14px 20px; border-bottom:1px solid var(--edge); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; letter-spacing:.4px; }
+  header .tagline { color:var(--dim); font-size:12px; }
+  .pill { font-size:11px; border:1px solid var(--edge); border-radius:99px; padding:2px 10px; color:var(--dim); }
+  main { display:grid; grid-template-columns:340px 1fr; gap:14px; padding:14px 20px; max-width:1440px; margin:0 auto; }
+  @media (max-width:920px){ main { grid-template-columns:1fr; } }
+  section { background:var(--panel); border:1px solid var(--edge); border-radius:10px; padding:12px 14px; margin-bottom:14px; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:1.2px; color:var(--accent); margin:0 0 10px; }
+  label { display:block; color:var(--dim); font-size:12px; margin:8px 0 3px; }
+  input, textarea { width:100%; background:#0d1117; color:var(--text); border:1px solid var(--edge); border-radius:6px; padding:7px 9px; font:inherit; }
+  textarea { min-height:72px; resize:vertical; }
+  button { background:var(--accent2); color:#fff; border:0; border-radius:6px; padding:8px 14px; font:inherit; cursor:pointer; margin-top:8px; }
+  button:disabled { opacity:.5; cursor:default; }
+  button.secondary { background:#243044; }
+  button.allow { background:var(--ok); color:#06281e; }
+  button.prefix { background:var(--warn); color:#221a02; }
+  button.deny { background:var(--err); color:#2d0a0a; }
+  .row { display:flex; gap:8px; } .row > * { flex:1; }
+  .stat { display:inline-block; margin-right:16px; color:var(--dim); font-size:12px; }
+  .stat b { color:var(--text); font-size:13px; font-weight:600; }
+  #stream { min-height:280px; max-height:62vh; overflow:auto; white-space:pre-wrap; word-break:break-word;
+            font:12.5px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; background:#0d1117;
+            border:1px solid var(--edge); border-radius:8px; padding:10px; }
+  .seg-think { color:var(--dim); } .seg-tool { color:var(--warn); }
+  .seg-notice { color:var(--accent); } .seg-err { color:var(--err); } .seg-user { color:var(--accent2); }
+  .approval { border:1px solid var(--warn); border-radius:8px; padding:10px 12px; margin-top:10px; }
+  .approval .cmd { font:12px ui-monospace,Consolas,monospace; color:var(--dim); margin:4px 0 2px; }
+  .approval .btns { display:flex; gap:8px; margin-top:6px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; margin-top:8px; }
+  th, td { border-bottom:1px solid var(--edge); padding:6px 8px; text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--dim); font-weight:500; }
+  .status { color:var(--dim); font-size:12px; margin-top:6px; min-height:16px; }
+  .ok { color:var(--ok); } .bad { color:var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚡ Athena Harness</h1>
+  <span class="tagline">Live Control Center</span>
+  <span class="pill">POST /v1/sessions · SSE /prompt · /v1/bench · /a2a</span>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>Connection</h2>
+      <label for="token">Bearer token (ATHENA_GATEWAY_TOKEN)</label>
+      <input id="token" type="password" placeholder="empty when gateway runs unauthenticated">
+      <div class="status" id="conn-status">Token is stored in localStorage only.</div>
+    </section>
+    <section>
+      <h2>Session</h2>
+      <label for="cwd">Working directory</label>
+      <input id="cwd" value=".">
+      <button id="launch" class="secondary" onclick="launchSession()">Launch Session</button>
+      <div class="status">Session: <b id="session-id">none</b></div>
+    </section>
+    <section>
+      <h2>Pending Approvals</h2>
+      <div id="approvals"><div class="status">No pending approvals.</div></div>
+    </section>
+    <section>
+      <h2>Benchmark Suite</h2>
+      <label for="suite">Suite JSON — [EvalTaskSpec…] or {"tasks":[…],"k":1}</label>
+      <textarea id="suite" placeholder='[{"id":"t1","prompt":"write tests for main.rs","timeout_secs":300}]'></textarea>
+      <div class="row">
+        <div><label for="k">k</label><input id="k" type="number" value="1" min="1" max="64"></div>
+        <div><label for="conc">Max concurrency</label><input id="conc" type="number" value="4" min="1" max="64"></div>
+      </div>
+      <button id="bench-run" class="secondary" onclick="runBench()">Run Suite</button>
+      <div id="bench-out" class="status"></div>
+    </section>
+  </div>
+  <div>
+    <section>
+      <h2>Live Stream</h2>
+      <label for="prompt">Prompt</label>
+      <textarea id="prompt" placeholder="Ask Athena to implement, fix, or verify something…"></textarea>
+      <div class="row">
+        <button onclick="sendPrompt()">Send Prompt</button>
+        <button class="secondary" onclick="clearStream()">Clear</button>
+      </div>
+      <div style="margin-top:10px;">
+        <span class="stat">In <b id="in-tok">0</b></span>
+        <span class="stat">Out <b id="out-tok">0</b></span>
+        <span class="stat">Cache hit <b id="cache-pct">0.0%</b></span>
+        <span class="stat">Cost <b id="cost">$0.00000</b></span>
+        <span class="stat">Saved <b id="saved">$0.00000</b></span>
+      </div>
+      <div id="stream"></div>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const tokenInput = $("token");
+tokenInput.value = localStorage.getItem("athena-gateway-token") || "";
+tokenInput.addEventListener("input", () => localStorage.setItem("athena-gateway-token", tokenInput.value));
+
+let sessionId = null;
+const usage = { in: 0, out: 0, cached: 0, cost: 0, saved: 0 };
+const pending = new Map(); // approval id -> {sessionId, prefixRule}
+
+function headers() {
+  const h = { "content-type": "application/json" };
+  if (tokenInput.value.trim()) h["authorization"] = "Bearer " + tokenInput.value.trim();
+  return h;
+}
+async function api(path, options) {
+  const res = await fetch(path, Object.assign({ headers: headers() }, options));
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
+  return body;
+}
+function setStatus(el, text, ok) { el.textContent = text; el.className = "status " + (ok === true ? "ok" : ok === false ? "bad" : ""); }
+function segment(text, cls) {
+  const div = document.createElement("div");
+  if (cls) div.className = cls;
+  div.textContent = text;
+  const stream = $("stream");
+  stream.appendChild(div);
+  stream.scrollTop = stream.scrollHeight;
+}
+function renderUsage() {
+  $("in-tok").textContent = usage.in;
+  $("out-tok").textContent = usage.out;
+  $("cache-pct").textContent = usage.in ? (usage.cached / usage.in * 100).toFixed(1) + "%" : "0.0%";
+  $("cost").textContent = "$" + usage.cost.toFixed(5);
+  $("saved").textContent = "$" + usage.saved.toFixed(5);
+}
+function clearStream() { $("stream").textContent = ""; }
+
+async function launchSession() {
+  try {
+    const body = await api("/v1/sessions", { method: "POST", body: JSON.stringify({ cwd: $("cwd").value.trim() || "." }) });
+    sessionId = body.session_id || body.sessionId;
+    $("session-id").textContent = sessionId;
+    setStatus($("conn-status"), "Session ready.", true);
+  } catch (e) { setStatus($("conn-status"), e.message, false); }
+}
+
+function renderApprovals() {
+  const host = $("approvals");
+  host.textContent = "";
+  if (pending.size === 0) { host.innerHTML = '<div class="status">No pending approvals.</div>'; return; }
+  for (const [id, item] of pending) {
+    const card = document.createElement("div");
+    card.className = "approval";
+    card.dataset.approval = id;
+    const title = document.createElement("div"); title.textContent = item.summary || id;
+    const cmd = document.createElement("div"); cmd.className = "cmd"; cmd.textContent = item.commandOrPath || "";
+    const btns = document.createElement("div"); btns.className = "btns";
+    const once = document.createElement("button"); once.className = "allow"; once.textContent = "Allow Once";
+    once.onclick = () => resolveApproval(id, { action: "allow_once" });
+    btns.appendChild(once);
+    if (item.prefixRule) {
+      const pre = document.createElement("button"); pre.className = "prefix"; pre.textContent = "Allow Prefix";
+      pre.onclick = () => resolveApproval(id, { action: "allow_prefix", prefix: item.prefixRule });
+      btns.appendChild(pre);
+    }
+    const deny = document.createElement("button"); deny.className = "deny"; deny.textContent = "Deny";
+    deny.onclick = () => resolveApproval(id, { action: "deny", feedback: null });
+    btns.appendChild(deny);
+    card.appendChild(title); card.appendChild(cmd); card.appendChild(btns);
+    host.appendChild(card);
+  }
+}
+async function resolveApproval(id, decision) {
+  const item = pending.get(id);
+  if (!item) return;
+  try {
+    await api("/v1/sessions/" + encodeURIComponent(item.sessionId) + "/approvals/" + encodeURIComponent(id),
+      { method: "POST", body: JSON.stringify({ decision }) });
+    pending.delete(id);
+    renderApprovals();
+    segment("approval " + id + " → " + decision.action + "\n", "seg-notice");
+  } catch (e) { segment("approval failed: " + e.message + "\n", "seg-err"); }
+}
+
+function handleEvent(ev) {
+  if (ev.type === "stream_delta" && ev.delta) {
+    const d = ev.delta;
+    if (d.type === "text_delta") segment(d.delta);
+    else if (d.type === "thinking_delta") segment(d.delta, "seg-think");
+    else if (d.type === "tool_call") segment("[" + d.name + "] " + JSON.stringify(d.args) + "\n", "seg-tool");
+    else if (d.type === "usage") {
+      usage.in += d.input_tokens || 0; usage.out += d.output_tokens || 0;
+      usage.cached += d.cached_input_tokens || 0; usage.cost += d.cost_usd || 0;
+      usage.saved += (d.cached_input_tokens || 0) * 0.000001;
+      renderUsage();
+    }
+  } else if (ev.type === "tool_started") segment("[running " + ev.tool_name + "]\n", "seg-tool");
+  else if (ev.type === "tool_completed") segment("[" + (ev.is_error ? "failed " : "done ") + ev.tool_name + " " + ev.duration_ms + "ms]\n", "seg-tool");
+  else if (ev.type === "notice") segment(ev.message + "\n", "seg-notice");
+  else if (ev.type === "verification_failed") segment("Verification blocked: " + ev.reason + "\n", "seg-err");
+  else if (ev.type === "checkpoint_created") segment("checkpoint " + ev.shadow_commit_sha + "\n", "seg-notice");
+  else if (ev.type === "approval_queued" && ev.request) {
+    pending.set(ev.request.id, { sessionId: ev.session_id || sessionId, summary: ev.request.summary,
+      commandOrPath: ev.request.command_or_path, prefixRule: ev.request.prefix_rule_candidate || null });
+    renderApprovals();
+  } else if (ev.type === "approval_resolved" && pending.has(ev.request_id)) {
+    pending.delete(ev.request_id); renderApprovals();
+  }
+}
+
+async function sendPrompt() {
+  const prompt = $("prompt").value.trim();
+  if (!prompt) return;
+  if (!sessionId) { setStatus($("conn-status"), "Launch a session first.", false); return; }
+  segment("> " + prompt + "\n", "seg-user");
+  $("prompt").value = "";
+  try {
+    const res = await fetch("/v1/sessions/" + encodeURIComponent(sessionId) + "/prompt",
+      { method: "POST", headers: headers(), body: JSON.stringify({ prompt }) });
+    if (res.status === 401) throw new Error("unauthorized: check the bearer token");
+    if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        for (const line of frame.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          try { handleEvent(JSON.parse(line.slice(6))); }
+          catch (err) { segment("event: error\n", "seg-err"); }
+        }
+      }
+    }
+  } catch (e) { segment("stream error: " + e.message + "\n", "seg-err"); }
+}
+
+async function runBench() {
+  const out = $("bench-out");
+  setStatus(out, "Running suite…");
+  let payload;
+  try { payload = JSON.parse($("suite").value || "null"); }
+  catch (e) { return setStatus(out, "Suite JSON is invalid: " + e.message, false); }
+  try {
+    const report = await api("/v1/bench", { method: "POST",
+      body: JSON.stringify(Object.assign({ k: Number($("k").value) || 1, max_concurrency: Number($("conc").value) || 4 },
+        Array.isArray(payload) ? { tasks: payload } : payload)) });
+    const table = document.createElement("table");
+    table.innerHTML = "<tr><th>task</th><th>trials</th><th>pass@1</th><th>pass@k</th><th>pass^k</th><th>avg ms</th></tr>";
+    for (const c of report.cases || []) {
+      const row = document.createElement("tr");
+      row.innerHTML = "<td></td><td>" + c.trials + "</td><td>" + (c.pass_at_1 * 100).toFixed(1) + "%</td><td>" +
+        (c.pass_at_k * 100).toFixed(1) + "%</td><td>" + (c.pass_hat_k * 100).toFixed(1) + "%</td><td>" + c.avg_duration_ms + "</td>";
+      row.firstChild.textContent = c.task_id;
+      table.appendChild(row);
+    }
+    const host = $("bench-out");
+    host.textContent = "";
+    const summary = document.createElement("div");
+    summary.className = "status ok";
+    summary.textContent = "Suite (k=" + report.k + ") · mean pass@1 " + (report.mean_pass_at_1 * 100).toFixed(1) +
+      "% · pass@k " + (report.mean_pass_at_k * 100).toFixed(1) + "% · pass^k " + (report.mean_pass_hat_k * 100).toFixed(1) + "%";
+    host.appendChild(summary);
+    host.appendChild(table);
+  } catch (e) { setStatus(out, e.message, false); }
+}
+</script>
+</body>
+</html>

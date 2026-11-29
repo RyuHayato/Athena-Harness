@@ -22,6 +22,14 @@ enum Command {
     Search(String, usize, Reply<Vec<SessionSummary>>),
     Export(String, Reply<String>),
     Details(String, Reply<Option<(PathBuf, String)>>),
+    Policy(String, Reply<SessionPolicy>),
+    SetPolicy(String, SessionPolicy, Reply<()>),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SessionPolicy {
+    pub read_only: bool,
+    pub worktree_path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -56,6 +64,10 @@ impl EventStore {
                         Command::Search(q, n, r) => respond(r, search(&conn, &q, n)),
                         Command::Export(id, r) => respond(r, export(&conn, &id)),
                         Command::Details(id, r) => respond(r, session_details(&conn, &id)),
+                        Command::Policy(id, r) => respond(r, session_policy(&conn, &id)),
+                        Command::SetPolicy(id, policy, r) => {
+                            respond(r, set_session_policy(&conn, &id, &policy))
+                        }
                     }
                 }
             })
@@ -125,6 +137,17 @@ impl EventStore {
     ) -> Result<Option<(PathBuf, String)>, AthenaError> {
         self.request(|r| Command::Details(id.into(), r)).await
     }
+    pub(crate) async fn session_policy(&self, id: &str) -> Result<SessionPolicy, AthenaError> {
+        self.request(|r| Command::Policy(id.into(), r)).await
+    }
+    pub(crate) async fn set_session_policy(
+        &self,
+        id: &str,
+        policy: SessionPolicy,
+    ) -> Result<(), AthenaError> {
+        self.request(|r| Command::SetPolicy(id.into(), policy, r))
+            .await
+    }
 }
 fn respond<T>(r: Reply<T>, v: Result<T, AthenaError>) {
     let _ = r.send(v);
@@ -139,6 +162,7 @@ CREATE TABLE IF NOT EXISTS turns(session_id TEXT NOT NULL,id TEXT NOT NULL,paren
 CREATE INDEX IF NOT EXISTS turns_parent_idx ON turns(session_id,parent_id);
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_session_idx ON events(session_id,seq);
+CREATE TABLE IF NOT EXISTS session_policies(session_id TEXT PRIMARY KEY,read_only INTEGER NOT NULL,worktree_path TEXT,FOREIGN KEY(session_id) REFERENCES sessions(id));
 CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(session_id UNINDEXED,title,cwd,content);").map_err(storage)
 }
 fn now() -> String {
@@ -218,9 +242,10 @@ fn append_event(c: &Connection, e: &HarnessEvent) -> Result<(), AthenaError> {
         HarnessEvent::ApprovalQueued { request, .. } => {
             (request.session_id.clone(), "approval_queued")
         }
-        HarnessEvent::ApprovalResolved { request_id, .. } => {
-            (approval_session_id(c, request_id)?.unwrap_or_default(), "approval_resolved")
-        }
+        HarnessEvent::ApprovalResolved { request_id, .. } => (
+            approval_session_id(c, request_id)?.unwrap_or_default(),
+            "approval_resolved",
+        ),
         HarnessEvent::CheckpointCreated { session_id, .. } => {
             (session_id.clone(), "checkpoint_created")
         }
@@ -248,7 +273,9 @@ fn append_event(c: &Connection, e: &HarnessEvent) -> Result<(), AthenaError> {
 }
 fn approval_session_id(c: &Connection, request_id: &str) -> Result<Option<String>, AthenaError> {
     let mut statement = c
-        .prepare("SELECT session_id,data FROM events WHERE kind='approval_queued' ORDER BY seq DESC")
+        .prepare(
+            "SELECT session_id,data FROM events WHERE kind='approval_queued' ORDER BY seq DESC",
+        )
         .map_err(storage)?;
     let mut rows = statement.query([]).map_err(storage)?;
     while let Some(row) = rows.next().map_err(storage)? {
@@ -294,6 +321,26 @@ fn session_details(c: &Connection, id: &str) -> Result<Option<(PathBuf, String)>
         .optional()
         .map_err(storage)?;
     Ok(row.map(|(cwd, title)| (PathBuf::from(cwd), title)))
+}
+fn session_policy(c: &Connection, id: &str) -> Result<SessionPolicy, AthenaError> {
+    c.query_row(
+        "SELECT read_only,worktree_path FROM session_policies WHERE session_id=?1",
+        [id],
+        |r| {
+            Ok(SessionPolicy {
+                read_only: r.get(0)?,
+                worktree_path: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+            })
+        },
+    )
+    .optional()
+    .map(|p| p.unwrap_or_default())
+    .map_err(storage)
+}
+fn set_session_policy(c: &Connection, id: &str, policy: &SessionPolicy) -> Result<(), AthenaError> {
+    c.execute("INSERT INTO session_policies(session_id,read_only,worktree_path) VALUES(?1,?2,?3) ON CONFLICT(session_id) DO UPDATE SET read_only=excluded.read_only,worktree_path=excluded.worktree_path",
+        params![id, policy.read_only, policy.worktree_path.as_ref().map(|p| p.to_string_lossy().into_owned())]).map_err(storage)?;
+    Ok(())
 }
 fn undo(c: &Connection, sid: &str) -> Result<Option<String>, AthenaError> {
     let active: Option<String> = c
@@ -350,6 +397,7 @@ fn fork(c: &Connection, sid: &str, from: &str) -> Result<String, AthenaError> {
     chain.reverse();
     let branch = Uuid::new_v4().to_string();
     create(c, &branch, Path::new(&cwd), &title)?;
+    set_session_policy(c, &branch, &session_policy(c, sid)?)?;
     let mut parent = None;
     for mut t in chain {
         t.parent_id = parent;

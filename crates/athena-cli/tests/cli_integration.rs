@@ -136,7 +136,8 @@ fn tui_renders_status_thinking_diff_and_approval() {
 #[test]
 fn validates_native_plugin_bundle() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../antigravity-plugin");
-    let report = commands::validate_plugin(&root).unwrap(); assert_eq!(report.name, "athena-harness"); assert_eq!(report.components.len(), 8);
+    let report = commands::validate_plugin(&root).unwrap(); assert_eq!(report.name, "athena-harness"); assert_eq!(report.components.len(), 9);
+    assert!(report.components.contains(&"eval skill".to_string()));
     assert_eq!(commands::hook_output("stop").unwrap()["decision"], "stop"); assert!(commands::hook_output("session-start").unwrap()["injectSteps"].is_array());
 }
 

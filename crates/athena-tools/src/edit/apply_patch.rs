@@ -1,3 +1,4 @@
+use super::neighborhood;
 use athena_contract::AthenaError;
 use std::{
     collections::BTreeMap,
@@ -54,7 +55,22 @@ fn read_current(
 /// installed through sibling temp files; any installation failure rolls back
 /// every already-installed path.
 pub fn apply_patch(root: impl AsRef<Path>, patch: &str) -> Result<(), AthenaError> {
+    let root = root.as_ref();
+    let staged = preview_patch(root, patch)?;
+    install_transaction(staged).map_err(|error| patch_neighborhood(error, root, patch))
+}
+
+/// Stage and validate a complete patch without creating files or directories.
+/// The returned map contains the proposed complete contents, or None for deletes.
+pub fn preview_patch(
+    root: impl AsRef<Path>,
+    patch: &str,
+) -> Result<BTreeMap<PathBuf, Option<String>>, AthenaError> {
     let root = root.as_ref().canonicalize()?;
+    stage_patch(&root, patch).map_err(|error| patch_neighborhood(error, &root, patch))
+}
+
+fn stage_patch(root: &Path, patch: &str) -> Result<BTreeMap<PathBuf, Option<String>>, AthenaError> {
     let mut lines = patch.lines().peekable();
     if lines.next() != Some("*** Begin Patch") {
         return Err(err("missing *** Begin Patch"));
@@ -107,7 +123,10 @@ pub fn apply_patch(root: impl AsRef<Path>, patch: &str) -> Result<(), AthenaErro
                 }
                 let h = lines.next().unwrap();
                 if !h.starts_with("@@") {
-                    return Err(err(format!("expected @@ hunk header, got {h}")));
+                    return Err(err(format!(
+                        "expected @@ hunk header in {}, got {h}",
+                        p.display()
+                    )));
                 }
                 let mut old = Vec::new();
                 let mut new = Vec::new();
@@ -126,7 +145,7 @@ pub fn apply_patch(root: impl AsRef<Path>, patch: &str) -> Result<(), AthenaErro
                     } else if l == "\\ No newline at end of file" {
                         continue;
                     } else {
-                        return Err(err(format!("invalid hunk line: {l}")));
+                        return Err(err(format!("invalid hunk line in {}: {l}", p.display())));
                     }
                 }
                 let needle = old.join("\n");
@@ -158,7 +177,54 @@ pub fn apply_patch(root: impl AsRef<Path>, patch: &str) -> Result<(), AthenaErro
     if !ended {
         return Err(err("missing *** End Patch"));
     }
-    install_transaction(staged)
+    Ok(staged)
+}
+
+fn patch_neighborhood(error: AthenaError, root: &Path, patch: &str) -> AthenaError {
+    if error.to_string().contains("Live file neighborhood") {
+        return error;
+    }
+    let message = error.to_string();
+    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    let mut selected = None;
+    for line in patch.lines() {
+        if let Some(name) = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Delete File: "))
+            .or_else(|| line.strip_prefix("*** Add File: "))
+        {
+            selected = checked_path(root, name)
+                .ok()
+                .filter(|path| path.is_file())
+                .map(|path| {
+                    candidates.push((path, String::new()));
+                    candidates.len() - 1
+                });
+        } else if let Some(index) = selected {
+            if let Some(context) = line.strip_prefix(' ').or_else(|| line.strip_prefix('-')) {
+                candidates[index].1.push_str(context);
+                candidates[index].1.push('\n');
+            }
+        }
+    }
+    let selected = candidates
+        .iter()
+        .position(|(path, _)| message.contains(&path.display().to_string()))
+        .or_else(|| (!candidates.is_empty()).then_some(candidates.len().saturating_sub(1)));
+    if let Some(index) = selected {
+        let (path, context) = &candidates[index];
+        if let Ok(bytes) = fs::read(path) {
+            return neighborhood::attach(
+                error,
+                "apply_patch",
+                path,
+                &String::from_utf8_lossy(&bytes),
+                context,
+                None,
+            );
+        }
+    }
+    error
 }
 
 fn install_transaction(staged: BTreeMap<PathBuf, Option<String>>) -> Result<(), AthenaError> {
@@ -214,5 +280,58 @@ fn rollback(done: &[(PathBuf, Option<PathBuf>)]) {
         if let Some(b) = b {
             let _ = fs::rename(b, p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_patch_stages_update_add_and_delete_without_mutation() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("existing"), "before\r\n").unwrap();
+        fs::write(directory.path().join("gone"), "delete me\n").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: existing\n@@\n-before\n+after\n*** Add File: nested/new\n+created\n*** Delete File: gone\n*** End Patch";
+        let staged = preview_patch(directory.path(), patch).unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        assert_eq!(staged[&root.join("existing")].as_deref(), Some("after\r\n"));
+        assert_eq!(
+            staged[&root.join("nested/new")].as_deref(),
+            Some("created\n")
+        );
+        assert_eq!(staged[&root.join("gone")], None);
+        assert_eq!(
+            fs::read_to_string(root.join("existing")).unwrap(),
+            "before\r\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("gone")).unwrap(),
+            "delete me\n"
+        );
+        assert!(!root.join("nested").exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn patch_failure_locates_live_context_without_partial_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing");
+        let original = format!(
+            "{}fn important_anchor() {{\n    changed();\n}}\n",
+            "unrelated\n".repeat(20)
+        );
+        fs::write(&path, &original).unwrap();
+        let patch = "*** Begin Patch\n*** Add File: new\n+created\n*** Update File: existing\n@@\n fn important_anchor() {\n-    stale();\n+    new();\n }\n*** End Patch";
+        let error = apply_patch(directory.path(), patch)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Live file neighborhood")
+                && error.contains("21:")
+                && error.contains("changed();")
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+        assert!(!directory.path().join("new").exists());
     }
 }

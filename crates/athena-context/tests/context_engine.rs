@@ -498,7 +498,8 @@ fn cloned_engine_and_store_share_session_state() {
     assert_eq!(clone.session_snapshot("s").unwrap().turns.len(), 1);
     let other = AthenaContextEngine::with_store(engine.context_store());
     assert_eq!(other.session_snapshot("s").unwrap().turns.len(), 1);
-    assert_eq!(engine.model_context_tools().len(), 3);
+    // Wave-3 adds context_set_budget alongside inspect/fold/pin.
+    assert_eq!(engine.model_context_tools().len(), 4);
 }
 
 #[test]
