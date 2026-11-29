@@ -163,14 +163,15 @@ async fn bench_command_runs_suite_writes_report_and_forwards_k() {
         commands::Command::Bench { suite: suite.clone(), k: 2, max_concurrency: 3, output: Some(report_path.clone()) },
         kernel_dyn(kernel.clone()), cwd, OutputFormat::Text,
     ).await.unwrap();
-    let evals = kernel.evals.lock().unwrap();
-    assert_eq!(evals.len(), 1);
-    assert_eq!(evals[0].1, 2);
-    assert_eq!(evals[0].2, 3);
-    assert_eq!(evals[0].0.len(), 2);
-    assert_eq!(evals[0].0[0].timeout_secs, 300, "suite parser must default timeout_secs");
-    assert_eq!(evals[0].0[1].id, "task-2");
-    drop(evals);
+    {
+        let evals = kernel.evals.lock().unwrap();
+        assert_eq!(evals.len(), 1);
+        assert_eq!(evals[0].1, 2);
+        assert_eq!(evals[0].2, 3);
+        assert_eq!(evals[0].0.len(), 2);
+        assert_eq!(evals[0].0[0].timeout_secs, 300, "suite parser must default timeout_secs");
+        assert_eq!(evals[0].0[1].id, "task-2");
+    }
     let report: EvalSuiteReport = serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(report.k, 2);
     assert_eq!(report.cases[0].failure_reasons.len(), 1);
@@ -230,13 +231,14 @@ async fn memory_commands_remember_recall_and_forget_with_workspace_scope() {
             content: "prefer small diffs".to_owned(), global: true } },
         kernel_dyn(kernel.clone()), cwd, OutputFormat::Json,
     ).await.unwrap();
-    let entries = kernel.memory.entries.lock().unwrap();
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].workspace, Some(cwd.to_path_buf()), "workspace scope defaults to cwd");
-    assert_eq!(entries[0].category, MemoryCategory::CommandRecipe);
-    assert_eq!(entries[1].workspace, None, "--global must drop the workspace scope");
-    assert_eq!(entries[1].category, MemoryCategory::UserPreference);
-    drop(entries);
+    {
+        let entries = kernel.memory.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].workspace, Some(cwd.to_path_buf()), "workspace scope defaults to cwd");
+        assert_eq!(entries[0].category, MemoryCategory::CommandRecipe);
+        assert_eq!(entries[1].workspace, None, "--global must drop the workspace scope");
+        assert_eq!(entries[1].category, MemoryCategory::UserPreference);
+    }
 
     let recalled = kernel.memory.recall(&MemoryQuery { query: "verify".into(), workspace: Some(cwd.to_path_buf()), category: None, limit: 10 }).await.unwrap();
     assert_eq!(recalled.len(), 1);

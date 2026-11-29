@@ -5,13 +5,36 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use athena_contract::{
     AthenaError, CacheControl, CompactionResult, ContentBlock, DeltaStream, DiscoveredModel,
-    ModelInvocationRequest, ProviderAdapter, StreamDelta, TurnRole, WireProtocol,
+    ModelInvocationRequest, ModelTarget, ProviderAdapter, ReasoningEffort, StreamDelta, TurnRole,
+    WireProtocol,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
 
 const DEFAULT_BASE: &str = "https://api.anthropic.com";
 const BETAS: &str = "context-management-2025-06-27,compact-2026-01-12";
+const ADVANCED_TOOL_USE_BETA: &str = "advanced-tool-use-2025-11-20";
+/// Opaque-state tag: replayed as a native Anthropic `redacted_thinking` block
+/// while every other protocol treats the payload as ordinary opaque bytes.
+pub const REDACTED_THINKING_TAG: &str = "anthropic_redacted:";
+/// Hard ceiling for Claude `max_tokens`; upstream rejects larger values even
+/// when the target profile inherited an OpenAI-scale 128_000 default.
+const CLAUDE_MAX_OUTPUT_TOKENS_CAP: usize = 64_000;
+/// Compaction responses carry opaque state; bound the body read defensively.
+const MAX_COMPACT_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// `anthropic-beta` features required by this request. Deferred tool loading
+/// mixed with always-loaded schemas needs the advanced tool-use beta.
+pub fn beta_header(req: &ModelInvocationRequest) -> String {
+    let mixed = req.target.supports_deferred_tools
+        && req.tools.iter().any(|tool| tool.defer_loading)
+        && req.tools.iter().any(|tool| !tool.defer_loading);
+    if mixed {
+        format!("{BETAS},{ADVANCED_TOOL_USE_BETA}")
+    } else {
+        BETAS.to_owned()
+    }
+}
 
 #[derive(Clone)]
 pub struct AnthropicMessagesAdapter {
@@ -33,6 +56,7 @@ impl AnthropicMessagesAdapter {
         key: Option<&str>,
     ) -> Result<DeltaStream, AthenaError> {
         let body = payload(&req)?;
+        let beta = beta_header(&req);
         let response = crate::transport::post(
             &self.client,
             &req,
@@ -42,11 +66,11 @@ impl AnthropicMessagesAdapter {
             &body,
             &[
                 ("anthropic-version", "2023-06-01"),
-                ("anthropic-beta", BETAS),
+                ("anthropic-beta", beta.as_str()),
             ],
         )
         .await?;
-        let mut parser = AnthropicEventParser::default();
+        let mut parser = AnthropicEventParser::default().with_model(&req.target.model_id);
         Ok(crate::sse::json_stream(response, move |value| {
             parser.parse(value)
         }))
@@ -57,12 +81,17 @@ impl AnthropicMessagesAdapter {
         req: ModelInvocationRequest,
         key: Option<&str>,
     ) -> Result<CompactionResult, AthenaError> {
+        // The compact endpoint replaces exactly the turns it received, so
+        // pinned turns stay out of both the payload and the replaced id list.
+        let mut req = req;
+        req.turns.retain(|turn| !turn.pinned);
         let mut body = payload(&req)?;
         body["stream"] = json!(false);
         body["context_management"] = json!({"edits": [{
             "type": "compact_20260112",
             "trigger": {"type": "input_tokens", "value": 1}
         }]});
+        let beta = beta_header(&req);
         let response = crate::transport::post(
             &self.client,
             &req,
@@ -72,13 +101,13 @@ impl AnthropicMessagesAdapter {
             &body,
             &[
                 ("anthropic-version", "2023-06-01"),
-                ("anthropic-beta", BETAS),
+                ("anthropic-beta", beta.as_str()),
             ],
         )
         .await?;
-        let value: Value = response.json().await.map_err(|error| {
-            AthenaError::Protocol(format!("invalid Anthropic compaction response: {error}"))
-        })?;
+        let value =
+            crate::transport::read_json_body(response, MAX_COMPACT_BODY_BYTES, "Anthropic compaction")
+                .await?;
         parse_compaction(&req, &value)
     }
 }
@@ -360,6 +389,155 @@ fn normalize_tool_transactions(messages: &mut [Value]) {
     }
 }
 
+/// Merge adjacent `Thinking` fragments within an assistant turn so a
+/// multi-fragment reasoning block arrives as one coherently signed block.
+fn coalesce_thinking(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
+    let mut coalesced: Vec<ContentBlock> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if let ContentBlock::Thinking { text, signature } = block {
+            if let Some(ContentBlock::Thinking {
+                text: merged,
+                signature: merged_signature,
+            }) = coalesced.last_mut()
+            {
+                merged.push_str(text);
+                if let Some(suffix) = signature.as_deref().filter(|suffix| !suffix.is_empty()) {
+                    match merged_signature {
+                        None => *merged_signature = Some(suffix.to_owned()),
+                        Some(prefix) if prefix != suffix => prefix.push_str(suffix),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+        }
+        coalesced.push(block.clone());
+    }
+    coalesced
+}
+
+/// Anthropic requires signed `thinking` and `redacted_thinking` blocks to lead
+/// their assistant message; everything else (including unsigned portable
+/// reasoning) follows so multi-turn thinking never fails signature checks.
+fn assistant_thinking_first(messages: &mut [Value]) {
+    for message in messages
+        .iter_mut()
+        .filter(|message| message["role"] == "assistant")
+    {
+        let Some(blocks) = message["content"].as_array_mut() else {
+            continue;
+        };
+        let leads = |block: &Value| {
+            block["type"] == "redacted_thinking"
+                || (block["type"] == "thinking" && block["signature"].is_string())
+        };
+        if !blocks.iter().any(leads) {
+            continue;
+        }
+        let mut head = Vec::new();
+        let mut tail = Vec::new();
+        for block in blocks.drain(..) {
+            if leads(&block) {
+                head.push(block);
+            } else {
+                tail.push(block);
+            }
+        }
+        head.extend(tail);
+        *blocks = head;
+    }
+}
+
+/// Drop empty `text` wire blocks. An explicit breakpoint on a dropped block
+/// moves onto the next non-empty sibling so the marker is never orphaned.
+fn sanitize_blocks(blocks: &mut Vec<Value>) {
+    let mut carried: Option<Value> = None;
+    let mut kept: Vec<Value> = Vec::with_capacity(blocks.len());
+    for block in blocks.drain(..) {
+        let empty_text =
+            block["type"] == "text" && block["text"].as_str().is_none_or(str::is_empty);
+        if empty_text {
+            carried = carried.or_else(|| block.get("cache_control").cloned());
+            continue;
+        }
+        let block = match carried.take() {
+            Some(control) if block.get("cache_control").is_none() => {
+                let mut block = block;
+                block["cache_control"] = control;
+                block
+            }
+            _ => block,
+        };
+        kept.push(block);
+    }
+    *blocks = kept;
+}
+
+/// Serialize one mid-conversation instruction block as a user-side reminder.
+fn reminder_block(block: &ContentBlock) -> Value {
+    let inner = match block {
+        ContentBlock::Text { text, .. } => text.clone(),
+        other => json!(other).to_string(),
+    };
+    let mut value = json!({"type": "text", "text": format!("<system-reminder>{inner}</system-reminder>")});
+    if let ContentBlock::Text {
+        cache_control: Some(control),
+        ..
+    } = block
+    {
+        value["cache_control"] = cache_control(*control);
+    }
+    value
+}
+
+/// Once a `5m` marker appears on the wire, every later marker must also be
+/// `5m`: a `1h` after a shorter prefix can never be reused and is downgraded.
+fn enforce_monotonic_ttl(tools: &mut [Value], system: &mut [Value], messages: &mut [Value]) {
+    fn visit(blocks: &mut [Value], seen_short: &mut bool) {
+        for block in blocks.iter_mut() {
+            let Some(object) = block.as_object_mut() else {
+                continue;
+            };
+            let Some(control) = object.get_mut("cache_control") else {
+                continue;
+            };
+            match control.get("ttl").and_then(Value::as_str) {
+                Some("5m") => *seen_short = true,
+                Some("1h") if *seen_short => *control = json!({"type": "ephemeral", "ttl": "5m"}),
+                _ => {}
+            }
+        }
+    }
+    let mut seen_short = false;
+    visit(tools, &mut seen_short);
+    visit(system, &mut seen_short);
+    for message in messages.iter_mut() {
+        if let Some(blocks) = message["content"].as_array_mut() {
+            visit(blocks, &mut seen_short);
+        }
+    }
+}
+
+/// Map reasoning effort onto an Anthropic thinking budget that always obeys
+/// `1024 <= budget_tokens < max_tokens` for Claude targets.
+fn thinking_budget_tokens(target: &ModelTarget, max_tokens: usize) -> Option<usize> {
+    if !target.model_id.starts_with("claude-") || max_tokens <= 1024 {
+        return None;
+    }
+    let requested = match target.reasoning_effort? {
+        ReasoningEffort::High => 8_192,
+        ReasoningEffort::Xhigh => 16_384,
+        ReasoningEffort::Max => 32_768,
+        ReasoningEffort::Low | ReasoningEffort::Medium => return None,
+    };
+    let budget = requested.min(max_tokens - 1).max(1024);
+    (budget < max_tokens).then_some(budget)
+}
+
+fn is_deferred_tool(tool: &Value) -> bool {
+    tool.get("defer_loading") == Some(&json!(true))
+}
+
 /// Serialize explicit breakpoints without mutating the caller's history.
 pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
     let mut system: Vec<Value> = req
@@ -368,12 +546,31 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
         .map(portable_block)
         .collect();
     let mut messages: Vec<Value> = Vec::new();
+    let mut dialog_seen = false;
     for turn in &req.turns {
         if matches!(turn.role, TurnRole::System | TurnRole::Developer) {
-            system.extend(turn.blocks.iter().map(portable_block));
+            if !dialog_seen {
+                // Only the pre-dialog prefix hoists into top-level `system`.
+                system.extend(turn.blocks.iter().map(portable_block));
+            } else {
+                // Mid-conversation instructions ride as user reminders so the
+                // transcript never ends with an assistant-only prefill and the
+                // cached system prefix stays stable mid-session.
+                for block in &turn.blocks {
+                    push_block(&mut messages, "user", reminder_block(block));
+                }
+            }
             continue;
         }
-        for block in &turn.blocks {
+        dialog_seen = true;
+        let coalesced;
+        let blocks: &[ContentBlock] = if turn.role == TurnRole::Assistant {
+            coalesced = coalesce_thinking(&turn.blocks);
+            &coalesced
+        } else {
+            &turn.blocks
+        };
+        for block in blocks {
             let role = match block {
                 ContentBlock::ToolUse { .. } => "assistant",
                 ContentBlock::ToolResult { .. } => "user",
@@ -390,6 +587,13 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
                             ..
                         } if role == "assistant" && !signature.is_empty() => block_value(block),
                         ContentBlock::Thinking { .. } => portable_block(block),
+                        ContentBlock::EncryptedReasoning { encrypted_content }
+                            if role == "assistant"
+                                && encrypted_content.starts_with(REDACTED_THINKING_TAG) =>
+                        {
+                            json!({"type": "redacted_thinking",
+                                "data": encrypted_content.trim_start_matches(REDACTED_THINKING_TAG)})
+                        }
                         ContentBlock::Compaction {
                             signature: Some(signature),
                             ..
@@ -411,7 +615,19 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
             }
         }
     }
+    for message in &mut messages {
+        if let Some(blocks) = message["content"].as_array_mut() {
+            sanitize_blocks(blocks);
+        }
+    }
+    sanitize_blocks(&mut system);
+    messages.retain(|message| {
+        message["content"]
+            .as_array()
+            .is_some_and(|blocks| !blocks.is_empty())
+    });
     normalize_tool_transactions(&mut messages);
+    assistant_thinking_first(&mut messages);
     let mut tools: Vec<Value> = req
         .tools
         .iter()
@@ -424,27 +640,54 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
             value
         })
         .collect();
-    // Anthropic accepts four breakpoints. Preserve all explicit turn tags first,
-    // then static tags in prefix order, and use the final slot for tool schemas.
-    let turn_markers = messages
-        .iter()
-        .filter_map(|message| message["content"].as_array())
-        .flat_map(|blocks| blocks.iter())
-        .filter(|block| block.get("cache_control").is_some())
-        .count();
-    if turn_markers > 4 {
-        return Err(AthenaError::Config(
-            "Anthropic supports at most four explicit turn cache breakpoints".into(),
-        ));
+    let mixed_deferred = req.target.supports_deferred_tools
+        && tools.iter().any(is_deferred_tool)
+        && tools.iter().any(|tool| !is_deferred_tool(tool));
+    if mixed_deferred
+        && !tools
+            .iter()
+            .any(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with("tool_search_tool_")))
+    {
+        tools.push(json!({"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}));
     }
-    let mut remaining = 4 - turn_markers;
+    // Anthropic accepts four breakpoints. Keep only the newest four explicit
+    // turn tags instead of rejecting the request, then static tags in prefix
+    // order, and spend a remaining slot on the newest non-deferred tool.
+    let mut marker_positions: Vec<(usize, usize)> = Vec::new();
+    for (message_index, message) in messages.iter().enumerate() {
+        if let Some(blocks) = message["content"].as_array() {
+            for (block_index, block) in blocks.iter().enumerate() {
+                if block.get("cache_control").is_some() {
+                    marker_positions.push((message_index, block_index));
+                }
+            }
+        }
+    }
+    if marker_positions.len() > 4 {
+        let keep_from = marker_positions.len() - 4;
+        for (message_index, block_index) in &marker_positions[..keep_from] {
+            if let Some(block) = messages[*message_index]["content"]
+                .as_array_mut()
+                .and_then(|blocks| blocks.get_mut(*block_index))
+                .and_then(|block| block.as_object_mut())
+            {
+                block.remove("cache_control");
+            }
+        }
+    }
+    let mut remaining = 4usize.saturating_sub(marker_positions.len().min(4));
     // Tools precede system and messages on the wire, so put their 1h marker
     // before any shorter-lived system marker whenever there is a free slot.
-    if remaining > 0 {
-        if let Some(last) = tools.last_mut() {
-            last["cache_control"] = cache_control(CacheControl::Ephemeral1h);
-            remaining -= 1;
-        }
+    // `cache_control` is invalid on deferred tools: target the newest always
+    // -loaded schema, falling back to the last tool only when every schema is
+    // deferred and no better home exists.
+    if remaining > 0 && !tools.is_empty() {
+        let marker_index = tools
+            .iter()
+            .rposition(|tool| !is_deferred_tool(tool))
+            .unwrap_or(tools.len() - 1);
+        tools[marker_index]["cache_control"] = cache_control(CacheControl::Ephemeral1h);
+        remaining -= 1;
     }
     for block in &mut system {
         if block.get("cache_control").is_some() {
@@ -455,10 +698,21 @@ pub fn payload(req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
             }
         }
     }
-    let mut value = json!({"model": req.target.model_id, "max_tokens": req.target.max_output_tokens,
-        "system": system, "messages": messages, "stream": true});
+    enforce_monotonic_ttl(&mut tools, &mut system, &mut messages);
+    let mut max_tokens = req.target.max_output_tokens;
+    if req.target.model_id.starts_with("claude-") {
+        max_tokens = max_tokens.min(CLAUDE_MAX_OUTPUT_TOKENS_CAP);
+    }
+    let mut value = json!({"model": req.target.model_id, "max_tokens": max_tokens, "stream": true});
+    if !system.is_empty() {
+        value["system"] = json!(system);
+    }
+    value["messages"] = json!(messages);
     if !tools.is_empty() {
         value["tools"] = json!(tools);
+    }
+    if let Some(budget) = thinking_budget_tokens(&req.target, max_tokens) {
+        value["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
     }
     Ok(value)
 }
@@ -515,6 +769,8 @@ struct ActiveBlock {
     name: String,
     json: String,
     input: Value,
+    /// `signature_delta` fragments coalesce here until the block stops.
+    signature: String,
 }
 
 /// Stateful event decoder; byte framing is delegated to the shared SSE reader.
@@ -524,11 +780,19 @@ pub struct AnthropicEventParser {
     response_id: Option<String>,
     input_tokens: u64,
     cached_tokens: u64,
+    cache_write_tokens: u64,
     output_tokens: u64,
     finished: bool,
+    pricing: Option<crate::vault::TokenPricing>,
 }
 
 impl AnthropicEventParser {
+    /// Enable model-family cost accounting for the parsed stream.
+    pub fn with_model(mut self, model_id: &str) -> Self {
+        self.pricing = crate::vault::TokenPricing::for_model(model_id);
+        self
+    }
+
     pub fn parse(&mut self, value: Value) -> Result<Vec<StreamDelta>, AthenaError> {
         let mut output = Vec::new();
         match value["type"].as_str().unwrap_or("") {
@@ -538,48 +802,61 @@ impl AnthropicEventParser {
                 self.cached_tokens = message["usage"]["cache_read_input_tokens"]
                     .as_u64()
                     .unwrap_or(0);
+                self.cache_write_tokens = message["usage"]["cache_creation_input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
                 self.input_tokens = message["usage"]["input_tokens"].as_u64().unwrap_or(0)
-                    + message["usage"]["cache_creation_input_tokens"]
-                        .as_u64()
-                        .unwrap_or(0)
+                    + self.cache_write_tokens
                     + self.cached_tokens;
                 self.output_tokens = message["usage"]["output_tokens"].as_u64().unwrap_or(0);
             }
             "content_block_start" => {
                 let block = &value["content_block"];
                 let kind = block["type"].as_str().unwrap_or("").to_owned();
-                if kind == "text" {
-                    if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
-                        output.push(StreamDelta::TextDelta {
-                            delta: text.to_owned(),
-                        });
+                let index = value["index"].as_u64().unwrap_or(0);
+                let mut entry = ActiveBlock {
+                    kind: kind.clone(),
+                    id: block["id"].as_str().unwrap_or("").to_owned(),
+                    name: block["name"].as_str().unwrap_or("").to_owned(),
+                    json: String::new(),
+                    input: block.get("input").cloned().unwrap_or_else(|| json!({})),
+                    signature: String::new(),
+                };
+                match kind.as_str() {
+                    "text" => {
+                        if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
+                            output.push(StreamDelta::TextDelta {
+                                delta: text.to_owned(),
+                            });
+                        }
                     }
-                } else if kind == "thinking" {
-                    if let Some(text) = block["thinking"].as_str().filter(|text| !text.is_empty()) {
-                        output.push(StreamDelta::ThinkingDelta {
-                            delta: text.to_owned(),
-                            signature: None,
-                        });
+                    "thinking" => {
+                        if let Some(text) =
+                            block["thinking"].as_str().filter(|text| !text.is_empty())
+                        {
+                            output.push(StreamDelta::ThinkingDelta {
+                                delta: text.to_owned(),
+                                signature: None,
+                            });
+                        }
+                        if let Some(signature) =
+                            block["signature"].as_str().filter(|text| !text.is_empty())
+                        {
+                            entry.signature.push_str(signature);
+                        }
                     }
-                    if let Some(signature) =
-                        block["signature"].as_str().filter(|text| !text.is_empty())
-                    {
-                        output.push(StreamDelta::ThinkingDelta {
-                            delta: String::new(),
-                            signature: Some(signature.to_owned()),
-                        });
+                    // Opaque redacted reasoning round-trips through the
+                    // portable `EncryptedReasoning` tag.
+                    "redacted_thinking" => {
+                        if let Some(data) = block["data"].as_str() {
+                            output.push(StreamDelta::EncryptedReasoning {
+                                encrypted_content: format!("{REDACTED_THINKING_TAG}{data}"),
+                            });
+                        }
                     }
+                    _ => {}
                 }
-                self.blocks.insert(
-                    value["index"].as_u64().unwrap_or(0),
-                    ActiveBlock {
-                        kind,
-                        id: block["id"].as_str().unwrap_or("").to_owned(),
-                        name: block["name"].as_str().unwrap_or("").to_owned(),
-                        json: String::new(),
-                        input: block.get("input").cloned().unwrap_or_else(|| json!({})),
-                    },
-                );
+                self.blocks.insert(index, entry);
             }
             "content_block_delta" => {
                 let delta = &value["delta"];
@@ -591,10 +868,20 @@ impl AnthropicEventParser {
                         delta: delta["thinking"].as_str().unwrap_or("").to_owned(),
                         signature: None,
                     }),
-                    "signature_delta" => output.push(StreamDelta::ThinkingDelta {
-                        delta: String::new(),
-                        signature: delta["signature"].as_str().map(str::to_owned),
-                    }),
+                    "signature_delta" => {
+                        let signature = delta["signature"].as_str().unwrap_or("");
+                        let index = value["index"].as_u64().unwrap_or(0);
+                        if let Some(entry) = self.blocks.get_mut(&index) {
+                            // Multi-fragment signatures coalesce onto the
+                            // block's single stop event.
+                            entry.signature.push_str(signature);
+                        } else {
+                            output.push(StreamDelta::ThinkingDelta {
+                                delta: String::new(),
+                                signature: (!signature.is_empty()).then(|| signature.to_owned()),
+                            });
+                        }
+                    }
                     "input_json_delta" => {
                         let index = value["index"].as_u64().unwrap_or(0);
                         let block = self.blocks.get_mut(&index).ok_or_else(|| {
@@ -615,16 +902,28 @@ impl AnthropicEventParser {
             }
             "content_block_stop" => {
                 if let Some(block) = self.blocks.remove(&value["index"].as_u64().unwrap_or(0)) {
-                    if block.kind == "tool_use" {
-                        output.push(StreamDelta::ToolCall {
-                            id: block.id,
-                            name: block.name,
-                            args: if block.json.is_empty() {
-                                block.input
-                            } else {
-                                serde_json::from_str(&block.json)?
-                            },
-                        });
+                    match block.kind.as_str() {
+                        "tool_use" => {
+                            output.push(StreamDelta::ToolCall {
+                                id: block.id,
+                                name: block.name,
+                                args: if block.json.is_empty() {
+                                    block.input
+                                } else {
+                                    serde_json::from_str(&block.json)?
+                                },
+                            });
+                        }
+                        "thinking" if !block.signature.is_empty() => {
+                            output.push(StreamDelta::ThinkingDelta {
+                                delta: String::new(),
+                                signature: Some(block.signature),
+                            });
+                        }
+                        // `server_tool_use` and `tool_search_tool_result`
+                        // blocks are provider-managed: end them silently
+                        // instead of emitting pseudo tool calls or text.
+                        _ => {}
                     }
                 }
             }
@@ -658,11 +957,27 @@ impl AnthropicEventParser {
             return;
         }
         self.finished = true;
+        let cost_usd = self
+            .pricing
+            .map(|pricing| {
+                let plain_input = self
+                    .input_tokens
+                    .saturating_sub(self.cached_tokens)
+                    .saturating_sub(self.cache_write_tokens);
+                pricing.cost_full_usd(
+                    plain_input,
+                    self.cached_tokens,
+                    self.cache_write_tokens,
+                    self.output_tokens,
+                    None,
+                )
+            })
+            .unwrap_or(0.0);
         output.push(StreamDelta::Usage {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             cached_input_tokens: self.cached_tokens,
-            cost_usd: 0.0,
+            cost_usd,
         });
         output.push(StreamDelta::ResponseMeta {
             response_id: self.response_id.clone(),
@@ -1041,6 +1356,338 @@ pub(crate) mod tests {
         assert_eq!(assistant_content.as_array().unwrap().len(), 1);
         assert_eq!(assistant_content[0]["type"], "text");
         assert_eq!(assistant_content[0]["text"], inline);
+    }
+
+    #[test]
+    fn mixed_deferred_tools_inject_bm25_and_move_the_cache_marker() {
+        let mut req = request();
+        req.tools.push(ToolSchema {
+            name: "always_loaded".into(),
+            description: "core".into(),
+            input_schema: json!({"type":"object"}),
+            defer_loading: false,
+            read_only: true,
+        });
+        // Mixed schemas need the advanced tool-use beta and a tool search
+        // entry point for the deferred ones.
+        assert!(beta_header(&req).contains(ADVANCED_TOOL_USE_BETA));
+        let body = payload(&req).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[2]["type"], "tool_search_tool_bm25_20251119");
+        // The breakpoint rides the newest always-loaded schema (the injected
+        // search tool); deferred tools never carry `cache_control`.
+        assert_eq!(tools[2]["cache_control"]["ttl"], "1h");
+        for tool in tools.iter().take(2) {
+            assert!(tool.get("cache_control").is_none());
+        }
+        // An explicit tool_search_tool_* suppresses the injection but keeps
+        // the beta header and marker placement rules.
+        req.tools.push(ToolSchema {
+            name: "tool_search_tool_regex".into(),
+            description: "search".into(),
+            input_schema: json!({"type":"object"}),
+            defer_loading: false,
+            read_only: true,
+        });
+        let body = payload(&req).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[2]["name"], "tool_search_tool_regex");
+        assert_eq!(tools[2]["cache_control"]["ttl"], "1h");
+    }
+
+    #[test]
+    fn empty_text_blocks_drop_and_carry_breakpoints_and_blank_system_never_emits() {
+        let mut req = request();
+        req.static_system_blocks = vec![
+            ContentBlock::Text {
+                text: String::new(),
+                cache_control: Some(CacheControl::Ephemeral1h),
+            },
+            ContentBlock::Text {
+                text: "real instructions".into(),
+                cache_control: None,
+            },
+            ContentBlock::Text {
+                text: String::new(),
+                cache_control: None,
+            },
+        ];
+        req.turns = vec![ConversationTurn {
+            id: "u".into(),
+            parent_id: None,
+            role: TurnRole::User,
+            blocks: vec![
+                ContentBlock::Text {
+                    text: String::new(),
+                    cache_control: None,
+                },
+                ContentBlock::Text {
+                    text: "hello".into(),
+                    cache_control: None,
+                },
+            ],
+            created_at: Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        }];
+        let body = payload(&req).unwrap();
+        // No empty text blocks anywhere on the wire, and the carried
+        // breakpoint landed on the adjacent non-empty system block.
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["text"], "hello");
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type":"ephemeral","ttl":"1h"})
+        );
+        assert_eq!(body["system"][0]["text"], "real instructions");
+        assert_eq!(body["system"].as_array().unwrap().len(), 1);
+        // A completely blank static prefix emits no `system` key at all, so a
+        // request with no instructions never produces an empty system[0].
+        let mut blank = request();
+        blank.static_system_blocks.clear();
+        blank.turns[0].blocks = vec![ContentBlock::Text {
+            text: "hi".into(),
+            cache_control: None,
+        }];
+        let blank_body = payload(&blank).unwrap();
+        assert!(blank_body.get("system").is_none());
+    }
+
+    #[test]
+    fn thinking_coalesces_redacted_state_round_trips_and_leads_assistant_messages() {
+        let mut req = request();
+        req.static_system_blocks = vec![];
+        req.turns = vec![
+            ConversationTurn {
+                id: "a1".into(),
+                parent_id: None,
+                role: TurnRole::Assistant,
+                blocks: vec![
+                    // Text arrives first in the transcript but signed thinking
+                    // must lead the wire message.
+                    ContentBlock::Text {
+                        text: "answer".into(),
+                        cache_control: None,
+                    },
+                    ContentBlock::Thinking {
+                        text: "part one ".into(),
+                        signature: None,
+                    },
+                    ContentBlock::Thinking {
+                        text: "part two".into(),
+                        signature: Some("sig-a".into()),
+                    },
+                    ContentBlock::EncryptedReasoning {
+                        encrypted_content: "anthropic_redacted:sealed-blob".into(),
+                    },
+                ],
+                created_at: Utc::now(),
+                pinned: false,
+                folded_into_turn_id: None,
+            },
+            ConversationTurn {
+                id: "a2".into(),
+                parent_id: None,
+                role: TurnRole::Assistant,
+                blocks: vec![ContentBlock::Text {
+                    text: "second turn".into(),
+                    cache_control: None,
+                }],
+                created_at: Utc::now(),
+                pinned: false,
+                folded_into_turn_id: None,
+            },
+        ];
+        let body = payload(&req).unwrap();
+        let first = body["messages"][0]["content"].as_array().unwrap();
+        // Order: signed thinking, redacted thinking, then text.
+        assert_eq!(first[0]["type"], "thinking");
+        assert_eq!(first[0]["thinking"], "part one part two");
+        assert_eq!(first[0]["signature"], "sig-a");
+        assert_eq!(first[1]["type"], "redacted_thinking");
+        assert_eq!(first[1]["data"], "sealed-blob");
+        assert_eq!(first[2]["type"], "text");
+        assert_eq!(first[2]["text"], "answer");
+        assert!(!body.to_string().contains("anthropic_redacted:"));
+    }
+
+    #[test]
+    fn signature_delta_fragments_coalesce_onto_the_block_stop() {
+        let mut parser = AnthropicEventParser::default();
+        parser
+            .parse(json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"why"}}))
+            .unwrap();
+        for fragment in ["sig-one", "-and-", "sig-two"] {
+            let events = parser
+                .parse(json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":fragment}}))
+                .unwrap();
+            assert!(events.is_empty(), "fragments must not emit early");
+        }
+        let stop = parser
+            .parse(json!({"type":"content_block_stop","index":0}))
+            .unwrap();
+        assert_eq!(
+            stop,
+            vec![StreamDelta::ThinkingDelta {
+                delta: String::new(),
+                signature: Some("sig-one-and-sig-two".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn redacted_and_server_tool_blocks_parse_cleanly() {
+        let mut parser = AnthropicEventParser::default().with_model("claude-sonnet-4-5");
+        let redacted = parser
+            .parse(json!({"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque-redaction"}}))
+            .unwrap();
+        assert_eq!(
+            redacted,
+            vec![StreamDelta::EncryptedReasoning {
+                encrypted_content: "anthropic_redacted:opaque-redaction".into(),
+            }]
+        );
+        // Server-managed tool search blocks accumulate fragments and end
+        // without emitting tool calls or text.
+        parser
+            .parse(json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv","name":"tool_search_tool_bm25"}}))
+            .unwrap();
+        parser
+            .parse(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}))
+            .unwrap();
+        assert!(parser
+            .parse(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"q\"}"}}))
+            .unwrap()
+            .is_empty());
+        assert!(parser
+            .parse(json!({"type":"content_block_stop","index":1}))
+            .unwrap()
+            .is_empty());
+        parser
+            .parse(json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_search_tool_result","tool_use_id":"srv","content":[]}}))
+            .unwrap();
+        assert!(parser
+            .parse(json!({"type":"content_block_stop","index":2}))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn mid_session_developer_turns_become_user_reminders_and_claude_limits_apply() {
+        let mut req = request();
+        req.target.model_id = "claude-sonnet-4-5".into();
+        req.target.max_output_tokens = 128_000;
+        req.target.reasoning_effort = Some(ReasoningEffort::Max);
+        req.static_system_blocks = vec![];
+        req.turns = vec![
+            ConversationTurn {
+                id: "lead-sys".into(),
+                parent_id: None,
+                role: TurnRole::System,
+                blocks: vec![ContentBlock::Text {
+                    text: "leading rules".into(),
+                    cache_control: None,
+                }],
+                created_at: Utc::now(),
+                pinned: false,
+                folded_into_turn_id: None,
+            },
+            ConversationTurn {
+                id: "u1".into(),
+                parent_id: None,
+                role: TurnRole::User,
+                blocks: vec![ContentBlock::Text {
+                    text: "question".into(),
+                    cache_control: None,
+                }],
+                created_at: Utc::now(),
+                pinned: false,
+                folded_into_turn_id: None,
+            },
+            ConversationTurn {
+                id: "mid-dev".into(),
+                parent_id: None,
+                role: TurnRole::Developer,
+                blocks: vec![ContentBlock::Text {
+                    text: "new constraint".into(),
+                    cache_control: None,
+                }],
+                created_at: Utc::now(),
+                pinned: false,
+                folded_into_turn_id: None,
+            },
+        ];
+        let body = payload(&req).unwrap();
+        // Leading system hoists; mid-conversation developer rides as a user
+        // reminder so `messages` never ends with an assistant-only prefill.
+        assert_eq!(body["system"][0]["text"], "leading rules");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        let content = messages[0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["text"], "question");
+        assert!(content[1]["text"].as_str().unwrap().starts_with("<system-reminder>"));
+        assert!(content[1]["text"].as_str().unwrap().contains("new constraint"));
+        // Claude targets clamp 128K output and map Max effort onto a
+        // compatible thinking budget (1024 <= budget < max_tokens).
+        assert_eq!(body["max_tokens"], 64_000);
+        assert_eq!(
+            body["thinking"],
+            json!({"type":"enabled","budget_tokens":32_768})
+        );
+        // A non-Claude target keeps its configured output cap and no thinking.
+        let openai_profile = request();
+        let plain = payload(&openai_profile).unwrap();
+        assert_eq!(plain["max_tokens"], 128_000);
+        assert!(plain.get("thinking").is_none());
+    }
+
+    #[test]
+    fn explicit_turn_breakpoints_keep_newest_four_and_ttl_order_stays_monotonic() {
+        let mut req = request();
+        req.static_system_blocks = vec![];
+        let mut turns = Vec::new();
+        for index in 0..6 {
+            turns.push(ConversationTurn {
+                id: format!("t{index}"),
+                parent_id: None,
+                role: TurnRole::User,
+                blocks: vec![ContentBlock::Text {
+                    text: format!("turn {index}"),
+                    // Older turns tag 1h, the two newest tag 5m.
+                    cache_control: if index >= 4 {
+                        Some(CacheControl::Ephemeral5m)
+                    } else {
+                        Some(CacheControl::Ephemeral1h)
+                    },
+                }],
+                created_at: Utc::now(),
+                pinned: false,
+                folded_into_turn_id: None,
+            });
+        }
+        req.turns = turns;
+        let body = payload(&req).unwrap();
+        // Six explicit markers collapse to the newest four (t2..t5), so the
+        // two oldest 1h tags disappear instead of erroring the request.
+        let markers: Vec<String> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter_map(|block| block["cache_control"]["ttl"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(markers, vec!["1h", "1h", "5m", "5m"]);
+        // Once a 5m marker appears on the wire, no longer-lived 1h marker
+        // may follow it.
+        let serialized = body.to_string();
+        let first_5m = serialized.find("\"ttl\":\"5m\"").expect("5m marker");
+        assert!(!serialized[first_5m..].contains("\"ttl\":\"1h\""));
     }
 
     #[tokio::test]

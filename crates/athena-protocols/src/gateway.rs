@@ -2,10 +2,10 @@
 //!
 //! Channel notifications are rendered as external messages and never enter a
 //! ConversationTurn; only explicitly submitted prompts go to the session.
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::{Duration, Instant}};
 
 use async_trait::async_trait;
-use athena_contract::{ApprovalDecision, AthenaError, HarnessKernel, HarnessSession, ModelTarget, SubagentSpec, TaskPhase};
+use athena_contract::{ApprovalDecision, AthenaError, HarnessKernel, HarnessSession, SubagentSpec, TaskPhase};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,19 +17,36 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{a2a::A2aHub, bench};
+use crate::{a2a::A2aHub, bench, paths::resolve_model_target};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const BENCH_TIMEOUT: Duration = Duration::from_secs(600);
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+/// Upper bound on cached sessions; the oldest entries are evicted past this.
+const MAX_SESSIONS: usize = 1024;
+/// Headers that must stay unique; duplicates of anything else are comma-joined.
+const SINGLETON_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "content-type",
+    "authorization",
+    "origin",
+    "transfer-encoding",
+];
+
+#[derive(Clone)]
+struct SessionEntry {
+    session: Arc<dyn HarnessSession>,
+    inserted: Instant,
+}
 
 #[derive(Clone)]
 pub struct GatewayServer {
     kernel: Arc<dyn HarnessKernel>,
     bearer_token: Option<Arc<str>>,
-    sessions: Arc<Mutex<HashMap<String, Arc<dyn HarnessSession>>>>,
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     a2a: Arc<A2aHub>,
 }
 
@@ -38,7 +55,8 @@ impl GatewayServer {
         let a2a = Arc::new(A2aHub::new(kernel.clone()));
         Self {
             kernel,
-            bearer_token: bearer_token.map(Arc::from),
+            // `ATHENA_GATEWAY_TOKEN=""` must behave like "no token configured".
+            bearer_token: bearer_token.filter(|token| !token.trim().is_empty()).map(Arc::from),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             a2a,
         }
@@ -61,6 +79,16 @@ impl GatewayServer {
         self.serve(listener).await
     }
 
+    async fn track_session(&self, id: String, session: Arc<dyn HarnessSession>) {
+        let mut sessions = self.sessions.lock().await;
+        sessions.insert(id, SessionEntry { session, inserted: Instant::now() });
+        if sessions.len() > MAX_SESSIONS {
+            if let Some(oldest) = sessions.iter().min_by_key(|(_, entry)| entry.inserted).map(|(id, _)| id.clone()) {
+                sessions.remove(&oldest);
+            }
+        }
+    }
+
     async fn handle_stream(&self, stream: TcpStream) -> Result<(), AthenaError> {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
@@ -70,13 +98,29 @@ impl GatewayServer {
             Ok(Err(error)) => { write_response(&mut write, 400, json!({"error":error.to_string()})).await?; return Ok(()); }
             Err(_) => { write_response(&mut write, 408, json!({"error":"request read timed out"})).await?; return Ok(()); }
         };
+        let path = request.path.split('?').next().unwrap_or(&request.path).to_owned();
         if let Some(token) = self.bearer_token.as_deref() {
             if !authorized(request.headers.get("authorization").map(String::as_str), token) {
-                write_response(&mut write, 401, json!({"error":"unauthorized"})).await?;
+                // Let an unauthenticated browser still load the dashboard shell so
+                // it can prompt for the bearer token; every API route stays 401 JSON.
+                let wants_html = path == "/dashboard"
+                    && request.headers.get("accept").is_some_and(|accept| {
+                        accept.to_ascii_lowercase().contains("text/html")
+                    });
+                if wants_html {
+                    write_raw(&mut write, 401, "text/html; charset=utf-8", DASHBOARD_HTML.as_bytes()).await?;
+                } else {
+                    write_response(&mut write, 401, json!({"error":"unauthorized"})).await?;
+                }
                 return Ok(());
             }
         }
-        let path = request.path.split('?').next().unwrap_or(&request.path).to_owned();
+        if request.method == "POST" {
+            if let Some(rejection) = post_security_rejection(&request) {
+                write_response(&mut write, rejection.0, json!({"error":rejection.1})).await?;
+                return Ok(());
+            }
+        }
         let body: Value = if request.body.is_empty() { json!({}) } else {
             match serde_json::from_slice(&request.body) {
                 Ok(value) => value,
@@ -91,7 +135,7 @@ impl GatewayServer {
             ("GET", "/v1/health") => write_response(&mut write, 200, json!({"status":"ok"})).await?,
             ("POST", "/v1/sessions") => self.create_session(body, &mut write).await?,
             ("POST", "/v1/swarm") => self.run_swarm(body, &mut write).await?,
-            ("GET", "/.well-known/agent.json") => {
+            ("GET", well_known) if well_known == "/.well-known/agent.json" || well_known == "/.well-known/agent-card.json" => {
                 let host = request.headers.get("host").cloned().unwrap_or_default();
                 let base = if host.is_empty() { "http://localhost".to_owned() } else { format!("http://{host}") };
                 write_response(&mut write, 200, serde_json::to_value(self.a2a.agent_card(&base))?).await?
@@ -123,12 +167,11 @@ impl GatewayServer {
             self.kernel.resume_session(id).await?
         } else {
             let cwd = body.get("cwd").and_then(Value::as_str).map(std::path::PathBuf::from).unwrap_or(std::env::current_dir()?);
-            let mut target = ModelTarget::gpt_6_1_sol_default();
-            if let Some(model) = body.get("model").and_then(Value::as_str) { target.model_id = model.to_owned(); }
+            let target = resolve_model_target(body.get("model").and_then(Value::as_str));
             self.kernel.create_session(cwd, target).await?
         };
         let id = session.session_id().to_owned();
-        self.sessions.lock().await.insert(id.clone(), session);
+        self.track_session(id.clone(), session).await;
         write_response(writer, 201, json!({"session_id":id,"sessionId":id})).await
     }
 
@@ -140,7 +183,7 @@ impl GatewayServer {
         let session = match self.session(session_id).await {
             Some(session) => session,
             None => match self.kernel.resume_session(session_id).await {
-                Ok(session) => { self.sessions.lock().await.insert(session_id.to_owned(), session.clone()); session }
+                Ok(session) => { self.track_session(session_id.to_owned(), session.clone()).await; session }
                 Err(error) => { write_response(writer, 404, json!({"error":error.to_string()})).await?; return Ok(()); }
             },
         };
@@ -215,7 +258,66 @@ impl GatewayServer {
         }
     }
 
-    async fn session(&self, id: &str) -> Option<Arc<dyn HarnessSession>> { self.sessions.lock().await.get(id).cloned() }
+    async fn session(&self, id: &str) -> Option<Arc<dyn HarnessSession>> {
+        self.sessions.lock().await.get(id).map(|entry| entry.session.clone())
+    }
+}
+
+/// CSRF / DNS-rebinding hardening for state-mutating POSTs:
+/// - the `Host` header must resolve to loopback (no remote rebinding);
+/// - a browser-supplied `Origin` must resolve to loopback (no cross-site POST);
+/// - bodies must be `application/json` (no form-encoded cross-site posts).
+fn post_security_rejection(request: &HttpRequest) -> Option<(u16, String)> {
+    let host = request.headers.get("host").map(String::as_str).unwrap_or_default();
+    if !is_local_host(host) {
+        return Some((403, format!("refusing non-local Host header `{host}`")));
+    }
+    if let Some(origin) = request.headers.get("origin").map(String::as_str) {
+        if !is_local_origin(origin) {
+            return Some((403, format!("refusing foreign Origin `{origin}`")));
+        }
+    }
+    let content_type = request.headers.get("content-type").map(String::as_str);
+    match content_type {
+        Some(value) => {
+            let mime = value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+            if mime != "application/json" {
+                return Some((415, format!("state-mutating POST requires application/json, got `{value}`")));
+            }
+        }
+        None if !request.body.is_empty() => {
+            return Some((415, "state-mutating POST requires an application/json Content-Type".into()));
+        }
+        None => {}
+    }
+    None
+}
+
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() {
+        return true; // HTTP/1.0 clients may omit Host entirely.
+    }
+    let authority = host.rsplit_once(':').filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit())).map_or(host, |(authority, _)| authority);
+    let authority = authority.trim_start_matches('[').trim_end_matches(']');
+    if authority.eq_ignore_ascii_case("localhost") || authority.ends_with(".localhost") {
+        return true;
+    }
+    authority.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_local_origin(origin: &str) -> bool {
+    let origin = origin.trim();
+    if origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    match reqwest::Url::parse(origin) {
+        Ok(url) => match url.host_str() {
+            Some(host) => is_local_host(host),
+            None => false,
+        },
+        Err(_) => false,
+    }
 }
 
 fn parse_decision(value: Value) -> Result<ApprovalDecision, serde_json::Error> {
@@ -223,11 +325,21 @@ fn parse_decision(value: Value) -> Result<ApprovalDecision, serde_json::Error> {
         let normalized = action.trim().to_ascii_lowercase().replace('-', "_");
         let mapped = match normalized.as_str() {
             "allowonce" | "allow_once" => Some(json!({"action":"allow_once"})),
-            "allowprefix" | "allow_prefix" => Some(json!({"action":"allow_prefix","prefix":""})),
             "deny" => Some(json!({"action":"deny"})),
             _ => None,
         };
         if let Some(mapped) = mapped { return serde_json::from_value(mapped); }
+        if normalized == "allowprefix" || normalized == "allow_prefix" {
+            // A bare allow_prefix shorthand carries no prefix to trust; require
+            // callers to send the structured form with a nonempty prefix.
+            return Err(serde::de::Error::custom("allow_prefix requires a nonempty prefix; send {\"action\":\"allow_prefix\",\"prefix\":\"...\"}"));
+        }
+    }
+    if value.as_object().is_some_and(|map| {
+        map.get("action").and_then(Value::as_str).is_some_and(|action| action == "allow_prefix")
+    }) && value.get("prefix").and_then(Value::as_str).is_none_or(|prefix| prefix.trim().is_empty())
+    {
+        return Err(serde::de::Error::custom("allow_prefix requires a nonempty prefix"));
     }
     serde_json::from_value(value)
 }
@@ -259,7 +371,7 @@ async fn read_request<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> io::Re
     let path = parts.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?;
     let version = parts.next().unwrap_or_default();
     if !version.starts_with("HTTP/1.") || parts.next().is_some() { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP request line")); }
-    let mut headers = HashMap::new();
+    let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let line = read_crlf_line(reader, MAX_HEADER_BYTES.saturating_sub(used)).await?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "headers not terminated"))?;
         used += line.len() + 2;
@@ -267,7 +379,17 @@ async fn read_request<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> io::Re
         let text = std::str::from_utf8(&line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "header is not UTF-8"))?;
         let (name, value) = text.split_once(':').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP header"))?;
         let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() || headers.insert(name, value.trim().to_owned()).is_some() { return Err(io::Error::new(io::ErrorKind::InvalidData, "empty or duplicate HTTP header")); }
+        if name.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidData, "empty HTTP header")); }
+        match headers.get_mut(&name) {
+            Some(existing) => {
+                if SINGLETON_HEADERS.contains(&name.as_str()) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("duplicate singleton HTTP header: {name}")));
+                }
+                existing.push(',');
+                existing.push_str(value.trim());
+            }
+            None => { headers.insert(name, value.trim().to_owned()); }
+        }
     }
     if headers.contains_key("transfer-encoding") { return Err(io::Error::new(io::ErrorKind::InvalidData, "chunked request bodies are unsupported; use Content-Length")); }
     let length = headers.get("content-length").map(|v| v.parse::<usize>()).transpose().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length"))?.unwrap_or(0);
@@ -282,7 +404,7 @@ async fn write_response<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, body
 }
 
 async fn write_raw<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, content_type: &str, payload: &[u8]) -> Result<(), AthenaError> {
-    let reason = match status { 200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found", 408 => "Request Timeout", 500 => "Internal Server Error", 504 => "Gateway Timeout", _ => "Error" };
+    let reason = match status { 200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 408 => "Request Timeout", 415 => "Unsupported Media Type", 500 => "Internal Server Error", 504 => "Gateway Timeout", _ => "Error" };
     writer.write_all(format!("HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", payload.len()).as_bytes()).await?;
     writer.write_all(payload).await?; writer.flush().await?; Ok(())
 }

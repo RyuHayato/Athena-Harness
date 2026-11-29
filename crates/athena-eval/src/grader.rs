@@ -16,6 +16,11 @@ use crate::shell::run_shell_bounded;
 /// explicit timeout is supplied to [`grade_assertions_with_timeout`].
 pub const DEFAULT_GRADER_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Hard cap on the bytes [`grade_file_contains`] will read from one file.
+/// Eval payloads are small text artifacts; a runaway generated blob must be
+/// rejected up-front instead of being loaded into grader memory.
+pub const MAX_GRADED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Result of evaluating exactly one assertion.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssertionOutcome {
@@ -168,10 +173,11 @@ async fn grade_file_exists(sandbox: &TrialSandbox, path: &str) -> AssertionOutco
         Ok(p) => p,
         Err(err) => return sandbox_err(&summary, err),
     };
-    // Symlink-metadata (not follow-the-link) so a dangling or escaping
-    // symlink cannot be confused with a real file; resolve_confined already
-    // canonicalizes and rejects escapes.
-    match tokio::fs::symlink_metadata(&resolved).await {
+    // Plain follow-the-link metadata: `resolve_confined` already
+    // canonicalized the longest existing ancestor and rejected escaping and
+    // dangling symlinks, so in-sandbox file symlinks grade identically to
+    // `FileContains` (which also follows links when reading).
+    match tokio::fs::metadata(&resolved).await {
         Ok(meta) if meta.is_file() => AssertionOutcome {
             kind: "file_exists",
             summary,
@@ -205,6 +211,22 @@ async fn grade_file_contains(sandbox: &TrialSandbox, path: &str, needle: &str) -
         Ok(p) => p,
         Err(err) => return sandbox_err(&summary, err),
     };
+    // Size gate before reading: a runaway artifact is a clear failure, not a
+    // grader OOM.
+    if let Ok(meta) = tokio::fs::metadata(&resolved).await {
+        if meta.len() > MAX_GRADED_FILE_BYTES {
+            return AssertionOutcome {
+                kind: "file_contains",
+                summary,
+                passed: false,
+                detail: format!(
+                    "file is {} bytes, above the {} MiB grading read cap",
+                    meta.len(),
+                    MAX_GRADED_FILE_BYTES / (1024 * 1024)
+                ),
+            };
+        }
+    }
     match tokio::fs::read(&resolved).await {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => {
@@ -383,6 +405,64 @@ mod tests {
         let outcome = grade_file_contains(&sandbox, "blob.bin", "x").await;
         assert!(!outcome.passed);
         assert!(outcome.detail.contains("not valid UTF-8"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in_sandbox_file_symlinks_grade_consistently() {
+        let sandbox = sandbox_with(&[("real.txt", "SYMLINK-TARGET-42")]).await;
+        std::os::unix::fs::symlink("real.txt", sandbox.root().join("alias.txt"))
+            .expect("create in-sandbox symlink");
+        let exists = grade_file_exists(&sandbox, "alias.txt").await;
+        assert!(exists.passed, "in-sandbox file symlink must count as existing: {}", exists.detail);
+        let contains = grade_file_contains(&sandbox, "alias.txt", "SYMLINK-TARGET-42").await;
+        assert!(contains.passed, "detail: {}", contains.detail);
+
+        // Escaping symlinks still fail everywhere.
+        std::os::unix::fs::symlink("/etc", sandbox.root().join("escape.txt"))
+            .expect("create escaping symlink");
+        assert!(!grade_file_exists(&sandbox, "escape.txt").passed);
+        assert!(!grade_file_contains(&sandbox, "escape.txt", "x").passed);
+
+        // Dangling symlinks still fail everywhere.
+        std::os::unix::fs::symlink("gone.txt", sandbox.root().join("dangling.txt"))
+            .expect("create dangling symlink");
+        assert!(!grade_file_exists(&sandbox, "dangling.txt").passed);
+        assert!(!grade_file_contains(&sandbox, "dangling.txt", "x").passed);
+    }
+
+    #[tokio::test]
+    async fn oversized_files_are_rejected_before_reading() {
+        let sandbox = TrialSandbox::create().await.expect("sandbox");
+        // Sparse over-cap file: no bytes written, but the metadata check must
+        // reject it before any read.
+        let huge = tokio::fs::File::create(sandbox.root().join("huge.txt"))
+            .await
+            .expect("create");
+        huge.set_len(MAX_GRADED_FILE_BYTES + 1).await.expect("sparse len");
+        drop(huge);
+        let outcome = grade_file_contains(&sandbox, "huge.txt", "needle").await;
+        assert!(!outcome.passed);
+        assert!(
+            outcome.detail.contains("grading read cap"),
+            "detail: {}",
+            outcome.detail
+        );
+
+        // Exactly at the cap is still graded normally (needle absent from a
+        // zero-filled file).
+        let exact = tokio::fs::File::create(sandbox.root().join("exact.txt"))
+            .await
+            .expect("create");
+        exact.set_len(MAX_GRADED_FILE_BYTES).await.expect("sparse len");
+        drop(exact);
+        let outcome = grade_file_contains(&sandbox, "exact.txt", "needle").await;
+        assert!(!outcome.passed);
+        assert!(
+            outcome.detail.contains("needle absent"),
+            "at-cap file must be graded, detail: {}",
+            outcome.detail
+        );
     }
 
     #[tokio::test]

@@ -92,21 +92,25 @@ pub(crate) fn open_actor(path: &Path) -> Result<Arc<Actor>, AthenaError> {
     } else {
         normalize_workspace(path)?
     };
-    let mut registry = ACTORS
-        .get_or_init(Registry::default)
-        .lock()
-        .map_err(storage)?;
+    let registry_mutex = ACTORS.get_or_init(Registry::default);
+    let mut registry = registry_mutex.lock().map_err(storage)?;
     registry.retain(|_, registered| {
         registered.actor.strong_count() > 0 || !registered.completion.is_done()
     });
     if !memory {
-        if let Some(registered) = registry.get(&path) {
+        while let Some(registered) = registry.get(&path) {
             if let Some(actor) = registered.actor.upgrade() {
                 return Ok(actor);
             }
-            // A Weak handle expires before Actor::drop finishes. Wait for the
-            // prior connection to close before opening a replacement worker.
-            registered.completion.wait()?;
+            // A Weak handle expires before Actor::drop finishes. Do not hold
+            // ACTORS while waiting for the prior connection to close.
+            let completion = Arc::clone(&registered.completion);
+            drop(registry);
+            completion.wait()?;
+            registry = registry_mutex.lock().map_err(storage)?;
+            registry.retain(|_, registered| {
+                registered.actor.strong_count() > 0 || !registered.completion.is_done()
+            });
         }
     }
     let (sender, mut receiver) = mpsc::channel(256);
@@ -249,6 +253,9 @@ fn initialize(path: &Path) -> Result<Connection, AthenaError> {
         }
     }
     let connection = Connection::open(path).map_err(storage)?;
+    let schema_version = connection
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .map_err(storage)?;
     connection
         .busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(storage)?;
@@ -287,8 +294,27 @@ fn initialize(path: &Path) -> Result<Connection, AthenaError> {
              INSERT INTO memories_fts(memories_fts, rowid, key, content)
                  VALUES ('delete', old.rowid, old.key, old.content);
          END;
-         PRAGMA user_version=1;",
+         CREATE TRIGGER IF NOT EXISTS memories_fts_deactivate
+         AFTER UPDATE OF superseded_by, retired_at ON memories
+         WHEN (old.superseded_by IS NULL AND old.retired_at IS NULL)
+          AND (new.superseded_by IS NOT NULL OR new.retired_at IS NOT NULL) BEGIN
+             INSERT INTO memories_fts(memories_fts, rowid, key, content)
+                 VALUES ('delete', old.rowid, old.key, old.content);
+         END;
+         ",
         )
+        .map_err(storage)?;
+    if schema_version < 2 {
+        connection
+            .execute(
+                "DELETE FROM memories_fts WHERE rowid IN
+                 (SELECT rowid FROM memories WHERE superseded_by IS NOT NULL OR retired_at IS NOT NULL)",
+                [],
+            )
+            .map_err(storage)?;
+    }
+    connection
+        .execute_batch("PRAGMA user_version=2;")
         .map_err(storage)?;
     Ok(connection)
 }
@@ -311,30 +337,30 @@ pub(crate) fn normalize_workspace(path: &Path) -> Result<PathBuf, AthenaError> {
             }
             component => normalized.push(component.as_os_str()),
         }
+        // Resolve each existing prefix before interpreting a later parent
+        // component, preserving the target of symlinked path segments.
+        if normalized.exists() {
+            normalized = std::fs::canonicalize(&normalized)?;
+        }
     }
-    // Canonicalize the longest existing ancestor too, so a not-yet-created
-    // workspace/db beneath a symlink has the same identity once it exists.
+    // Canonicalize the longest existing ancestor too, so a future workspace
+    // beneath a symlink has the same identity once it exists.
     let mut ancestor = normalized.as_path();
     let mut suffix = Vec::new();
-    loop {
-        match std::fs::canonicalize(ancestor) {
-            Ok(mut canonical) => {
-                for part in suffix.iter().rev() {
-                    canonical.push(part);
-                }
-                normalized = canonical;
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) {
-                    suffix.push(name.to_os_string());
-                    ancestor = parent;
-                } else {
-                    break;
-                }
-            }
-            Err(error) => return Err(error.into()),
+    while !ancestor.exists() {
+        if let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) {
+            suffix.push(name.to_os_string());
+            ancestor = parent;
+        } else {
+            break;
         }
+    }
+    if ancestor.exists() {
+        let mut canonical = std::fs::canonicalize(ancestor)?;
+        for part in suffix.iter().rev() {
+            canonical.push(part);
+        }
+        normalized = canonical;
     }
     let text = normalized
         .to_str()
@@ -358,12 +384,46 @@ pub(crate) fn category_name(category: MemoryCategory) -> &'static str {
 }
 
 pub(crate) fn reject_secrets(text: &str) -> Result<(), AthenaError> {
-    static SECRETS: OnceLock<Regex> = OnceLock::new();
-    let regex = SECRETS.get_or_init(|| Regex::new(
-        r#"(?ix)(?:\bsk-[a-z0-9_-]+|\bant-api[a-z0-9_-]*|\bbearer\s+[a-z0-9._~+/-]+=*|\b(?:api[_-]?key|access[_-]?token|secret|password)\s*[=:]\s*["']?[a-z0-9_./+~-]{8,}|-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----)"#
-    ).expect("static secret pattern must compile"));
-    if regex.is_match(text) {
-        // Never include the rejected value in an error or tracing event.
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            r#"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|secret|password|passwd)["']?\s*[=:]\s*["']?[^\s"',;}{]{8,}"#,
+            r"\bsk-[A-Za-z0-9_-]{10,}",
+            r"\bant-api[A-Za-z0-9_-]{10,}",
+            r"\bgh[pousr]_[A-Za-z0-9]{20,}",
+            r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+            r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+            r"\bAIza[0-9A-Za-z_-]{35}\b",
+            r"\bxox[baprs]-[0-9A-Za-z-]{10,}",
+            r"\bhf_[A-Za-z0-9]{20,}",
+            r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+            r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]{4,}@",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+        ]
+        .into_iter()
+        .map(|pattern| Regex::new(pattern).expect("static secret pattern must compile"))
+        .collect()
+    });
+    static BEARER: OnceLock<Regex> = OnceLock::new();
+    let bearer =
+        BEARER.get_or_init(|| Regex::new(r"(?i)\bbearer\s+([A-Za-z0-9._~+/-]{11,})=?").unwrap());
+    let bearer_secret = bearer.captures_iter(text).any(|capture| {
+        let token = capture.get(1).map_or("", |value| value.as_str());
+        let lower = token.to_ascii_lowercase();
+        !matches!(
+            lower.as_str(),
+            "token"
+                | "tokens"
+                | "authentication"
+                | "authorization"
+                | "auth"
+                | "header"
+                | "credentials"
+        ) && (token.bytes().any(|byte| byte.is_ascii_digit())
+            || token.bytes().any(|byte| !byte.is_ascii_alphanumeric())
+            || token.bytes().any(|byte| byte.is_ascii_uppercase()))
+    });
+    if bearer_secret || patterns.iter().any(|regex| regex.is_match(text)) {
         Err(storage(
             "memory rejected: content resembles a credential or secret",
         ))
@@ -371,7 +431,6 @@ pub(crate) fn reject_secrets(text: &str) -> Result<(), AthenaError> {
         Ok(())
     }
 }
-
 pub(crate) fn validate_entry(entry: &MemoryEntry) -> Result<(), AthenaError> {
     if entry.key.trim().is_empty() || entry.content.trim().is_empty() {
         return Err(storage("memory key and content must not be empty"));
@@ -393,7 +452,13 @@ pub(crate) fn validate_entry(entry: &MemoryEntry) -> Result<(), AthenaError> {
         reject_secrets(session)?;
     }
     if let Some(workspace) = &entry.workspace {
-        reject_secrets(&workspace.to_string_lossy())?;
+        static CREDENTIAL_URL: OnceLock<Regex> = OnceLock::new();
+        let credential_url = CREDENTIAL_URL.get_or_init(|| {
+            Regex::new(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]{4,}@").unwrap()
+        });
+        if credential_url.is_match(&workspace.to_string_lossy()) {
+            reject_secrets(&workspace.to_string_lossy())?;
+        }
     }
     Ok(())
 }
@@ -450,6 +515,11 @@ fn insert_entry(
         .map_err(storage)?;
     if let Some(mut previous) = existing {
         previous.superseded_by = None;
+        // Plain Markdown facts have content-derived stable IDs. A file touch
+        // changes the imported mtime but does not create a new memory revision.
+        if idempotent {
+            previous.updated_at = entry.updated_at;
+        }
         if idempotent && previous == *entry {
             return Ok(());
         }
@@ -472,7 +542,7 @@ fn insert_entry(
         ],
     )
     .map_err(storage)?;
-    let features = FeatureVector::from_text(&format!("{} {}", entry.key, entry.content)).encode();
+    let features = FeatureVector::from_entry(&entry.key, &entry.content).encode();
     tx.execute(
         "INSERT INTO memories(id,workspace,category,key,content,confidence,provenance_session_id,
                               updated_at,superseded_by,feature_vector)
@@ -541,8 +611,13 @@ fn active(
         .map_err(storage)?;
     rows.map(|row| {
         let (entry, bytes) = row.map_err(storage)?;
-        let features = FeatureVector::decode(&bytes)
+        let (features, legacy) = FeatureVector::decode(&bytes)
             .ok_or_else(|| storage("invalid stored feature vector"))?;
+        let features = if legacy {
+            FeatureVector::from_entry(&entry.key, &entry.content)
+        } else {
+            features
+        };
         Ok((entry, features))
     })
     .collect()
@@ -597,7 +672,7 @@ fn recall(connection: &Connection, query: &MemoryQuery) -> Result<Vec<MemoryEntr
         if !browsing && bm25 == 0.0 && cosine < 0.12 {
             continue;
         }
-        let decay = decayed_confidence(entry.confidence, entry.updated_at, now);
+        let decay = decayed_confidence(entry.confidence, entry.updated_at, now, entry.category);
         let score = if browsing {
             decay
         } else {
@@ -679,6 +754,7 @@ fn history(connection: &Connection, id: &str) -> Result<Vec<MemoryEntry>, Athena
 #[cfg(test)]
 mod tests {
     use super::*;
+    use athena_contract::MemoryEngine;
 
     #[test]
     fn writer_configuration_enforces_wal_timeout_sync_and_foreign_keys() {
@@ -703,5 +779,204 @@ mod tests {
             .optional()
             .unwrap();
         assert!(violations.is_none());
+    }
+
+    #[test]
+    fn secret_firewall_catches_structured_provider_and_url_credentials() {
+        for secret in [
+            r#"{"api_key": "s!mbol$pass+123"}"#,
+            "password=$uper+symbol-value123",
+            "sk-0123456789abcdefghijk",
+            "ant-api0123456789abcdefgh",
+            "ghp_0123456789abcdefghij",
+            "github_pat_0123456789abcdefghij",
+            "AKIA1234567890ABCDEF",
+            "ASIA1234567890ABCDEF",
+            "xoxb-1234567890-abcdefghij",
+            "hf_0123456789abcdefghij",
+            "eyJabcdefghij.eyJabcdefghij.abcdefghijkl",
+            "https://user:pass1234@example.com/path",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN OPENSSH PRIVATE KEY BLOCK-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+            "Bearer secret-token-12345",
+            "Bearer token123456",
+        ] {
+            assert!(reject_secrets(secret).is_err(), "must reject {secret:?}");
+        }
+        assert!(reject_secrets(&format!("AIza{}", "A".repeat(35))).is_err());
+    }
+
+    #[test]
+    fn secret_firewall_allows_prose_and_learning_style_tokens_and_paths() {
+        for prose in [
+            "Gateway uses Bearer tokens",
+            "Bearer authentication",
+            "Bearer auth",
+            "Bearer header",
+            "sk-learn",
+            "sk-image",
+            "sk-button",
+        ] {
+            assert!(reject_secrets(prose).is_ok(), "must allow {prose:?}");
+        }
+        let entry = MemoryEntry {
+            id: "path-test".into(),
+            workspace: Some(PathBuf::from(r"C:\repos\sk-learn-bench")),
+            category: MemoryCategory::ArchitectureFact,
+            key: "workspace layout".into(),
+            content: "The repository holds benchmark fixtures".into(),
+            confidence: 1.0,
+            provenance_session_id: None,
+            updated_at: Utc::now(),
+            superseded_by: None,
+        };
+        assert!(validate_entry(&entry).is_ok());
+    }
+
+    #[tokio::test]
+    async fn superseded_versions_leave_fts_and_bm25_statistics_active_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fts-active.sqlite");
+        let store = AthenaMemoryStore::open(&db).unwrap();
+        let workspace = dir.path();
+        store
+            .remember(MemoryEntry {
+                id: "stable-ftsid".into(),
+                workspace: Some(workspace.to_path_buf()),
+                category: MemoryCategory::ArchitectureFact,
+                key: "stable key".into(),
+                content: "stableterm fixed".into(),
+                confidence: 1.0,
+                provenance_session_id: None,
+                updated_at: Utc::now(),
+                superseded_by: None,
+            })
+            .await
+            .unwrap();
+        for version in 0..21 {
+            store
+                .remember(MemoryEntry {
+                    id: format!("churn-{version}"),
+                    workspace: Some(workspace.to_path_buf()),
+                    category: MemoryCategory::ArchitectureFact,
+                    key: "churn key".into(),
+                    content: "pollutionword constant".into(),
+                    confidence: 1.0,
+                    provenance_session_id: None,
+                    updated_at: Utc::now(),
+                    superseded_by: None,
+                })
+                .await
+                .unwrap();
+        }
+        let connection = Connection::open(&db).unwrap();
+        let indexed_pollution_rows: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'pollutionword'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_pollution_rows, 1);
+        let stable_bm25: f64 = connection
+            .query_row(
+                "SELECT bm25(memories_fts,2.0,1.0) FROM memories_fts
+                 JOIN memories m ON m.rowid=memories_fts.rowid
+                 WHERE memories_fts MATCH 'stableterm' AND m.id='stable-ftsid'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(connection);
+        for version in 21..41 {
+            store
+                .remember(MemoryEntry {
+                    id: format!("churn-{version}"),
+                    workspace: Some(workspace.to_path_buf()),
+                    category: MemoryCategory::ArchitectureFact,
+                    key: "churn key".into(),
+                    content: "pollutionword constant".into(),
+                    confidence: 1.0,
+                    provenance_session_id: None,
+                    updated_at: Utc::now(),
+                    superseded_by: None,
+                })
+                .await
+                .unwrap();
+        }
+        let connection = Connection::open(&db).unwrap();
+        let indexed_pollution_rows: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'pollutionword'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_pollution_rows, 1);
+        let next_bm25: f64 = connection
+            .query_row(
+                "SELECT bm25(memories_fts,2.0,1.0) FROM memories_fts
+                 JOIN memories m ON m.rowid=memories_fts.rowid
+                 WHERE memories_fts MATCH 'stableterm' AND m.id='stable-ftsid'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!((stable_bm25 - next_bm25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn first_schema_upgrade_removes_legacy_history_from_fts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy-fts.sqlite");
+        let connection = initialize(&db).unwrap();
+        connection.execute_batch(
+            "DROP TRIGGER memories_fts_deactivate;
+             INSERT INTO memories(id,workspace,category,key,content,confidence,updated_at,feature_vector,retired_at)
+             VALUES('retired',NULL,'architecture_fact','legacykey','legacyword',1.0,'2020-01-01T00:00:00Z',X'00','2021-01-01T00:00:00Z');
+             PRAGMA user_version=1;",
+        ).unwrap();
+        drop(connection);
+
+        let upgraded = initialize(&db).unwrap();
+        let historical_matches: i64 = upgraded
+            .query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'legacyword'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(historical_matches, 0);
+        drop(upgraded);
+
+        let reopened = initialize(&db).unwrap();
+        let historical_matches: i64 = reopened
+            .query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'legacyword'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(historical_matches, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_normalization_resolves_symlink_before_parent_components() {
+        use std::os::windows::fs::symlink_dir;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real").join("child");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = dir.path().join("alias");
+        if symlink_dir(&target, &link).is_err() {
+            return;
+        }
+        let normalized = normalize_workspace(&link.join("..")).unwrap();
+        assert_eq!(
+            normalized,
+            std::fs::canonicalize(target.parent().unwrap()).unwrap()
+        );
     }
 }

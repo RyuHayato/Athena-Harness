@@ -28,6 +28,9 @@ const PRUNABLE_TOOLS: [&str; 2] = ["read_file", "grep_search"];
 /// Substrings that identify a mutating tool in a `ToolUse` name.
 const MUTATING_TOOL_MARKERS: [&str; 5] = ["edit", "write", "patch", "replace", "move"];
 
+/// Argument keys that turn a `read_file` into a ranged (partial) read.
+const RANGED_READ_KEYS: [&str; 4] = ["start_line", "end_line", "offset", "limit"];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PruneStats {
     /// Number of `ToolResult` payloads replaced with markers.
@@ -38,18 +41,69 @@ pub struct PruneStats {
 
 #[derive(Clone, Debug)]
 struct ToolCall {
-    path: Option<String>,
+    /// Every path the call touches (an `apply_patch` may touch many).
+    paths: Vec<String>,
+    /// True when a `read_file` used start/end/offset/limit arguments.
+    ranged: bool,
 }
 
-fn tool_path(args: &Value) -> Option<&str> {
-    args.get("path")
+/// Compare paths by meaning, not by spelling: strip a leading `./` and
+/// normalize Windows separators.
+fn normalize_path(path: &str) -> String {
+    path.trim()
+        .trim_start_matches("./")
+        .replace('\\', "/")
+        .to_owned()
+}
+
+fn tool_paths(name: &str, args: &Value) -> Vec<String> {
+    let direct = args
+        .get("path")
         .and_then(Value::as_str)
         .or_else(|| args.get("file_path").and_then(Value::as_str))
-        .filter(|path| !path.is_empty())
+        .filter(|path| !path.is_empty());
+    if let Some(path) = direct {
+        return vec![normalize_path(path)];
+    }
+    // `apply_patch` carries its targets inside args["patch"] headers.
+    let lowered = name.to_ascii_lowercase();
+    if lowered.contains("patch") {
+        if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+            return patch_paths(patch);
+        }
+    }
+    Vec::new()
 }
 
+/// Extract every path from `*** Update File: ` / `*** Add File: ` /
+/// `*** Delete File: ` headers in an apply-patch payload.
+fn patch_paths(patch: &str) -> Vec<String> {
+    const MARKERS: [&str; 3] = [
+        "*** Update File: ",
+        "*** Add File: ",
+        "*** Delete File: ",
+    ];
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        for marker in MARKERS {
+            if let Some(path) = line.trim_start().strip_prefix(marker) {
+                let path = path.trim();
+                if !path.is_empty() {
+                    paths.push(normalize_path(path));
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Read-only preview tools are never mutations even though their names may
+/// contain mutation markers (`preview_patch`, `preview_diff`).
 fn is_mutating_tool(name: &str) -> bool {
     let lowered = name.to_ascii_lowercase();
+    if lowered.contains("preview") {
+        return false;
+    }
     MUTATING_TOOL_MARKERS
         .iter()
         .any(|marker| lowered.contains(marker))
@@ -64,17 +118,34 @@ pub fn prune_stale_tool_outputs(turns: &mut [ConversationTurn]) -> PruneStats {
     if eligible_end == 0 {
         return stats;
     }
-    // One pass to index every ToolUse by call id for path resolution.
+    // One pass to index every ToolUse by call id for path resolution, and
+    // every paired ToolResult for failure detection.
     let mut calls: Vec<(String, ToolCall)> = Vec::new();
+    let mut result_error: std::collections::BTreeMap<String, bool> = Default::default();
     for turn in turns.iter() {
         for block in &turn.blocks {
-            if let ContentBlock::ToolUse { id, args, .. } = block {
-                calls.push((
-                    id.clone(),
-                    ToolCall {
-                        path: tool_path(args).map(str::to_owned),
-                    },
-                ));
+            match block {
+                ContentBlock::ToolUse { id, name, args } => {
+                    calls.push((
+                        id.clone(),
+                        ToolCall {
+                            paths: tool_paths(name, args),
+                            ranged: RANGED_READ_KEYS
+                                .iter()
+                                .any(|key| args.get(key).is_some()),
+                        },
+                    ));
+                }
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    is_error,
+                    ..
+                } => {
+                    result_error
+                        .entry(tool_call_id.clone())
+                        .or_insert(*is_error);
+                }
+                _ => {}
             }
         }
     }
@@ -102,10 +173,18 @@ pub fn prune_stale_tool_outputs(turns: &mut [ConversationTurn]) -> PruneStats {
             let Some((_, call)) = calls.iter().find(|(id, _)| id == tool_call_id) else {
                 continue;
             };
-            let Some(path) = call.path.as_deref() else {
-                continue;
-            };
-            let superseding = superseding_turn_index(turns, index, path);
+            // A full-file read is only superseded by a *complete* successor;
+            // ranged reads cover their own earlier ranged reads.
+            let candidate_is_full_read = tool_name == "read_file" && !call.ranged;
+            let superseding = call.paths.iter().find_map(|path| {
+                superseding_turn_index(
+                    turns,
+                    index,
+                    path,
+                    candidate_is_full_read,
+                    &result_error,
+                )
+            });
             let Some(superseding) = superseding else {
                 continue;
             };
@@ -130,14 +209,36 @@ fn superseding_turn_index(
     turns: &[ConversationTurn],
     candidate_index: usize,
     path: &str,
+    candidate_is_full_read: bool,
+    result_error: &std::collections::BTreeMap<String, bool>,
 ) -> Option<usize> {
     for (index, turn) in turns.iter().enumerate().skip(candidate_index + 1) {
         for block in &turn.blocks {
-            if let ContentBlock::ToolUse { name, args, .. } = block {
-                let same_path = tool_path(args).is_some_and(|candidate| candidate == path);
-                if same_path && (name == "read_file" || is_mutating_tool(name)) {
-                    return Some(index);
+            if let ContentBlock::ToolUse { id, name, args } = block {
+                let same_path = tool_paths(name, args)
+                    .iter()
+                    .any(|candidate| candidate == path);
+                if !same_path {
+                    continue;
                 }
+                // A ranged read never clobbers an earlier full-file read;
+                // full reads and mutating tools supersede everything.
+                let superseder_ranged =
+                    RANGED_READ_KEYS.iter().any(|key| args.get(key).is_some());
+                let ranged_clobber =
+                    name == "read_file" && superseder_ranged && candidate_is_full_read;
+                if ranged_clobber {
+                    continue;
+                }
+                if !(name == "read_file" || is_mutating_tool(name)) {
+                    continue;
+                }
+                // A superseding call whose own paired result failed did not
+                // actually observe or rewrite the path; it supersedes nothing.
+                if result_error.get(id).copied() == Some(true) {
+                    continue;
+                }
+                return Some(index);
             }
         }
     }

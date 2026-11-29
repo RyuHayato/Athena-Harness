@@ -31,23 +31,49 @@ impl KeyLease {
     }
 }
 
+/// Split a comma-separated credential environment value.
+fn split_keys(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Resolve the pool name for a `*_API_KEY(S)` environment variable. The
+/// aggregate `CUSTOM_OPENAI_*` variables stay bound to the `custom` pool so
+/// they can never leak into an unrelated named provider.
+fn provider_for_env(prefix: &str) -> Option<String> {
+    match prefix {
+        "CUSTOM_OPENAI" => Some("custom".into()),
+        other if !other.is_empty() => Some(other.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// Environment variable names for a provider pool, most specific first.
+fn env_names(provider: &str) -> Vec<String> {
+    if provider == "custom" {
+        return ["CUSTOM_OPENAI_API_KEYS", "CUSTOM_OPENAI_API_KEY"]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+    }
+    let prefix = provider.to_ascii_uppercase().replace('-', "_");
+    vec![format!("{prefix}_API_KEYS"), format!("{prefix}_API_KEY")]
+}
+
 impl AuthVault {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn from_env() -> Self {
         let vault = Self::new();
-        for (provider, prefix) in [
-            ("openai", "OPENAI"),
-            ("anthropic", "ANTHROPIC"),
-            ("custom", "CUSTOM_OPENAI"),
-        ] {
-            for suffix in ["API_KEYS", "API_KEY"] {
-                if let Ok(value) = std::env::var(format!("{prefix}_{suffix}")) {
-                    for key in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        vault.register(provider, key);
-                    }
-                }
+        // Register every `<PROVIDER>_API_KEYS` / `<PROVIDER>_API_KEY` pair so
+        // pools such as OPENROUTER, GROQ, DEEPSEEK, or GEMINI work without a
+        // hard-coded list. CUSTOM_OPENAI_* maps only to the `custom` pool.
+        for (name, value) in std::env::vars() {
+            let Some((provider, keys)) = env_provider_keys(&name, &value) else {
+                continue;
+            };
+            for key in keys {
+                vault.register(provider.as_str(), key);
             }
         }
         vault
@@ -74,7 +100,32 @@ impl AuthVault {
             .get(provider)
             .map_or(0, |p| p.keys.len())
     }
+    /// True when at least one key in the pool is neither disabled, cooling
+    /// down, nor in `excluded`. The router uses this to keep rotating keys on
+    /// HTTP 429 without burning the target circuit prematurely.
+    pub(crate) fn has_healthy_untried(&self, provider: &str, excluded: &HashSet<usize>) -> bool {
+        let pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        pools.get(provider).is_some_and(|pool| {
+            pool.keys.iter().enumerate().any(|(index, key)| {
+                !key.disabled
+                    && !excluded.contains(&index)
+                    && key.cooldown.is_none_or(|until| until <= now)
+            })
+        })
+    }
     pub fn acquire(&self, provider: &str) -> Result<Option<KeyLease>, AthenaError> {
+        if self.key_count(provider) == 0 {
+            // Dynamic pools: `<PROVIDER>_API_KEYS` / `<PROVIDER>_API_KEY` are
+            // consulted on first use so deployments never need a rebuild.
+            for name in env_names(provider) {
+                if let Ok(value) = std::env::var(&name) {
+                    for key in split_keys(&value) {
+                        self.register(provider, key);
+                    }
+                }
+            }
+        }
         self.acquire_excluding(provider, &HashSet::new())
     }
     pub(crate) fn acquire_excluding(
@@ -151,20 +202,90 @@ impl AuthVault {
     }
 }
 
+fn env_provider_keys<'a>(name: &str, value: &'a str) -> Option<(String, Vec<&'a str>)> {
+    let prefix = name
+        .strip_suffix("_API_KEYS")
+        .or_else(|| name.strip_suffix("_API_KEY"))?;
+    let keys: Vec<&str> = split_keys(value).collect();
+    if keys.is_empty() {
+        return None;
+    }
+    provider_for_env(prefix).map(|provider| (provider, keys))
+}
+
 /// Prices are integer microdollars per million tokens; multiplication gives
 /// exact picodollars before the tier multiplier, without floating-point drift.
-#[derive(Debug, Clone, Copy)]
+/// Saturating arithmetic keeps hostile token counts from panicking or wrapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenPricing {
     pub input: u64,
     pub cached_input: u64,
+    /// Cache write (creation) rate; zero for providers without the concept.
+    pub cache_write: u64,
     pub output: u64,
 }
 impl TokenPricing {
     pub const GPT_6_1_SOL: Self = Self {
         input: 2_000_000,
         cached_input: 100_000,
+        cache_write: 0,
         output: 10_000_000,
     };
+    pub const GPT_5: Self = Self {
+        input: 1_250_000,
+        cached_input: 125_000,
+        cache_write: 0,
+        output: 10_000_000,
+    };
+    pub const O_SERIES: Self = Self {
+        input: 2_000_000,
+        cached_input: 500_000,
+        cache_write: 0,
+        output: 8_000_000,
+    };
+    pub const CLAUDE_OPUS: Self = Self {
+        input: 15_000_000,
+        cached_input: 1_500_000,
+        cache_write: 18_750_000,
+        output: 75_000_000,
+    };
+    pub const CLAUDE_SONNET: Self = Self {
+        input: 3_000_000,
+        cached_input: 300_000,
+        cache_write: 3_750_000,
+        output: 15_000_000,
+    };
+    pub const CLAUDE_HAIKU: Self = Self {
+        input: 1_000_000,
+        cached_input: 100_000,
+        cache_write: 1_250_000,
+        output: 5_000_000,
+    };
+
+    /// Published per-family list pricing for the sanctioned model catalog.
+    pub fn for_model(model_id: &str) -> Option<Self> {
+        let model = model_id.to_ascii_lowercase();
+        if model.starts_with("gpt-6.1-sol") {
+            return Some(Self::GPT_6_1_SOL);
+        }
+        if model.starts_with("gpt-5") {
+            return Some(Self::GPT_5);
+        }
+        if model.starts_with("o3") || model.starts_with("o4") {
+            return Some(Self::O_SERIES);
+        }
+        if model.starts_with("claude-opus") {
+            return Some(Self::CLAUDE_OPUS);
+        }
+        if model.starts_with("claude-sonnet") {
+            return Some(Self::CLAUDE_SONNET);
+        }
+        if model.starts_with("claude-haiku") {
+            return Some(Self::CLAUDE_HAIKU);
+        }
+        None
+    }
+
     pub fn cost_picodollars(
         self,
         input: u64,
@@ -172,19 +293,45 @@ impl TokenPricing {
         output: u64,
         tier: Option<ServiceTier>,
     ) -> u128 {
+        self.cost_picodollars_full(input, cached, 0, output, tier)
+    }
+
+    /// Full-cost variant separating cache-write tokens (Anthropic cache
+    /// creation) from plain input. Every product saturates instead of wrapping.
+    pub fn cost_picodollars_full(
+        self,
+        input: u64,
+        cached: u64,
+        cache_write: u64,
+        output: u64,
+        tier: Option<ServiceTier>,
+    ) -> u128 {
         let cached = cached.min(input);
-        let base = u128::from(input - cached) * u128::from(self.input)
-            + u128::from(cached) * u128::from(self.cached_input)
-            + u128::from(output) * u128::from(self.output);
+        let plain_input = input.saturating_sub(cached);
+        let base = (u128::from(plain_input) * u128::from(self.input))
+            .saturating_add(u128::from(cached) * u128::from(self.cached_input))
+            .saturating_add(u128::from(cache_write) * u128::from(self.cache_write))
+            .saturating_add(u128::from(output) * u128::from(self.output));
         match tier.unwrap_or(ServiceTier::Standard) {
             ServiceTier::Flex => base / 2,
             ServiceTier::Standard => base,
-            ServiceTier::Fast => base * 2,
-            ServiceTier::Ultrafast => base * 6,
+            ServiceTier::Fast => base.saturating_mul(2),
+            ServiceTier::Ultrafast => base.saturating_mul(6),
         }
     }
     pub fn cost_usd(self, input: u64, cached: u64, output: u64, tier: Option<ServiceTier>) -> f64 {
         self.cost_picodollars(input, cached, output, tier) as f64 / 1_000_000_000_000.0
+    }
+    pub fn cost_full_usd(
+        self,
+        input: u64,
+        cached: u64,
+        cache_write: u64,
+        output: u64,
+        tier: Option<ServiceTier>,
+    ) -> f64 {
+        self.cost_picodollars_full(input, cached, cache_write, output, tier) as f64
+            / 1_000_000_000_000.0
     }
 }
 
@@ -224,5 +371,52 @@ mod tests {
             price.cost_usd(1_000_000, 0, 1_000_000, Some(ServiceTier::Ultrafast)),
             72.0
         );
+    }
+
+    #[test]
+    fn model_family_pricing_and_saturation() {
+        assert_eq!(
+            TokenPricing::for_model("gpt-6.1-sol-mini"),
+            Some(TokenPricing::GPT_6_1_SOL)
+        );
+        assert_eq!(TokenPricing::for_model("gpt-5-nano"), Some(TokenPricing::GPT_5));
+        assert_eq!(TokenPricing::for_model("o4-mini"), Some(TokenPricing::O_SERIES));
+        assert_eq!(
+            TokenPricing::for_model("claude-opus-4-5"),
+            Some(TokenPricing::CLAUDE_OPUS)
+        );
+        assert_eq!(
+            TokenPricing::for_model("claude-sonnet-4-5"),
+            Some(TokenPricing::CLAUDE_SONNET)
+        );
+        assert_eq!(
+            TokenPricing::for_model("claude-haiku-4"),
+            Some(TokenPricing::CLAUDE_HAIKU)
+        );
+        assert_eq!(TokenPricing::for_model("unknown-model"), None);
+        // Sonnet: 1M plain input + 1M cache write + 1M cache read + 1M output.
+        let sonnet = TokenPricing::CLAUDE_SONNET;
+        assert_eq!(
+            sonnet.cost_full_usd(2_000_000, 1_000_000, 1_000_000, 1_000_000, None),
+            3.0 + 3.75 + 0.3 + 15.0
+        );
+        // Saturating arithmetic: u64::MAX token counts never panic or wrap.
+        let saturated = sonnet.cost_full_usd(u64::MAX, u64::MAX, u64::MAX, u64::MAX, None);
+        assert!(saturated.is_finite() && saturated > 0.0);
+    }
+
+    #[test]
+    fn healthy_untried_tracks_disabled_and_cooldown_state() {
+        let vault = AuthVault::new();
+        vault.register("pool", "a");
+        vault.register("pool", "b");
+        assert!(vault.has_healthy_untried("pool", &HashSet::new()));
+        assert!(vault.has_healthy_untried("pool", &HashSet::from([0usize])));
+        assert!(!vault.has_healthy_untried("pool", &HashSet::from([0usize, 1usize])));
+        let lease = vault.acquire("pool").unwrap().unwrap();
+        vault.report_status("pool", &lease, 401, None);
+        // Index 0 disabled, index 1 healthy.
+        assert!(vault.has_healthy_untried("pool", &HashSet::new()));
+        assert!(!vault.has_healthy_untried("pool", &HashSet::from([1usize])));
     }
 }

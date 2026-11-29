@@ -180,7 +180,7 @@ async fn worktree_rejects_traversal_and_uses_isolated_temp_repo() {
     for args in [vec!["init"], vec!["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "initial"]] {
         let out = tokio::process::Command::new("git").args(args).current_dir(&repo).stdin(std::process::Stdio::null()).kill_on_drop(true).output().await.unwrap(); assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
-    let worktree = commands::create_worktree(&repo, "test-task").await.unwrap(); assert!(worktree.join(".git").is_file()); assert!(worktree.starts_with(std::fs::canonicalize(temp.path()).unwrap()));
+    let worktree = commands::create_worktree(&repo, "test-task").await.unwrap(); assert!(worktree.join(".git").is_file()); assert!(worktree.starts_with(athena_protocols::paths::normalize_canonical_path(temp.path()).unwrap()));
 }
 
 struct Wave2Kernel {

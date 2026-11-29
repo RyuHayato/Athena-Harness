@@ -15,10 +15,12 @@ use chrono::Utc;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::process::Command;
+use sha2::Digest;
+use tokio::process::{Child, Command};
 use uuid::Uuid;
 
 use crate::customizations::parse_skill_frontmatter;
+use crate::paths::normalize_canonical_path;
 
 const MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -42,6 +44,10 @@ struct SkillDraft {
     validation_command: Option<String>,
     #[serde(default = "default_timeout")]
     timeout_secs: u64,
+    /// Replace an existing skill, recording the prior bundle in the rollback
+    /// ledger (`.agents/skills/.ledger.jsonl`) for safe skill evolution.
+    #[serde(default)]
+    overwrite: bool,
 }
 
 fn default_timeout() -> u64 {
@@ -97,8 +103,13 @@ pub fn validate_slug(slug: &str) -> Result<(), AthenaError> {
 }
 
 pub fn validate_secrets(content: &str) -> Result<(), AthenaError> {
+    // Matches realistic credential shapes only: `sk-`/`ant-api` keys need a
+    // substantial random tail, and a Bearer token must contain at least one
+    // digit — so prose like "Bearer authentication" is never a false positive
+    // while `sk-live-abcdefghijk`, `ant-api-abcdefghijk`, and
+    // `Authorization: Bearer token123456` are all still blocked.
     let secrets =
-        Regex::new(r"(?i)(\bsk-[a-z0-9_-]*|ant-api[a-z0-9_-]*|\bbearer\s+[a-z0-9._~+/=-]+)")
+        Regex::new(r"(?i)(\bsk-[a-z0-9_-]{8,}|ant-api[a-z0-9_-]{8,}|\bbearer\s+[a-z0-9._~+/=-]*[0-9][a-z0-9._~+/=-]*)")
             .map_err(|error| AthenaError::Config(error.to_string()))?;
     if secrets.is_match(content) {
         return Err(blocked(
@@ -128,7 +139,7 @@ fn safe_relative(path: &str) -> Result<PathBuf, AthenaError> {
 }
 
 fn skill_root(cwd: &Path) -> Result<PathBuf, AthenaError> {
-    let cwd = fs::canonicalize(cwd)?;
+    let cwd = normalize_canonical_path(cwd)?;
     let mut root = cwd.clone();
     for component in [".agents", "skills"] {
         let expected = root.join(component);
@@ -137,13 +148,75 @@ fn skill_root(cwd: &Path) -> Result<PathBuf, AthenaError> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        let canonical = fs::canonicalize(&expected)?;
+        let canonical = normalize_canonical_path(&expected)?;
         if canonical != expected || !canonical.starts_with(&cwd) || !canonical.is_dir() {
             return Err(blocked("skill root must be a real directory inside this workspace; symlink redirects are rejected"));
         }
         root = canonical;
     }
     Ok(root)
+}
+
+/// Rollback ledger file recording replaced skills: one JSON line per overwrite
+/// with the prior SHA-256 and the full prior SKILL.md content.
+fn ledger_path(root: &Path) -> PathBuf {
+    root.join(".ledger.jsonl")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha2::Sha256::digest(bytes);
+    hex::encode(digest)
+}
+
+/// Record the prior SKILL.md (and supporting files) of `destination` in the
+/// rollback ledger before replacement.
+fn record_overwrite(root: &Path, destination: &Path, slug: &str) -> Result<(), AthenaError> {
+    let previous = fs::read_to_string(destination.join("SKILL.md"))?;
+    let mut prior_files = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(destination).follow_links(false) {
+        let entry = entry.map_err(|error| blocked(error.to_string()))?;
+        if entry.file_type().is_file() {
+            if let Ok(rel) = entry.path().strip_prefix(destination) {
+                if rel != Path::new("SKILL.md") {
+                    if let Ok(content) = fs::read_to_string(entry.path()) {
+                        prior_files.insert(rel.to_string_lossy().replace('\\', "/"), content);
+                    }
+                }
+            }
+        }
+    }
+    let entry = json!({
+        "slug": slug,
+        "replaced_at": Utc::now().to_rfc3339(),
+        "previous_sha256": sha256_hex(previous.as_bytes()),
+        "previous_skill_md": previous,
+        "previous_files": prior_files,
+    });
+    use std::io::Write;
+    let mut ledger = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ledger_path(root))?;
+    writeln!(ledger, "{entry}")?;
+    Ok(())
+}
+
+async fn kill_validation_tree(child: &mut Child) {
+    #[cfg(windows)]
+    if let Some(id) = child.id() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            Command::new("taskkill")
+                .args(["/PID", &id.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000)
+                .status(),
+        )
+        .await;
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
 struct Staging {
@@ -155,7 +228,7 @@ impl Drop for Staging {
     fn drop(&mut self) {
         // Recheck containment before recursive cleanup. A validation command may
         // have replaced this directory with a link, which must never be followed.
-        if let Ok(canonical) = fs::canonicalize(&self.path) {
+        if let Ok(canonical) = normalize_canonical_path(&self.path) {
             if canonical == self.path && canonical.parent() == Some(self.root.as_path()) {
                 let _ = fs::remove_dir_all(&canonical);
             }
@@ -164,7 +237,7 @@ impl Drop for Staging {
 }
 
 fn validate_staged(path: &Path) -> Result<(String, String), AthenaError> {
-    if fs::symlink_metadata(path)?.file_type().is_symlink() || fs::canonicalize(path)? != path {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() || normalize_canonical_path(path)? != path {
         return Err(blocked("validation replaced the staging directory"));
     }
     let mut total = 0usize;
@@ -204,10 +277,11 @@ impl Tool for SynthesizeSkill {
                     "skill_md":{"type":"string","description":"Full SKILL.md with YAML name and description frontmatter"},
                     "files":{"type":"object","additionalProperties":{"type":"string"}},
                     "validation_command":{"type":"string"},
-                    "timeout_secs":{"type":"integer","minimum":1,"maximum":30}
+                    "timeout_secs":{"type":"integer","minimum":1,"maximum":30},
+                    "overwrite":{"type":"boolean","description":"Replace an existing skill after backing up the prior version to .agents/skills/.ledger.jsonl"}
                 }, "required":["slug","skill_md"], "additionalProperties":false
             }),
-            defer_loading: true,
+            defer_loading: false,
             read_only: false,
         }
     }
@@ -258,10 +332,15 @@ impl Tool for SynthesizeSkill {
         let cwd = ctx.worktree_path.as_deref().unwrap_or(&ctx.cwd);
         let root = skill_root(cwd)?;
         let destination = root.join(&draft.slug);
-        if destination.exists() || fs::symlink_metadata(&destination).is_ok() {
-            return Err(blocked(
-                "a skill with this slug already exists; choose a new slug",
-            ));
+        if let Ok(meta) = fs::symlink_metadata(&destination) {
+            if meta.file_type().is_symlink() {
+                return Err(blocked("existing skill destination is a symbolic link"));
+            }
+            if !draft.overwrite {
+                return Err(blocked(
+                    "a skill with this slug already exists; choose a new slug or set overwrite=true",
+                ));
+            }
         }
         let stage = Staging {
             path: root.join(format!(".pending-{}", Uuid::new_v4())),
@@ -281,6 +360,7 @@ impl Tool for SynthesizeSkill {
             let mut process = {
                 let mut process = Command::new("cmd");
                 process.args(["/d", "/s", "/c", command]);
+                process.creation_flags(0x08000000);
                 process
             };
             #[cfg(not(windows))]
@@ -297,10 +377,18 @@ impl Tool for SynthesizeSkill {
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()?;
-            let status =
-                tokio::time::timeout(Duration::from_secs(draft.timeout_secs), child.wait())
-                    .await
-                    .map_err(|_| blocked("skill validation command timed out"))??;
+            let status = match tokio::time::timeout(
+                Duration::from_secs(draft.timeout_secs),
+                child.wait(),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    kill_validation_tree(&mut child).await;
+                    return Err(blocked("skill validation command timed out"));
+                }
+            };
             if !status.success() {
                 return Err(blocked(format!(
                     "skill validation command failed with {status}"
@@ -309,21 +397,38 @@ impl Tool for SynthesizeSkill {
         }
         // Validate again because a validation command can modify bundle contents.
         let (name, description) = validate_staged(&stage.path)?;
-        if fs::canonicalize(&root)? != root || !root.is_dir() {
+        if normalize_canonical_path(&root)? != root || !root.is_dir() {
             return Err(blocked("skill root changed during validation"));
         }
-        if destination.exists() || fs::symlink_metadata(&destination).is_ok() {
-            return Err(blocked(
-                "another skill was registered with this slug during validation",
-            ));
+        let mut overwritten = false;
+        if let Ok(meta) = fs::symlink_metadata(&destination) {
+            if meta.file_type().is_symlink() {
+                return Err(blocked("skill destination became a symbolic link"));
+            }
+            if !draft.overwrite {
+                return Err(blocked(
+                    "another skill was registered with this slug during validation",
+                ));
+            }
+            record_overwrite(&root, &destination, &draft.slug)?;
+            let backup = root.join(format!(".replaced-{}", Uuid::new_v4()));
+            fs::rename(&destination, &backup)?;
+            if let Err(error) = fs::rename(&stage.path, &destination) {
+                let _ = fs::rename(&backup, &destination);
+                return Err(error.into());
+            }
+            let _ = fs::remove_dir_all(&backup);
+            overwritten = true;
+        } else {
+            fs::rename(&stage.path, &destination)?;
         }
-        fs::rename(&stage.path, &destination)?;
         Ok(ToolOutput {
             output: format!("Registered verified skill {name}: {description}"),
             is_error: false,
             metadata: BTreeMap::from([
                 ("skill_md_path".into(), json!(destination.join("SKILL.md"))),
                 ("verified".into(), json!(true)),
+                ("overwritten".into(), json!(overwritten)),
             ]),
         })
     }

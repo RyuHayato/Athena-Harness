@@ -14,6 +14,7 @@ pub fn render_changes(
     if max_bytes == 0 {
         return Ok(String::new());
     }
+    let root = crate::paths::strip_verbatim(root);
     let mut output = String::new();
     for (path, after) in changes {
         let before = match std::fs::read_to_string(path) {
@@ -22,7 +23,7 @@ pub fn render_changes(
             Err(error) => return Err(error.into()),
         };
         let label = path
-            .strip_prefix(root)
+            .strip_prefix(&root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");

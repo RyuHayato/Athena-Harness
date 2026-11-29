@@ -50,6 +50,19 @@ pub fn parse_concurrency(value: &Value) -> usize {
         .and_then(Value::as_u64).unwrap_or(4).clamp(1, 64) as usize
 }
 
+/// Compute a wall-clock timeout budget for a benchmark suite from the individual
+/// task `timeout_secs` budgets, trial count `k`, and concurrency limit.
+pub fn benchmark_timeout(tasks: &[EvalTaskSpec], k: usize, max_concurrency: usize) -> std::time::Duration {
+    let conc = max_concurrency.max(1) as u64;
+    let total_trial_secs: u64 = tasks
+        .iter()
+        .map(|task| task.timeout_secs.max(1).saturating_mul(k.max(1) as u64))
+        .fold(0u64, u64::saturating_add);
+    let max_single = tasks.iter().map(|t| t.timeout_secs.max(1)).max().unwrap_or(DEFAULT_TASK_TIMEOUT_SECS);
+    let parallel_secs = total_trial_secs.div_ceil(conc).max(max_single);
+    std::time::Duration::from_secs(parallel_secs.saturating_add(60).max(DEFAULT_TASK_TIMEOUT_SECS))
+}
+
 fn truncate(value: &str, width: usize) -> String {
     if value.chars().count() <= width { value.to_owned() } else { value.chars().take(width - 2).collect::<String>() + ".." }
 }

@@ -150,7 +150,7 @@ fn shell_classifier_approves_destructive_mutations_and_sanitizes_prefixes() {
         .unwrap()
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || " _-.\\/:".contains(ch)));
-    assert!(shell::classify_command("echo $(whoami)").0 == false);
+    assert!(!shell::classify_command("echo $(whoami)").0);
 }
 #[tokio::test]
 async fn shell_command_substitution_requires_approval_with_clean_prefix_candidate() {
@@ -252,6 +252,8 @@ async fn worktree_tools_expose_valid_schemas_and_execute_operations() {
         "worktree_list",
         "worktree_diff",
         "worktree_prune",
+        "worktree_apply",
+        "worktree_remove",
     ] {
         let schema = get(name).schema();
         assert_eq!(schema.input_schema["type"], "object");
@@ -261,7 +263,10 @@ async fn worktree_tools_expose_valid_schemas_and_execute_operations() {
         json!(["path", "branch"])
     );
     assert!(get("worktree_create")
-        .execute(json!({"path":"workers/agent1","branch":"agent/one"}), &ctx)
+        .execute(
+            json!({"path":".athena-worktrees/agent1","branch":"agent/one"}),
+            &ctx
+        )
         .await
         .unwrap()
         .output
@@ -282,6 +287,38 @@ async fn worktree_tools_expose_valid_schemas_and_execute_operations() {
         .execute(json!({"base":"--output=bad","head":"HEAD"}), &ctx)
         .await
         .is_err());
+    let worktree = root.join(".athena-worktrees/agent1");
+    std::fs::write(worktree.join("branch.txt"), "from branch\n").unwrap();
+    for args in [vec!["add", "branch.txt"], vec!["commit", "-m", "branch"]] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&worktree)
+            .stdin(std::process::Stdio::null())
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(worktree.join("loose.txt"), "untracked\n").unwrap();
+    get("worktree_apply")
+        .execute(json!({"path":".athena-worktrees/agent1"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("branch.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "from branch\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("loose.txt")).unwrap(),
+        "untracked\n"
+    );
+    std::fs::remove_file(worktree.join("loose.txt")).unwrap();
+    get("worktree_remove")
+        .execute(json!({"path":".athena-worktrees/agent1"}), &ctx)
+        .await
+        .unwrap();
+    assert!(!worktree.exists());
     get("worktree_prune")
         .execute(json!({}), &ctx)
         .await
@@ -493,4 +530,162 @@ async fn diagnostics_provider_and_tool_handle_an_unrecognized_workspace() {
         .execute(json!({"changed_paths":[42]}), &ctx(dir.path()))
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn todo_tools_are_session_scoped_and_enforce_single_active_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let toolset = AthenaToolset::new();
+    let tools = toolset.tools_for_strategy(EditStrategy::Hashline);
+    let get = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.schema().name == name)
+            .unwrap()
+            .clone()
+    };
+    assert!(get("todo_write").schema().read_only);
+    let write = get("todo_write");
+    let read = get("todo_read");
+    let context = ctx(dir.path());
+    let checklist = json!({"todos":[
+        {"id":"one","content":"Inspect the change","status":"completed"},
+        {"id":"two","content":"Run checks","status":"in_progress"}
+    ]});
+    let written = write.execute(checklist, &context).await.unwrap();
+    assert!(written.output.contains("Inspect the change"));
+    assert_eq!(written.metadata["todos"].as_array().unwrap().len(), 2);
+    assert!(read
+        .execute(json!({}), &context)
+        .await
+        .unwrap()
+        .output
+        .contains("Run checks"));
+    let mut another_session = context.clone();
+    another_session.session_id = "other".into();
+    assert_eq!(
+        read.execute(json!({}), &another_session)
+            .await
+            .unwrap()
+            .metadata["todos"],
+        json!([])
+    );
+    let invalid = json!({"todos":[
+        {"id":"a","content":"A","status":"in_progress"},
+        {"id":"b","content":"B","status":"in_progress"}
+    ]});
+    assert!(write.execute(invalid, &context).await.is_err());
+}
+
+#[tokio::test]
+async fn background_shell_tools_start_read_and_kill_a_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = AthenaToolset::new().tools_for_strategy(EditStrategy::Hashline);
+    let get = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.schema().name == name)
+            .unwrap()
+            .clone()
+    };
+    let shell = get("shell");
+    let shell_output = get("shell_output");
+    let shell_kill = get("shell_kill");
+    assert!(shell_output.schema().read_only);
+    assert!(!shell_kill.schema().read_only);
+    let command = if cfg!(windows) {
+        "Write-Output tool-background; Start-Sleep -Seconds 5"
+    } else {
+        "echo tool-background; sleep 5"
+    };
+    let started = shell
+        .execute(
+            json!({"command":command,"background":true}),
+            &ctx(dir.path()),
+        )
+        .await
+        .unwrap();
+    let task: serde_json::Value = serde_json::from_str(&started.output).unwrap();
+    let task_id = task["task_id"].as_str().unwrap();
+    assert_eq!(task["status"], "running");
+    let mut observed = serde_json::Value::Null;
+    for _ in 0..40 {
+        observed = serde_json::from_str(
+            &shell_output
+                .execute(json!({"task_id":task_id}), &ctx(dir.path()))
+                .await
+                .unwrap()
+                .output,
+        )
+        .unwrap();
+        if observed["stdout"]
+            .as_str()
+            .is_some_and(|text| text.contains("tool-background"))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(observed["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("tool-background"));
+    let stopped = shell_kill
+        .execute(json!({"task_id":task_id}), &ctx(dir.path()))
+        .await
+        .unwrap();
+    let stopped: serde_json::Value = serde_json::from_str(&stopped.output).unwrap();
+    assert_eq!(stopped["status"], "killed");
+}
+
+#[tokio::test]
+async fn restricted_write_rejects_dangling_symlink_escape() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.path().join("missing"),
+        workspace.path().join("escape"),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(
+        outside.path().join("missing"),
+        workspace.path().join("escape"),
+    )
+    .is_err()
+    {
+        return; // Symlink creation can be disabled by host policy.
+    }
+    let tool = AthenaToolset::new()
+        .tools_for_strategy(EditStrategy::Hashline)
+        .into_iter()
+        .find(|tool| tool.schema().name == "write_file")
+        .unwrap();
+    assert!(tool
+        .execute(
+            json!({"path":"escape","content":"must not write"}),
+            &ctx(workspace.path())
+        )
+        .await
+        .is_err());
+    assert!(!outside.path().join("missing").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_verbatim_unc_and_drive_relative_paths_are_normalized_safely() {
+    let unc = paths::strip_verbatim(Path::new(r"\\?\UNC\server\share\file.txt"));
+    assert_eq!(unc.to_string_lossy(), r"\\server\share\file.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("inside.txt");
+    std::fs::write(&target, "ok").unwrap();
+    let absolute = target.to_string_lossy();
+    let resolved = paths::resolve(dir.path(), &absolute, true, true, false).unwrap();
+    assert_eq!(
+        resolved,
+        paths::strip_verbatim(&target.canonicalize().unwrap())
+    );
+    assert!(paths::resolve(dir.path(), r"C:relative.txt", false, false, false).is_err());
+    assert!(paths::resolve(dir.path(), r"C:relative.txt", true, false, false).is_err());
 }

@@ -556,7 +556,7 @@ async fn persistent_memory_digest_and_tools_join_existing_rules_once_per_session
             .join("\n");
         assert!(rules.contains("existing workspace rules"));
         assert!(rules.contains("persistent architecture memory"));
-        assert!(rules.contains("local workspace memory"));
+        assert!(!rules.contains("local workspace memory"));
         assert_eq!(rules.matches("persistent architecture memory").count(), 1);
     }
     assert_eq!(
@@ -656,8 +656,8 @@ async fn every_file_edit_injects_error_diagnostics_into_the_next_model_request()
         assert!(content.contains("src/lib.rs:12:4"));
         assert!(content.contains("E0308"));
         assert!(!content.contains("warning should be omitted"));
-        assert!(is_error);
-        assert!(events.iter().any(|event| matches!(event, HarnessEvent::ToolCompleted { tool_name, is_error: true, .. } if tool_name == name)));
+        assert!(!is_error);
+        assert!(events.iter().any(|event| matches!(event, HarnessEvent::ToolCompleted { tool_name, is_error: false, .. } if tool_name == name)));
     }
 }
 

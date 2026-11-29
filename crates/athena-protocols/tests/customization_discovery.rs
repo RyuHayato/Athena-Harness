@@ -83,7 +83,7 @@ fn hierarchical_rules_are_ordered_and_canonical_paths_are_deduplicated() {
     assert!(text.find("root-agent-marker").unwrap() < text.find("global-marker").unwrap());
     assert_eq!(
         plugin_roots_with_global(&nested, None).unwrap(),
-        vec![fs::canonicalize(root).unwrap()]
+        vec![athena_protocols::paths::normalize_canonical_path(&root).unwrap()]
     );
 }
 

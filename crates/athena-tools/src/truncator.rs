@@ -32,6 +32,48 @@ pub fn smart_truncate(text: &str, max_bytes: usize) -> String {
     let content_budget = max_bytes.saturating_sub(notice_reserve);
     let head_budget = content_budget * 35 / 100;
     let tail_budget = content_budget * 35 / 100;
+    if content_budget > 0 && text.split('\n').count() == 1 {
+        let head_end = char_boundary_at_or_before(text, head_budget);
+        let tail_start = char_boundary_at_or_after(text, text.len().saturating_sub(tail_budget));
+        let kept = head_end + text.len().saturating_sub(tail_start);
+        if kept > 0 {
+            let notice = format!("\n[... omitted {} bytes ...]\n", text.len() - kept);
+            let mut out = String::with_capacity(kept + notice.len());
+            out.push_str(&text[..head_end]);
+            out.push_str(&notice);
+            out.push_str(&text[tail_start..]);
+            if out.len() <= max_bytes {
+                return out;
+            }
+        }
+        if content_budget > 0 {
+            let first_end = text.chars().next().map_or(0, char::len_utf8);
+            let last_start = text
+                .char_indices()
+                .next_back()
+                .map_or(text.len(), |(index, _)| index);
+            let (head_end, tail_start) = if first_end + text.len() - last_start <= content_budget {
+                (first_end, last_start)
+            } else if first_end <= content_budget {
+                (first_end, text.len())
+            } else if text.len() - last_start <= content_budget {
+                (0, last_start)
+            } else {
+                (0, text.len())
+            };
+            let kept = head_end + text.len() - tail_start;
+            if kept > 0 {
+                let notice = format!("\n[... omitted {} bytes ...]\n", text.len() - kept);
+                let mut out = String::with_capacity(kept + notice.len());
+                out.push_str(&text[..head_end]);
+                out.push_str(&notice);
+                out.push_str(&text[tail_start..]);
+                if out.len() <= max_bytes {
+                    return out;
+                }
+            }
+        }
+    }
     let error_budget = content_budget.saturating_sub(head_budget + tail_budget);
     let mut selected = vec![false; lines.len()];
     let mut head = String::new();
@@ -100,4 +142,36 @@ pub fn smart_truncate(text: &str, max_bytes: usize) -> String {
         return text[..safe_end].to_owned();
     }
     out
+}
+
+fn char_boundary_at_or_before(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn char_boundary_at_or_after(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_oversized_single_utf8_line_from_both_ends() {
+        let text = format!("{}{}", "é".repeat(200), "🙂".repeat(200));
+        let truncated = smart_truncate(&text, 96);
+        assert!(truncated.len() <= 96);
+        assert!(truncated.is_char_boundary(truncated.len()));
+        assert!(truncated.contains("omitted"));
+        assert!(truncated.starts_with("é"));
+        assert!(truncated.ends_with("🙂"));
+    }
 }

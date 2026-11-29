@@ -31,14 +31,7 @@ fn error(message: impl Into<String>) -> AthenaError {
 }
 
 fn strip_verbatim(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(plain) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(plain)
-    } else {
-        path.to_path_buf()
-    }
+    crate::paths::strip_verbatim(path)
 }
 
 /// Parse one Cargo JSON message, retaining only compiler diagnostics.
@@ -153,13 +146,68 @@ fn process_group(command: &mut Command) {
     let _ = command;
 }
 
-async fn terminate(child: &mut Child, pid: Option<u32>) {
+struct ProcessTreeGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl ProcessTreeGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let pid = self.pid;
+                handle.spawn(async move {
+                    if let Some(pid) = pid {
+                        #[cfg(windows)]
+                        let mut command = {
+                            let mut command = Command::new("taskkill");
+                            command.creation_flags(0x0800_0000);
+                            command.args(["/T", "/F", "/PID", &pid.to_string()]);
+                            command
+                        };
+                        #[cfg(unix)]
+                        let mut command = {
+                            let mut command = Command::new("kill");
+                            command.args(["-KILL", "--", &format!("-{pid}")]);
+                            command
+                        };
+                        #[cfg(any(windows, unix))]
+                        {
+                            let _ = timeout(
+                                DRAIN_DEADLINE,
+                                command
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status(),
+                            )
+                            .await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn terminate(child: &mut Child, pid: Option<u32>) -> bool {
     // Bound process-tree cleanup as well as the direct child wait. Descendants
     // occasionally inherit stdout and otherwise keep a finished command open.
     if let Some(pid) = pid {
         #[cfg(windows)]
         let mut command = {
             let mut command = Command::new("taskkill");
+            command.creation_flags(0x0800_0000);
             command.args(["/T", "/F", "/PID", &pid.to_string()]);
             command
         };
@@ -182,7 +230,9 @@ async fn terminate(child: &mut Child, pid: Option<u32>) {
         let _ = pid;
     }
     let _ = child.start_kill();
-    let _ = timeout(DRAIN_DEADLINE, child.wait()).await;
+    timeout(DRAIN_DEADLINE, child.wait())
+        .await
+        .is_ok_and(|result| result.is_ok())
 }
 
 async fn run_compiler(
@@ -243,14 +293,21 @@ async fn run_compiler_with_deadline(
         Err(err) => return Err(err.into()),
     };
     let pid = child.id();
+    let mut process_guard = ProcessTreeGuard::new(pid);
     let stdout = child.stdout.take().ok_or_else(|| error("missing stdout"))?;
     let stderr = child.stderr.take().ok_or_else(|| error("missing stderr"))?;
     let mut out_task = tokio::spawn(read_capped(stdout));
     let mut err_task = tokio::spawn(read_capped(stderr));
     let status = match timeout(deadline, child.wait()).await {
-        Ok(result) => result?,
+        Ok(result) => {
+            let status = result?;
+            process_guard.disarm();
+            status
+        }
         Err(_) => {
-            terminate(&mut child, pid).await;
+            if terminate(&mut child, pid).await {
+                process_guard.disarm();
+            }
             out_task.abort();
             err_task.abort();
             return Err(error(format!(
@@ -266,7 +323,6 @@ async fn run_compiler_with_deadline(
     let (stdout, stderr) = match drained {
         Ok((stdout, stderr)) => (stdout, stderr),
         Err(_) => {
-            terminate(&mut child, pid).await;
             out_task.abort();
             err_task.abort();
             return Err(error(format!("{program} output pipe drain timed out")));
@@ -380,7 +436,7 @@ async fn python_diagnostics(
     // The py_compile CLI exits on its first bad file. Check each path, keeping
     // concurrency bounded and sharing one wall-clock budget across the batch.
     let end = tokio::time::Instant::now() + DEADLINE;
-    let results = stream::iter(files.to_vec().into_iter().map(|file: PathBuf| async move {
+    let results = stream::iter(files.iter().cloned().map(|file: PathBuf| async move {
         let args = vec![
             "-m".into(),
             "py_compile".into(),
@@ -668,6 +724,7 @@ pub async fn collect_lsp_diagnostics(
         Err(err) => return Err(err.into()),
     };
     let pid = child.id();
+    let mut process_guard = ProcessTreeGuard::new(pid);
     let mut input = child
         .stdin
         .take()
@@ -704,7 +761,9 @@ pub async fn collect_lsp_diagnostics(
     }).await;
     drop(input);
     drop(output);
-    terminate(&mut child, pid).await;
+    if terminate(&mut child, pid).await {
+        process_guard.disarm();
+    }
     result.map_err(|_| error("LSP diagnostics timed out after 15 seconds"))?
 }
 

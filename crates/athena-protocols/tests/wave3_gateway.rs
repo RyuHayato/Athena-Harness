@@ -234,14 +234,15 @@ async fn bench_route_runs_kernel_eval_suite_and_validates_payload() {
     assert_eq!(report["k"], 2);
     assert_eq!(report["cases"].as_array().unwrap().len(), 1);
     assert_eq!(report["mean_pass_at_1"], 0.5);
-    let evals = kernel.evals.lock().unwrap();
-    assert_eq!(evals.len(), 1);
-    assert_eq!(evals[0].1, 2);
-    assert_eq!(evals[0].2, 3);
-    assert_eq!(evals[0].0.len(), 2);
-    assert_eq!(evals[0].0[0].id, "t1");
-    assert_eq!(evals[0].0[0].timeout_secs, 300, "suite parser must default timeout_secs");
-    drop(evals);
+    {
+        let evals = kernel.evals.lock().unwrap();
+        assert_eq!(evals.len(), 1);
+        assert_eq!(evals[0].1, 2);
+        assert_eq!(evals[0].2, 3);
+        assert_eq!(evals[0].0.len(), 2);
+        assert_eq!(evals[0].0[0].id, "t1");
+        assert_eq!(evals[0].0[0].timeout_secs, 300, "suite parser must default timeout_secs");
+    }
     for (payload, why) in [
         (json!({"tasks":[]}), "empty suite"),
         (json!({}), "missing tasks"),

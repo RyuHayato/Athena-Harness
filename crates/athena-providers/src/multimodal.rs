@@ -251,7 +251,7 @@ mod tests {
             "data:image/;base64,AAAA".to_owned(),
             "data:image/png;base64,".to_owned(),
             format!("<attachment media_type=\"application/pdf\" data=\"{PNG}\"/>"),
-            format!("<attachment media_type=\"image/png\" data=\"\"></attachment>"),
+            "<attachment media_type=\"image/png\" data=\"\"></attachment>".to_owned(),
             "<attachment media_type=\"image/png\">no data attr</attachment>".to_owned(),
             format!("<attachment media_type=\"image/png\" data=\"{PNG}\" unclosed"),
         ] {

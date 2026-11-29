@@ -15,6 +15,122 @@ use serde::{Deserialize, Serialize};
 /// a claim about image-resolution or provider-specific multimodal tokenization.
 pub const ASSET_MARKER_OVERHEAD_TOKENS: usize = 256;
 
+/// Realistic vision budget for one embedded image payload. Providers bill a
+/// base64 screenshot as a fixed-size vision block, never as raw ASCII, so a
+/// 1 MiB screenshot must not masquerade as ~250,000 input tokens.
+pub const VISION_IMAGE_TOKENS: usize = 1_600;
+
+/// A contiguous base64 run at or above this length is an embedded image
+/// payload rather than prose.
+const DATA_URI_PREFIX: &str = "data:image/";
+const ATTACHMENT_TAG: &str = "<attachment";
+
+fn is_base64_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+}
+
+/// Locate the next recognized image anchor: an inline `data:image/` URI or an
+/// `<attachment` tag. Returns the offset and whether it is the data URI form.
+fn find_next_anchor(text: &str) -> Option<(usize, bool)> {
+    let data = text.find(DATA_URI_PREFIX).map(|at| (at, true));
+    let attach = text.find(ATTACHMENT_TAG).map(|at| (at, false));
+    match (data, attach) {
+        (Some(data), Some(attach)) => Some(if data.0 <= attach.0 { data } else { attach }),
+        (found, None) => found,
+        (None, found) => found,
+    }
+}
+
+/// `(run_offset, run_length)` of the base64 payload following
+/// `data:image/<subtype>;base64,` inside `rest`.
+fn data_uri_payload_span(rest: &str) -> Option<(usize, usize)> {
+    let bytes = rest.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len()
+        && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'.' | b'+' | b'-'))
+    {
+        index += 1;
+    }
+    if index == 0 {
+        return None;
+    }
+    let after = rest[index..].strip_prefix(";base64,")?;
+    let run = after
+        .bytes()
+        .take_while(|byte| is_base64_byte(*byte))
+        .count();
+    (run > 0).then_some((index + ";base64,".len(), run))
+}
+
+/// Span of the base64 payload inside the `data` attribute of an
+/// `<attachment ...>` tag. Handles both raw and JSON-escaped quotes so
+/// serialized blocks are recognized identically.
+fn attachment_payload_span(tag_text: &str) -> Option<(usize, usize)> {
+    let close = tag_text.find('>')?;
+    let attributes = &tag_text[..close];
+    for quote in [r#"""#, r#"\""#] {
+        let pattern = format!("data={quote}");
+        if let Some(rel) = attributes.find(&pattern) {
+            let value_start = rel + pattern.len();
+            if let Some(end_rel) = attributes[value_start..].find(quote) {
+                let run = attributes[value_start..value_start + end_rel]
+                    .bytes()
+                    .take_while(|byte| is_base64_byte(*byte))
+                    .count();
+                if run > 0 {
+                    return Some((value_start, value_start + run));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Byte ranges of every embedded image payload in `text`.
+fn image_payload_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    while let Some((offset, is_data_uri)) = find_next_anchor(&text[cursor..]) {
+        let at = cursor + offset;
+        if is_data_uri {
+            match data_uri_payload_span(&text[at + DATA_URI_PREFIX.len()..]) {
+                Some((run_offset, run_len)) => {
+                    let start = at + DATA_URI_PREFIX.len() + run_offset;
+                    spans.push((start, start + run_len));
+                    cursor = start + run_len;
+                }
+                None => cursor = at + DATA_URI_PREFIX.len(),
+            }
+        } else {
+            match attachment_payload_span(&text[at..]) {
+                Some((start, end)) => {
+                    spans.push((at + start, at + end));
+                    cursor = at + end;
+                }
+                None => cursor = at + ATTACHMENT_TAG.len(),
+            }
+        }
+    }
+    spans
+}
+
+/// Split out embedded image payloads, returning `(image_count, residual_text)`
+/// so the remainder can be estimated as ordinary text.
+fn extract_vision_payloads(text: &str) -> (usize, String) {
+    let spans = image_payload_spans(text);
+    if spans.is_empty() {
+        return (0, text.to_owned());
+    }
+    let mut residual = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    for (start, end) in &spans {
+        residual.push_str(&text[copied..*start]);
+        copied = *end;
+    }
+    residual.push_str(&text[copied..]);
+    (spans.len(), residual)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BudgetPolicy {
     /// Override the target's output-token reserve; absent uses its configured cap.
@@ -49,9 +165,13 @@ pub struct TurnBudget {
 }
 
 pub fn estimate_text_tokens(text: &str) -> usize {
-    let mut tokens = 0usize;
+    // Embedded image payloads count as a realistic vision budget; the
+    // surrounding prose (data-URI prefixes, attachment tags) still earns the
+    // ordinary marker overhead on the residual text.
+    let (images, residual) = extract_vision_payloads(text);
+    let mut tokens = images.saturating_mul(VISION_IMAGE_TOKENS);
     let mut ascii_word = 0usize;
-    for ch in text.chars() {
+    for ch in residual.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             ascii_word = ascii_word.saturating_add(1);
             continue;
@@ -70,7 +190,7 @@ pub fn estimate_text_tokens(text: &str) -> usize {
     }
     tokens
         .saturating_add(ascii_word.saturating_add(3) / 4)
-        .saturating_add(asset_marker_overhead(text))
+        .saturating_add(asset_marker_overhead(&residual))
 }
 
 fn asset_marker_overhead(text: &str) -> usize {

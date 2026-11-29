@@ -5,9 +5,17 @@
 //! are backed by [`HarnessKernel`] sessions, so a remote A2A agent observes the same
 //! streaming lifecycle a local prompt would.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::{Duration, Instant}};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
-use athena_contract::{AthenaError, HarnessEvent, HarnessKernel, ModelTarget, StreamDelta, TaskPhase};
+use athena_contract::{AthenaError, ApprovalDecision, HarnessEvent, HarnessKernel, StreamDelta, TaskPhase};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -15,10 +23,14 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
+use crate::paths::resolve_model_target;
+
 const TASK_TIMEOUT: Duration = Duration::from_secs(300);
 const CANCEL_SETTLE: Duration = Duration::from_secs(5);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Upper bound on retained tasks; the oldest terminal records are evicted first.
+const MAX_TASKS: usize = 1024;
 
 pub const A2A_TASK_NOT_FOUND: i64 = -32001;
 pub const A2A_TASK_NOT_CANCELABLE: i64 = -32002;
@@ -203,11 +215,18 @@ fn status(state: A2aTaskState, message: Option<A2aMessage>) -> A2aTaskStatus {
 struct TaskRecord {
     task: Mutex<A2aTask>,
     interrupt: Notify,
+    /// Set once the background driver has fully exited, so `tasks/cancel` never
+    /// reports a settled state while the driver is still mutating the record.
+    driver_done: AtomicBool,
 }
 
 impl TaskRecord {
     fn new(task: A2aTask) -> Arc<Self> {
-        Arc::new(Self { task: Mutex::new(task), interrupt: Notify::new() })
+        Arc::new(Self {
+            task: Mutex::new(task),
+            interrupt: Notify::new(),
+            driver_done: AtomicBool::new(false),
+        })
     }
 
     async fn snapshot(&self) -> A2aTask { self.task.lock().await.clone() }
@@ -220,11 +239,17 @@ impl TaskRecord {
     }
 }
 
+#[derive(Clone)]
+struct TaskEntry {
+    record: Arc<TaskRecord>,
+    created: Instant,
+}
+
 /// Coordinates A2A task delegation over shared [`HarnessKernel`] sessions.
 #[derive(Clone)]
 pub struct A2aHub {
     kernel: Arc<dyn HarnessKernel>,
-    tasks: Arc<Mutex<HashMap<String, Arc<TaskRecord>>>>,
+    tasks: Arc<Mutex<HashMap<String, TaskEntry>>>,
 }
 
 impl A2aHub {
@@ -259,10 +284,12 @@ impl A2aHub {
     }
 
     async fn task_record(&self, id: &str) -> Option<Arc<TaskRecord>> {
-        self.tasks.lock().await.get(id).cloned()
+        self.tasks.lock().await.get(id).map(|entry| entry.record.clone())
     }
 
     async fn create_record(&self, id: String) -> Arc<TaskRecord> {
+        let mut tasks = self.tasks.lock().await;
+        evict_old_tasks(&mut tasks);
         let record = TaskRecord::new(A2aTask {
             id: id.clone(),
             session_id: None,
@@ -270,7 +297,7 @@ impl A2aHub {
             artifacts: Vec::new(),
             history: Vec::new(),
         });
-        self.tasks.lock().await.insert(id, record.clone());
+        tasks.insert(id, TaskEntry { record: record.clone(), created: Instant::now() });
         record
     }
 
@@ -285,13 +312,15 @@ impl A2aHub {
         let record = match explicit_id {
             Some(id) => match self.task_record(id).await {
                 Some(record) => {
+                    let done = record.driver_done.load(Ordering::SeqCst);
                     {
                         let mut task = record.task.lock().await;
-                        if !task.status.state.is_terminal() {
+                        if !done && !task.status.state.is_terminal() {
                             return Err((A2A_TASK_NOT_RESUMABLE, format!("task {id} is still in progress; cancel it or wait for a terminal state")));
                         }
                         task.status = status(A2aTaskState::Submitted, None);
                     }
+                    record.driver_done.store(false, Ordering::SeqCst);
                     record
                 }
                 None => self.create_record(id.to_owned()).await,
@@ -302,7 +331,11 @@ impl A2aHub {
         };
         record.task.lock().await.history.push(message);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        self.spawn_driver(record.clone(), prompt, cwd);
+        let model = params.get("model")
+            .or_else(|| params.pointer("/metadata/model"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.spawn_driver(record.clone(), prompt, cwd, model);
         serde_json::to_value(record.snapshot().await).map_err(|error| (INTERNAL_ERROR, error.to_string()))
     }
 
@@ -327,29 +360,54 @@ impl A2aHub {
             task.status = status(A2aTaskState::Canceled, Some(agent_message("task canceled via tasks/cancel")));
         }
         record.interrupt.notify_one();
-        wait_terminal(&record, CANCEL_SETTLE).await;
+        // Wait until the driver observed the cancellation (or its budget lapses)
+        // so the returned snapshot can never race ahead of a still-running task.
+        wait_driver_done(&record, CANCEL_SETTLE).await;
         serde_json::to_value(record.snapshot().await).map_err(|error| (INTERNAL_ERROR, error.to_string()))
     }
 
-    fn spawn_driver(&self, record: Arc<TaskRecord>, prompt: String, cwd: PathBuf) {
+    fn spawn_driver(&self, record: Arc<TaskRecord>, prompt: String, cwd: PathBuf, model: Option<String>) {
         let kernel = self.kernel.clone();
         tokio::spawn(async move {
-            let outcome = tokio::time::timeout(TASK_TIMEOUT, drive_task(kernel, &record, prompt, cwd)).await;
+            let outcome = tokio::time::timeout(TASK_TIMEOUT, drive_task(kernel, &record, prompt, cwd, model)).await;
             match outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => record.fail(error.to_string()).await,
                 Err(_) => record.fail("task timed out after 300 seconds".into()).await,
             }
+            record.driver_done.store(true, Ordering::SeqCst);
         });
     }
 }
 
-async fn wait_terminal(record: &TaskRecord, budget: Duration) {
+async fn wait_driver_done(record: &TaskRecord, budget: Duration) {
     let deadline = Instant::now() + budget;
-    loop {
-        if record.task.lock().await.status.state.is_terminal() { return; }
+    while !record.driver_done.load(Ordering::SeqCst) {
         if Instant::now() >= deadline { return; }
         tokio::time::sleep(CANCEL_POLL).await;
+    }
+}
+
+/// Evict the oldest terminal task records once the map outgrows [`MAX_TASKS`].
+fn evict_old_tasks(tasks: &mut HashMap<String, TaskEntry>) {
+    if tasks.len() <= MAX_TASKS {
+        return;
+    }
+    let mut terminal: Vec<(String, Instant)> = tasks
+        .iter()
+        .filter(|(_, entry)| {
+            // A blocking read would deadlock under the map lock; approximate
+            // terminality with the driver_done flag, which is set on exit.
+            entry.record.driver_done.load(Ordering::SeqCst)
+        })
+        .map(|(id, entry)| (id.clone(), entry.created))
+        .collect();
+    terminal.sort_by_key(|(_, created)| *created);
+    for (id, _) in terminal {
+        if tasks.len() <= MAX_TASKS {
+            break;
+        }
+        tasks.remove(&id);
     }
 }
 
@@ -358,20 +416,23 @@ async fn drive_task(
     record: &TaskRecord,
     prompt: String,
     cwd: PathBuf,
+    model: Option<String>,
 ) -> Result<(), AthenaError> {
     let session = {
         let existing = record.task.lock().await.session_id.clone();
         match existing {
             Some(id) => kernel.resume_session(&id).await?,
-            None => kernel.create_session(cwd, ModelTarget::gpt_6_1_sol_default()).await?,
+            None => kernel.create_session(cwd, resolve_model_target(model.as_deref())).await?,
         }
     };
     {
         let mut task = record.task.lock().await;
-        if !task.status.state.is_terminal() {
-            task.session_id = Some(session.session_id().to_owned());
-            task.status = status(A2aTaskState::Working, None);
+        if task.status.state.is_terminal() {
+            // Canceled before the driver even started; do not submit a prompt.
+            return Ok(());
         }
+        task.session_id = Some(session.session_id().to_owned());
+        task.status = status(A2aTaskState::Working, None);
     }
     let mut events = session.submit_prompt(prompt, TaskPhase::Implement).await?;
     let mut answer = String::new();
@@ -386,11 +447,18 @@ async fn drive_task(
                     answer.push_str(&delta);
                 }
                 Some(Ok(HarnessEvent::ApprovalQueued { request, .. })) => {
-                    let mut task = record.task.lock().await;
-                    if !task.status.state.is_terminal() {
-                        task.status = status(A2aTaskState::InputRequired,
-                            Some(agent_message(format!("approval required: {}", request.summary))));
+                    {
+                        let mut task = record.task.lock().await;
+                        if !task.status.state.is_terminal() {
+                            task.status = status(A2aTaskState::InputRequired,
+                                Some(agent_message(format!("approval required: {}", request.summary))));
+                        }
                     }
+                    // A2A tasks are unattended: deny queued tool approvals so the
+                    // session stream always advances instead of hanging 300 seconds.
+                    session.resolve_approval(&request.id, ApprovalDecision::Deny {
+                        feedback: Some("A2A tasks are unattended; tool approval was denied".into()),
+                    }).await?;
                 }
                 Some(Ok(_)) => {}
                 Some(Err(error)) => return Err(error),

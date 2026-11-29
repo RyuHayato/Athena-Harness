@@ -1,6 +1,7 @@
 //! Command dispatch and native Antigravity bundle validation.
 use std::{path::{Path, PathBuf}, sync::Arc};
 use athena_contract::{HarnessKernel, MemoryCategory, MemoryEntry, MemoryQuery, SubagentSpec, TrajectoryFormat};
+use athena_protocols::paths::normalize_canonical_path;
 use clap::Subcommand;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -85,7 +86,21 @@ impl From<ExportFormat> for TrajectoryFormat {
     fn from(value: ExportFormat) -> Self { match value { ExportFormat::AtroposJsonl => TrajectoryFormat::AtroposJsonl, ExportFormat::OpenhandsJsonl => TrajectoryFormat::OpenhandsJsonl, ExportFormat::Markdown => TrajectoryFormat::Markdown } }
 }
 #[derive(Debug, Subcommand)]
-pub enum CronCommand { List, Add { #[arg(long)] name: String, #[arg(long)] schedule: String, #[arg(long)] prompt: String, #[arg(long, default_value = ".")] cwd: PathBuf, #[arg(long)] model: Option<String>, #[arg(long)] notify_channel: Option<String> }, Remove { id: String }, RunDue }
+pub enum CronCommand {
+    List,
+    Add {
+        #[arg(long)] name: String,
+        #[arg(long)] schedule: String,
+        #[arg(long)] prompt: String,
+        #[arg(long, default_value = ".")] cwd: PathBuf,
+        #[arg(long)] model: Option<String>,
+        #[arg(long)] notify_channel: Option<String>,
+    },
+    Remove { id: String },
+    RunDue,
+    /// Run a continuous background cron scheduler polling every `poll_secs` seconds.
+    Serve { #[arg(long, default_value_t = 30)] poll_secs: u64 },
+}
 #[derive(Debug, Subcommand)]
 pub enum PluginCommand {
     Validate { path: PathBuf },
@@ -134,8 +149,12 @@ pub async fn run(command: Command, kernel: Arc<dyn HarnessKernel>, cwd: &Path, f
         }
         Command::Gateway { command: GatewayCommand::Serve { bind, token_env } } => {
             let address: std::net::SocketAddr = bind.parse()?;
+            let token = std::env::var(&token_env).ok().filter(|value| !value.trim().is_empty());
+            anyhow::ensure!(
+                address.ip().is_loopback() || token.is_some(),
+                "refusing to bind gateway on non-loopback address {address} without a nonempty bearer token in {token_env}"
+            );
             let listener = tokio::net::TcpListener::bind(address).await?;
-            let token = std::env::var(&token_env).ok();
             athena_protocols::gateway::GatewayServer::new(kernel, token).serve(listener).await?;
         }
         Command::Cron { command } => run_cron(command, kernel, cwd, format).await?,
@@ -162,8 +181,26 @@ pub async fn run(command: Command, kernel: Arc<dyn HarnessKernel>, cwd: &Path, f
     Ok(())
 }
 
+fn build_cron_notifier() -> Option<Arc<dyn athena_protocols::cron::CronNotifier>> {
+    let mut channels = athena_protocols::gateway::ChannelNotifier::new();
+    let mut has_channels = false;
+    if let (Ok(token), Ok(chat_id)) = (std::env::var("ATHENA_TELEGRAM_BOT_TOKEN"), std::env::var("ATHENA_TELEGRAM_CHAT_ID")) {
+        channels = channels.with_adapter("telegram", Arc::new(athena_protocols::gateway::TelegramBotAdapter::new(token, chat_id)));
+        has_channels = true;
+    }
+    if let Ok(url) = std::env::var("ATHENA_DISCORD_WEBHOOK") {
+        channels = channels.with_adapter("discord", Arc::new(athena_protocols::gateway::DiscordWebhookAdapter::new(url)));
+        has_channels = true;
+    }
+    if let Ok(url) = std::env::var("ATHENA_SLACK_WEBHOOK") {
+        channels = channels.with_adapter("slack", Arc::new(athena_protocols::gateway::SlackWebhookAdapter::new(url)));
+        has_channels = true;
+    }
+    has_channels.then(|| Arc::new(channels) as Arc<dyn athena_protocols::cron::CronNotifier>)
+}
+
 async fn run_cron(command: CronCommand, kernel: Arc<dyn HarnessKernel>, cwd: &Path, format: OutputFormat) -> anyhow::Result<()> {
-    use athena_protocols::cron::{run_due_jobs_once, CronJob, CronStore};
+    use athena_protocols::cron::{run_due_jobs_once, run_scheduler, CronJob, CronStore};
     let store = CronStore::at_workspace(cwd);
     match command {
         CronCommand::List => {
@@ -189,25 +226,21 @@ async fn run_cron(command: CronCommand, kernel: Arc<dyn HarnessKernel>, cwd: &Pa
             else { println!("{}", json!({"removed":true,"id":id})); }
         }
         CronCommand::RunDue => {
-            let mut channels = athena_protocols::gateway::ChannelNotifier::new();
-            let mut has_channels = false;
-            if let (Ok(token), Ok(chat_id)) = (std::env::var("ATHENA_TELEGRAM_BOT_TOKEN"), std::env::var("ATHENA_TELEGRAM_CHAT_ID")) {
-                channels = channels.with_adapter("telegram", Arc::new(athena_protocols::gateway::TelegramBotAdapter::new(token, chat_id)));
-                has_channels = true;
-            }
-            if let Ok(url) = std::env::var("ATHENA_DISCORD_WEBHOOK") {
-                channels = channels.with_adapter("discord", Arc::new(athena_protocols::gateway::DiscordWebhookAdapter::new(url)));
-                has_channels = true;
-            }
-            if let Ok(url) = std::env::var("ATHENA_SLACK_WEBHOOK") {
-                channels = channels.with_adapter("slack", Arc::new(athena_protocols::gateway::SlackWebhookAdapter::new(url)));
-                has_channels = true;
-            }
-            let notifier = has_channels.then(|| Arc::new(channels) as Arc<dyn athena_protocols::cron::CronNotifier>);
+            let notifier = build_cron_notifier();
             let runs = run_due_jobs_once(&store, kernel, notifier, chrono::Utc::now()).await?;
             if format == OutputFormat::Text {
                 for run in runs { println!("{}\t{}\t{}\t{}", run.job_id, if run.succeeded { "ok" } else { "failed" }, run.session_id.unwrap_or_default(), run.summary); }
             } else { println!("{}", serde_json::to_string(&runs)?); }
+        }
+        CronCommand::Serve { poll_secs } => {
+            anyhow::ensure!(poll_secs > 0, "poll-secs must be at least 1");
+            let notifier = build_cron_notifier();
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = tx.send(true);
+            });
+            run_scheduler(store, kernel, notifier, std::time::Duration::from_secs(poll_secs), rx).await?;
         }
     }
     Ok(())
@@ -322,7 +355,7 @@ fn nonempty<'a>(value: &'a Value, field: &str) -> anyhow::Result<&'a str> {
     value.get(field).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("{field} must be a nonempty string"))
 }
 pub fn validate_plugin(path: &Path) -> anyhow::Result<PluginValidation> {
-    let root = std::fs::canonicalize(path)?;
+    let root = normalize_canonical_path(path)?;
     let manifest = read_json(&root.join("plugin.json"))?;
     let name = nonempty(&manifest, "name")?.to_string();
     for field in ["author", "homepage", "repository"] { nonempty(&manifest, field)?; }
@@ -362,7 +395,7 @@ pub fn validate_plugin(path: &Path) -> anyhow::Result<PluginValidation> {
     anyhow::ensure!(sidecar["args"].as_array().is_some_and(|args| args.iter().all(Value::is_string)), "sidecar args must be an array of strings");
     anyhow::ensure!(matches!(sidecar["restart_policy"].as_str(), Some("always" | "on-failure" | "never")), "invalid restart_policy");
     for relative in ["plugin.json", "hooks.json", "mcp_config.json", "README.md", "rules/AGENTS.md", "skills/athena-workhorse/SKILL.md", "skills/athena-swarm/SKILL.md", "skills/athena-eval/SKILL.md", "sidecars/athena-telemetry/sidecar.json"] {
-        anyhow::ensure!(std::fs::canonicalize(root.join(relative))?.starts_with(&root), "plugin component escapes root: {relative}");
+        anyhow::ensure!(normalize_canonical_path(&root.join(relative))?.starts_with(&root), "plugin component escapes root: {relative}");
     }
     Ok(PluginValidation { name, components: ["manifest", "root hooks", "MCP", "rules", "workhorse skill", "swarm skill", "eval skill", "sidecar", "README"].map(str::to_string).to_vec() })
 }
@@ -372,9 +405,11 @@ fn validate_event(event: &str, value: &Value) -> anyhow::Result<()> {
         if let Some(enabled) = handler.get("enabled") { anyhow::ensure!(enabled.is_boolean(), "enabled must be boolean"); }
         if let Some(nested) = handler.get("hooks") {
             anyhow::ensure!(matches!(event, "PreToolUse" | "PostToolUse"), "only tool events accept matcher groups");
-            nonempty(handler, "matcher")?; validate_event(event, nested)?;
+            if let Some(matcher) = handler.get("matcher") { anyhow::ensure!(matcher.is_string(), "matcher must be a string"); }
+            validate_event(event, nested)?;
         } else {
-            anyhow::ensure!(handler["type"] == "command", "hooks must have type command"); nonempty(handler, "command")?;
+            if let Some(kind) = handler.get("type") { anyhow::ensure!(kind == "command", "hooks must have type command"); }
+            nonempty(handler, "command")?;
             if let Some(timeout) = handler.get("timeout") { anyhow::ensure!(timeout.as_f64().is_some_and(|n| n.is_finite() && n > 0.0 && n <= 300.0), "hook timeout must be in (0,300] seconds"); }
         }
     }
@@ -400,5 +435,5 @@ pub async fn create_worktree(cwd: &Path, suffix: &str) -> anyhow::Result<PathBuf
     std::fs::create_dir_all(&parent)?; let path = parent.join(&name);
     let output = tokio::time::timeout(std::time::Duration::from_secs(30), tokio::process::Command::new("git").args(["worktree", "add", "-b"]).arg(format!("athena/{name}")).arg(&path).arg("HEAD").current_dir(&root).stdin(std::process::Stdio::null()).kill_on_drop(true).output()).await??;
     anyhow::ensure!(output.status.success(), "worktree creation failed: {}", String::from_utf8_lossy(&output.stderr));
-    Ok(std::fs::canonicalize(path)?)
+    Ok(normalize_canonical_path(&path)?)
 }

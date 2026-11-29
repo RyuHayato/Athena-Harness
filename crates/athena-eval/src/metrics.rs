@@ -9,9 +9,10 @@
 //!
 //!   `pass@k = 1 - C(n - c, k) / C(n, k)`
 //!
-//!   The binomial ratio is evaluated **multiplicatively** in floating point,
-//!   which never overflows integers even for enormous `n` and telescopes to
-//!   exact values in common cases (e.g. `c = 1` yields `k / n`).
+//!   The binomial ratio is evaluated in **log space** (`ln_1p` + `exp_m1`),
+//!   which never overflows integers and never suffers the `1.0 - ratio`
+//!   mantissa cancellation of the naive multiplicative form: exact values
+//!   survive even for enormous `n` (e.g. `c = 1` yields exactly `k / n`).
 //!
 //! * [`pass_hat_k`] — the strict *production reliability* metric `pass^k`
 //!   (also written pass^k / "pass-hat-k"): the probability that the agent
@@ -19,7 +20,9 @@
 //!   estimated by the plug-in `(c / n)^k`.
 
 /// Unbiased estimator of `pass@k` (`1 - C(n - c, k) / C(n, k)`), computed
-/// stably in multiplicative space so that no integer binomial ever overflows.
+/// stably in log space (`ln_1p` + `exp_m1`) so that no integer binomial ever
+/// overflows and no `1.0 - ratio` mantissa cancellation erases small
+/// probabilities.
 ///
 /// Conventions and edge cases:
 /// * `n == 0` (no samples) or `k == 0` (draw nothing) => `0.0`: no evidence of
@@ -45,13 +48,15 @@ pub fn unbiased_pass_at_k(n: usize, c: usize, k: usize) -> f64 {
     if n - c < k {
         return 1.0;
     }
-    // Product form: prod_{i=0}^{k-1} (n - c - i) / (n - i).
-    // Because `n - c >= k` holds at this point, no factor underflows `usize`.
-    let mut ratio = 1.0f64;
-    for i in 0..k {
-        ratio *= (n - c - i) as f64 / (n - i) as f64;
-    }
-    1.0 - ratio
+    // Log-space product: prod_{i=0}^{k-1} (n - c - i) / (n - i) is
+    // prod_{i=0}^{k-1} (1 - c/(n - i)); each factor goes through `ln_1p`
+    // (full mantissa precision even for tiny ratios) and the sum comes back
+    // through `exp_m1`, avoiding the `1.0 - ratio` cancellation that would
+    // round e.g. `n = 10^17, c = 1, k = 1` down to exactly `0.0`.
+    let log_fail: f64 = (0..k)
+        .map(|i| (-(c as f64) / (n - i) as f64).ln_1p())
+        .sum();
+    (-log_fail.exp_m1()).clamp(0.0, 1.0)
 }
 
 /// Strict production-reliability estimator `pass^k`: `(c / n)^k`.
@@ -73,7 +78,9 @@ pub fn pass_hat_k(n: usize, c: usize, k: usize) -> f64 {
     if n == 0 || c > n {
         return 0.0;
     }
-    (c as f64 / n as f64).powi(k.clamp(0, i32::MAX as usize) as i32)
+    // `exp(k * ln(c/n))` is algebraically identical to `(c/n)^k` but has no
+    // `i32` exponent ceiling: `k` may be any `usize`.
+    ((k as f64) * (c as f64 / n as f64).ln()).exp()
 }
 
 /// Arithmetic mean of a slice; `0.0` for an empty slice.
@@ -172,6 +179,34 @@ mod tests {
         // Large n without overflow.
         let p = unbiased_pass_at_k(1_000_000_000, 1, 1_000_000_000);
         assert!((p - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pass_at_k_survives_mantissa_cancellation_on_huge_n() {
+        // `1.0 - ratio` cancellation: with n = 1e17 the multiplicative form
+        // computes `(n-1)/n == 1.0` in f64 and yields exactly 0.0; the true
+        // answer is 1e-17 and the log-space form recovers it.
+        let p = unbiased_pass_at_k(100_000_000_000_000_000, 1, 1);
+        assert!(p > 5e-18, "tiny pass@k must not cancel to zero: {p}");
+        assert!(p < 2e-17, "tiny pass@k drifted too far: {p}");
+        // Moderate n: exactly 1e-9 without 1-ulp drift.
+        let p = unbiased_pass_at_k(1_000_000_000, 1, 1);
+        assert!((p - 1e-9).abs() < 1e-18, "p={p}");
+        // k/n estimate still exact at scale.
+        let p = unbiased_pass_at_k(1_000_000_000, 1, 1_000_000);
+        assert!((p - 0.001).abs() < 1e-12, "p={p}");
+    }
+
+    #[test]
+    fn pass_hat_k_has_no_exponent_ceiling() {
+        // k far beyond i32::MAX must not clamp: (1/2)^(2^32) is 0.
+        let k = (i32::MAX as usize) + 1;
+        assert_eq!(pass_hat_k(2, 1, k), 0.0);
+        assert_eq!(pass_hat_k(4, 1, k), 0.0);
+        assert_eq!(pass_hat_k(usize::MAX, usize::MAX / 2, usize::MAX), 0.0);
+        // Exact values still match the closed form.
+        assert!((pass_hat_k(10, 3, 4) - 0.0081).abs() < 1e-12);
+        assert!((pass_hat_k(20, 10, 6) - 0.015625).abs() < 1e-12);
     }
 
     #[test]

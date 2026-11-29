@@ -335,13 +335,13 @@ async fn hybrid_search_finds_typos_and_persists_compact_feature_vectors() {
         )
         .unwrap();
     assert!(
-        size > 0 && size <= 1284,
-        "sparse 256-bucket vectors must stay compact: {size}"
+        size > 0 && size <= 4102,
+        "sparse 1024-bucket vectors must stay compact: {size}"
     );
 }
 
 #[tokio::test]
-async fn confidence_and_ninety_day_decay_break_equal_relevance_ties() {
+async fn confidence_and_category_decay_break_equal_relevance_ties() {
     let dir = TempDir::new().unwrap();
     let store = AthenaMemoryStore::open(dir.path().join("decay.sqlite")).unwrap();
     let mut fresh = fact(
@@ -355,7 +355,7 @@ async fn confidence_and_ninety_day_decay_break_equal_relevance_ties() {
     let mut stale = fresh.clone();
     stale.id = "stale".to_owned();
     stale.key = "stale".to_owned();
-    stale.updated_at -= Duration::days(365);
+    stale.updated_at -= Duration::days(730);
     let mut uncertain = fresh.clone();
     uncertain.id = "uncertain".to_owned();
     uncertain.key = "uncertain".to_owned();
@@ -526,12 +526,65 @@ async fn digest_is_deterministic_grouped_and_utf8_safe_for_every_budget() {
             .await
             .unwrap();
         assert!(digest.len() <= budget);
-        let mut boundary = budget.min(full.len());
-        while !full.is_char_boundary(boundary) {
-            boundary -= 1;
+        if !digest.is_empty() {
+            assert!(digest.starts_with("<athena_memory trust=\"reference-data\">\n"));
+            assert!(digest.ends_with("</athena_memory>"));
         }
-        assert_eq!(digest, full[..boundary], "budget={budget}");
+        assert!(
+            !digest.contains("RECIPE_MARKER") || digest.contains("RECIPE_MARKER cargo test"),
+            "command recipe was truncated mid-entry at budget={budget}"
+        );
     }
+}
+
+#[tokio::test]
+async fn cjk_bigrams_and_technical_tokens_are_recalled() {
+    let dir = TempDir::new().unwrap();
+    let store = AthenaMemoryStore::open(dir.path().join("token-recall.sqlite")).unwrap();
+    store
+        .remember(fact(
+            "cjk-entry",
+            Some(dir.path()),
+            MemoryCategory::ArchitectureFact,
+            "配置说明",
+            "长句回答配置示例",
+        ))
+        .await
+        .unwrap();
+    store
+        .remember(fact(
+            "cpp-entry",
+            Some(dir.path()),
+            MemoryCategory::ArchitectureFact,
+            "language support",
+            "The parser supports C++ and C# projects",
+        ))
+        .await
+        .unwrap();
+    assert!(store
+        .recall(&query(Some(dir.path()), "回答"))
+        .await
+        .unwrap()
+        .iter()
+        .any(|entry| entry.id == "cjk-entry"));
+    assert!(store
+        .recall(&query(Some(dir.path()), "配置"))
+        .await
+        .unwrap()
+        .iter()
+        .any(|entry| entry.id == "cjk-entry"));
+    assert!(store
+        .recall(&query(Some(dir.path()), "C++"))
+        .await
+        .unwrap()
+        .iter()
+        .any(|entry| entry.id == "cpp-entry"));
+    assert!(store
+        .recall(&query(Some(dir.path()), "C#"))
+        .await
+        .unwrap()
+        .iter()
+        .any(|entry| entry.id == "cpp-entry"));
 }
 
 #[tokio::test]
@@ -695,13 +748,13 @@ fn assert_tool_error(result: Result<ToolOutput, AthenaError>) {
 }
 
 #[tokio::test]
-async fn all_four_tools_execute_with_provenance_scope_read_only_schemas_and_validation() {
+async fn all_memory_tools_execute_with_provenance_scope_read_only_schemas_and_validation() {
     let dir = TempDir::new().unwrap();
     let other = TempDir::new().unwrap();
     let store = AthenaMemoryStore::open(dir.path().join("tools.sqlite")).unwrap();
     let ctx = context(dir.path());
     let tools = store.memory_tools();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     for entry in &tools {
         let schema = entry.schema();
         assert_eq!(

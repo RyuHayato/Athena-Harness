@@ -68,7 +68,13 @@ impl OpenaiCompatAdapter {
             &[],
         )
         .await?;
-        let mut parser = CompatEventParser::new(self.capabilities);
+        // Unique per-stream fallback ids keep parallel streams from colliding
+        // on `fallback_call_0` while ToolCallFallbackParser::default() keeps
+        // the deterministic prefix for unit tests.
+        let stream_prefix = format!("compat-call-{}-", uuid::Uuid::new_v4().simple());
+        let mut parser = CompatEventParser::new(self.capabilities)
+            .with_stream_prefix(stream_prefix)
+            .with_model(&req.target.model_id);
         Ok(crate::sse::json_stream(response, move |value| {
             parser.parse(value)
         }))
@@ -135,6 +141,28 @@ fn portable_text(block: &ContentBlock) -> String {
         ContentBlock::ToolUse { id, name, args } => format!("<tool_call>{}</tool_call>", json!({"id":id,"name":name,"arguments":args})),
         ContentBlock::ToolResult { tool_call_id, tool_name, content, is_error, .. } => json!({"tool_call_id":tool_call_id,"tool_name":tool_name,"content":content,"is_error":is_error}).to_string(),
     }
+}
+
+/// Project user-side text into Chat Completions multimodal content parts.
+fn image_content_parts(text: &str) -> Option<Vec<Value>> {
+    let segments = crate::multimodal::split_at_images(text);
+    if crate::multimodal::is_plain_text(&segments) {
+        return None;
+    }
+    Some(
+        segments
+            .into_iter()
+            .map(|segment| match segment {
+                crate::multimodal::TextSegment::Text(text) => {
+                    json!({"type": "text", "text": text})
+                }
+                crate::multimodal::TextSegment::Image(image) => json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{};base64,{}", image.media_type, image.data_base64)}
+                }),
+            })
+            .collect(),
+    )
 }
 
 fn push_message(
@@ -256,14 +284,24 @@ pub fn payload(
             serde_json::to_string(&schemas)?
         )}));
     }
+    let mut dialog_seen = false;
     for turn in &req.turns {
         let role = match turn.role {
-            TurnRole::System => "system",
-            TurnRole::Developer => "system",
+            // Post-prefix developer instructions ride as user turns so a
+            // trailing instruction never produces an assistant-only tail or a
+            // system message in the middle of a tool transaction.
+            TurnRole::Developer if dialog_seen => "user",
+            TurnRole::System | TurnRole::Developer => "system",
             TurnRole::User => "user",
             TurnRole::Assistant => "assistant",
             TurnRole::Tool => "user",
         };
+        if matches!(
+            turn.role,
+            TurnRole::User | TurnRole::Assistant | TurnRole::Tool
+        ) {
+            dialog_seen = true;
+        }
         let mut text = Vec::new();
         let mut calls = Vec::new();
         let mut reasoning = Vec::new();
@@ -293,6 +331,15 @@ pub fn payload(
                 {
                     reasoning.push(thinking.clone());
                 }
+                // User-side text may carry inline multimodal assets; project
+                // them into native image_url content parts.
+                ContentBlock::Text { text: body, .. }
+                    if role == "user" && image_content_parts(body).is_some() =>
+                {
+                    push_message(&mut messages, role, &mut text, &mut calls, &mut reasoning);
+                    let parts = image_content_parts(body).expect("image presence checked above");
+                    messages.push(json!({"role":role,"content":parts}));
+                }
                 other => text.push(portable_text(other)),
             }
         }
@@ -320,13 +367,26 @@ const MAX_PENDING_TOOL_BYTES: usize = 1024 * 1024;
 /// Incremental, deterministic fallback. JSON is parsed before looking for the
 /// closing tag, so a closing tag inside a JSON string cannot terminate a call.
 /// Malformed blocks remain ordinary text and can never invoke a tool.
-#[derive(Default)]
 pub struct ToolCallFallbackParser {
     buffer: String,
     next_id: u64,
     rejected_block: bool,
     rejected_string: bool,
     rejected_escape: bool,
+    id_prefix: String,
+}
+
+impl Default for ToolCallFallbackParser {
+    fn default() -> Self {
+        Self {
+            buffer: String::new(),
+            next_id: 0,
+            rejected_block: false,
+            rejected_string: false,
+            rejected_escape: false,
+            id_prefix: "fallback_call_".to_owned(),
+        }
+    }
 }
 
 impl ToolCallFallbackParser {
@@ -337,6 +397,12 @@ impl ToolCallFallbackParser {
 
     pub fn finish(&mut self) -> Result<Vec<StreamDelta>, AthenaError> {
         self.drain(true)
+    }
+
+    /// Give synthetic call ids a stream-unique namespace.
+    pub fn with_id_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.id_prefix = prefix.into();
+        self
     }
 
     fn drain(&mut self, eof: bool) -> Result<Vec<StreamDelta>, AthenaError> {
@@ -419,7 +485,8 @@ impl ToolCallFallbackParser {
                     let closing = &remaining[whitespace..];
                     if closing.starts_with(CLOSE) {
                         let length = OPEN.len() + consumed + whitespace + CLOSE.len();
-                        match tool_from_value(&value, self.next_id) {
+                        let id = format!("{}{}", self.id_prefix, self.next_id);
+                        match tool_from_value(&value, id) {
                             Some(call) => {
                                 self.next_id += 1;
                                 self.buffer.drain(..length);
@@ -447,7 +514,7 @@ impl ToolCallFallbackParser {
     }
 }
 
-fn tool_from_value(value: &Value, next_id: u64) -> Option<StreamDelta> {
+fn tool_from_value(value: &Value, fallback_id: String) -> Option<StreamDelta> {
     let function = value.get("function").unwrap_or(value);
     let name = function["name"].as_str()?.trim();
     if name.is_empty() {
@@ -471,7 +538,7 @@ fn tool_from_value(value: &Value, next_id: u64) -> Option<StreamDelta> {
             .as_str()
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("fallback_call_{next_id}")),
+            .unwrap_or(fallback_id),
         name: name.to_owned(),
         args,
     })
@@ -497,6 +564,8 @@ pub struct CompatEventParser {
     calls: BTreeMap<u64, NativeCall>,
     response_id: Option<String>,
     finished: bool,
+    usage: Option<StreamDelta>,
+    pricing: Option<crate::vault::TokenPricing>,
 }
 
 impl CompatEventParser {
@@ -507,7 +576,21 @@ impl CompatEventParser {
             calls: BTreeMap::new(),
             response_id: None,
             finished: false,
+            usage: None,
+            pricing: None,
         }
+    }
+
+    /// Namespace synthetic fallback call ids for this stream.
+    pub fn with_stream_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.fallback = self.fallback.with_id_prefix(prefix);
+        self
+    }
+
+    /// Enable model-family cost accounting for the parsed stream.
+    pub fn with_model(mut self, model_id: &str) -> Self {
+        self.pricing = crate::vault::TokenPricing::for_model(model_id);
+        self
     }
 
     pub fn parse(&mut self, value: Value) -> Result<Vec<StreamDelta>, AthenaError> {
@@ -526,14 +609,25 @@ impl CompatEventParser {
             self.response_id = Some(id.to_owned());
         }
         let mut output = Vec::new();
+        // Usage snapshots coalesce: keep the newest until the stream ends so
+        // incremental usage chunks are emitted once, at stream completion.
         if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
-            output.push(StreamDelta::Usage {
-                input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
-                output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
-                cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
-                    .as_u64()
-                    .unwrap_or(0),
-                cost_usd: 0.0,
+            let input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
+            let output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
+            let cached_input_tokens = usage["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+            let cost_usd = self
+                .pricing
+                .map(|pricing| {
+                    pricing.cost_usd(input_tokens, cached_input_tokens, output_tokens, None)
+                })
+                .unwrap_or(0.0);
+            self.usage = Some(StreamDelta::Usage {
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                cost_usd,
             });
         }
         let Some(choices) = value["choices"].as_array() else {
@@ -557,8 +651,11 @@ impl CompatEventParser {
                     output.extend(self.fallback.push(text)?);
                 }
             }
-            if self.capabilities.supports_reasoning_content {
-                if let Some(thinking) = delta["reasoning_content"].as_str() {
+            // Inbound reasoning always streams, whatever the outbound replay
+            // capability (`supports_reasoning_content` governs only history
+            // projection). Gemini and DeepSeek spell it `reasoning`.
+            for field in ["reasoning_content", "reasoning"] {
+                if let Some(thinking) = delta[field].as_str().filter(|t| !t.is_empty()) {
                     output.push(StreamDelta::ThinkingDelta {
                         delta: thinking.to_owned(),
                         signature: None,
@@ -571,11 +668,23 @@ impl CompatEventParser {
                         .calls
                         .entry(fragment["index"].as_u64().unwrap_or(0))
                         .or_default();
-                    if let Some(id) = fragment["id"].as_str() {
-                        call.id.push_str(id);
+                    // Gemini/LiteLLM/Azure/vLLM resend the complete id and
+                    // function name on every chunk; only genuinely new
+                    // fragments may append.
+                    if let Some(id) = fragment["id"].as_str().filter(|id| !id.is_empty()) {
+                        if call.id.is_empty() {
+                            call.id = id.to_owned();
+                        } else if call.id != id {
+                            call.id.push_str(id);
+                        }
                     }
-                    if let Some(name) = fragment["function"]["name"].as_str() {
-                        call.name.push_str(name);
+                    if let Some(name) = fragment["function"]["name"].as_str().filter(|n| !n.is_empty())
+                    {
+                        if call.name.is_empty() {
+                            call.name = name.to_owned();
+                        } else if call.name != name {
+                            call.name.push_str(name);
+                        }
                     }
                     if let Some(arguments) = fragment["function"]["arguments"].as_str() {
                         if call.arguments.len().saturating_add(arguments.len()) > 16 * 1024 * 1024 {
@@ -610,6 +719,9 @@ impl CompatEventParser {
                                 serde_json::from_str(&call.arguments)?
                             },
                         });
+                    }
+                    if let Some(usage) = self.usage.take() {
+                        output.push(usage);
                     }
                     output.push(StreamDelta::ResponseMeta {
                         response_id: self.response_id.clone(),
@@ -913,7 +1025,7 @@ mod tests {
         });
         let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             adapter
-                .stream_with_key(req, Some("compat-key"))
+                .stream_with_key(req.clone(), Some("compat-key"))
                 .await
                 .unwrap()
                 .try_collect::<Vec<_>>()
@@ -930,11 +1042,22 @@ mod tests {
             })
             .collect();
         assert_eq!(text, "start  tail");
-        assert!(output.contains(&StreamDelta::ToolCall {
-            id: "fallback_call_0".into(),
-            name: "search".into(),
-            args: json!({"q":"rust"})
-        }));
+        // The adapter seeds a unique per-stream fallback id namespace.
+        let tools: Vec<_> = output
+            .iter()
+            .filter_map(|delta| match delta {
+                StreamDelta::ToolCall { id, name, args } => Some((id, name, args)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].1, "search");
+        assert_eq!(tools[0].2, &json!({"q":"rust"}));
+        assert!(
+            tools[0].0.starts_with("compat-call-") && tools[0].0.ends_with('0'),
+            "unexpected fallback id: {}",
+            tools[0].0
+        );
         assert!(output.contains(&StreamDelta::ThinkingDelta {
             delta: "reason".into(),
             signature: None
@@ -943,5 +1066,171 @@ mod tests {
         assert!(captured.starts_with("post /v1/chat/completions "));
         assert!(captured.contains("authorization: bearer compat-key"));
         assert!(captured.contains("x-custom: local"));
+    }
+
+    #[test]
+    fn repeated_native_id_and_name_chunks_are_not_concatenated() {
+        let mut parser = CompatEventParser::new(CompatCapabilities::default());
+        // Gemini/LiteLLM/Azure/vLLM resend the full id and name per chunk.
+        for _ in 0..3 {
+            parser
+                .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                    {"index":0,"id":"call_abc","function":{"name":"search","arguments":""}}
+                ]}}]}))
+                .unwrap();
+        }
+        parser
+            .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"index":0,"function":{"arguments":"{\"q\":\"rust\"}"}}
+            ]}}]}))
+            .unwrap();
+        let end = parser
+            .parse(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+            .unwrap();
+        assert!(end.contains(&StreamDelta::ToolCall {
+            id: "call_abc".into(),
+            name: "search".into(),
+            args: json!({"q":"rust"})
+        }));
+        // A genuinely split id still concatenates.
+        let mut parser = CompatEventParser::new(CompatCapabilities::default());
+        parser
+            .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"index":0,"id":"call_","function":{"name":"look","arguments":""}}
+            ]}}]}))
+            .unwrap();
+        parser
+            .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"index":0,"id":"split","function":{"name":"up","arguments":"{}"}}
+            ]}}]}))
+            .unwrap();
+        let end = parser
+            .parse(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+            .unwrap();
+        assert!(end.contains(&StreamDelta::ToolCall {
+            id: "call_split".into(),
+            name: "lookup".into(),
+            args: json!({})
+        }));
+    }
+
+    #[test]
+    fn usage_emits_once_at_stream_end_and_reasoning_always_streams() {
+        let mut parser = CompatEventParser::new(CompatCapabilities {
+            supports_native_tools: true,
+            // Outbound replay stays disabled; inbound reasoning still streams.
+            supports_reasoning_content: false,
+        });
+        let mut deltas = parser
+            .parse(json!({"choices":[{"index":0,"delta":{"reasoning_content":"think one","content":"he"}}]}))
+            .unwrap();
+        deltas.extend(
+            parser
+                .parse(json!({"choices":[{"index":0,"delta":{"reasoning":"think two","content":"llo"}}]}))
+                .unwrap(),
+        );
+        // Incremental usage chunks never emit mid-stream...
+        deltas.extend(
+            parser
+                .parse(json!({"choices":[{"index":0,"delta":{}}],"usage":{"prompt_tokens":10,"completion_tokens":3}}))
+                .unwrap(),
+        );
+        assert!(deltas.contains(&StreamDelta::ThinkingDelta {
+            delta: "think one".into(),
+            signature: None
+        }));
+        assert!(deltas.contains(&StreamDelta::ThinkingDelta {
+            delta: "think two".into(),
+            signature: None
+        }));
+        assert!(deltas
+            .iter()
+            .all(|delta| !matches!(delta, StreamDelta::Usage { .. })));
+        // ...they coalesce onto the single end-of-stream emission.
+        let end = parser
+            .parse(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":25,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":5}}}))
+            .unwrap();
+        assert_eq!(
+            end.iter().find(|delta| matches!(delta, StreamDelta::Usage { .. })),
+            Some(&StreamDelta::Usage {
+                input_tokens: 25,
+                output_tokens: 9,
+                cached_input_tokens: 5,
+                cost_usd: 0.0,
+            })
+        );
+        assert!(end
+            .iter()
+            .any(|delta| matches!(delta, StreamDelta::ResponseMeta { .. })));
+        assert_eq!(end.iter().filter(|delta| matches!(delta, StreamDelta::Usage { .. })).count(), 1);
+    }
+
+    #[test]
+    fn user_images_project_to_image_url_parts_and_developer_turns_map_post_prefix() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let turn = |id: &str, role, blocks| ConversationTurn {
+            id: id.into(),
+            parent_id: None,
+            role,
+            blocks,
+            created_at: Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        };
+        let req = ModelInvocationRequest {
+            session_id: "vision".into(),
+            target: ModelTarget::gpt_6_1_sol_default(),
+            static_system_blocks: vec![],
+            tools: vec![],
+            turns: vec![
+                turn(
+                    "system",
+                    TurnRole::System,
+                    vec![ContentBlock::Text {
+                        text: "top rules".into(),
+                        cache_control: None,
+                    }],
+                ),
+                turn(
+                    "u1",
+                    TurnRole::User,
+                    vec![ContentBlock::Text {
+                        text: format!("look data:image/png;base64,{PNG} now"),
+                        cache_control: None,
+                    }],
+                ),
+                turn(
+                    "dev",
+                    TurnRole::Developer,
+                    vec![ContentBlock::Text {
+                        text: "stay terse".into(),
+                        cache_control: None,
+                    }],
+                ),
+            ],
+            previous_response_id: None,
+            store: false,
+        };
+        let body = payload(&req, CompatCapabilities::default()).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], "system");
+        // Multimodal user text becomes a typed content array.
+        assert_eq!(messages[1]["role"], "user");
+        let content = messages[1]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "look ");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            format!("data:image/png;base64,{PNG}")
+        );
+        assert_eq!(content[2]["type"], "text");
+        assert_eq!(content[2]["text"], " now");
+        // Post-prefix developer instructions ride as a user turn instead of
+        // inserting a second system message mid-conversation.
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"], json!("stay terse"));
     }
 }

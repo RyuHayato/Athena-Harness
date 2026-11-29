@@ -39,8 +39,10 @@ pub struct TrialSandbox {
 }
 
 /// Reject any seed/assertion relative path that is absolute, contains a `..`
-/// component, or contains a colon (Windows drive letters and NTFS alternate
-/// data streams). Empty and dot-only paths are rejected as well.
+/// component, contains a colon (Windows drive letters and NTFS alternate
+/// data streams), contains control/NUL characters, or names a Windows
+/// reserved DOS device (`CON.txt` opens the console device!). Empty and
+/// dot-only paths are rejected as well.
 pub fn validate_rel_path(rel: &str) -> Result<(), AthenaError> {
     let deny = |why: String| {
         Err(AthenaError::Tool {
@@ -65,6 +67,16 @@ pub fn validate_rel_path(rel: &str) -> Result<(), AthenaError> {
             c if c.contains(':') => {
                 return deny("colons (drive letters / ADS) are not allowed".to_string())
             }
+            c if c.chars().any(char::is_control) => {
+                return deny("control/NUL characters are not allowed".to_string())
+            }
+            c if is_windows_reserved_device_stem(c) => {
+                return deny(
+                    "Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9) \
+                     are not allowed"
+                        .to_string(),
+                )
+            }
             _ => any_component = true,
         }
     }
@@ -72,6 +84,38 @@ pub fn validate_rel_path(rel: &str) -> Result<(), AthenaError> {
         return deny("path resolves to nothing".to_string());
     }
     Ok(())
+}
+
+/// Windows reserves legacy DOS device names in every directory and before
+/// any extension: a component whose dot-stem matches one of them
+/// (case-insensitively) would resolve to a device, never a sandbox file.
+fn is_windows_reserved_device_stem(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Normalize a canonicalized Windows path: strip `\\?\`, `\\?\UNC\` and
@@ -180,20 +224,35 @@ impl TrialSandbox {
     /// Best-effort local git baseline (`init -q`, local user config, initial
     /// commit) so worktree/diff tools work inside the trial sandbox.
     ///
+    /// The baseline is **hermetic and hang-proof**: `GIT_TERMINAL_PROMPT=0`
+    /// and `GIT_CONFIG_NOSYSTEM=1` keep credential/system config out of the
+    /// picture, and the commit runs with `commit.gpgsign=false`,
+    /// `core.autocrlf=false`, `--no-gpg-sign` and `--no-verify` so a global
+    /// developer GPG/SSH signing setup or hook can never stall (or fail) a
+    /// trial baseline.
+    ///
     /// Returns `Ok(false)` (never errors) when git is unavailable or any step
     /// fails — trials still proceed; only git-based tooling inside the sandbox
     /// is disabled. All git activity happens strictly inside the sandbox
     /// `TempDir`.
     pub async fn init_git_baseline(&self) -> Result<bool, AthenaError> {
+        let git_env = if cfg!(windows) {
+            r#"set "GIT_TERMINAL_PROMPT=0"&& set "GIT_CONFIG_NOSYSTEM=1"&& "#
+        } else {
+            "GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 "
+        };
         let steps = [
-            "git init -q .",
-            "git config user.email athena-eval@localhost",
-            "git config user.name athena-eval",
-            "git add -A",
-            "git commit -q -m athena-eval-baseline",
+            format!("{git_env}git init -q ."),
+            format!("{git_env}git config user.email athena-eval@localhost"),
+            format!("{git_env}git config user.name athena-eval"),
+            format!("{git_env}git add -A"),
+            format!(
+                "{git_env}git -c commit.gpgsign=false -c core.autocrlf=false commit \
+                 --no-gpg-sign --no-verify -q -m athena-eval-baseline"
+            ),
         ];
         let mut ok = true;
-        for step in steps {
+        for step in &steps {
             match run_shell_bounded(step, &self.root, GIT_STEP_TIMEOUT).await {
                 Ok(outcome) if !outcome.timed_out && outcome.exit_code == Some(0) => {}
                 Ok(outcome) => {
@@ -214,25 +273,43 @@ impl TrialSandbox {
     }
 
     /// Resolve a strictly-validated sandbox-relative path to an absolute path
-    /// confined to the sandbox. If the target exists, its canonicalized form
-    /// must stay inside the canonical root — this rejects symlink escapes
-    /// planted inside the sandbox.
+    /// confined to the sandbox. The **longest existing ancestor** of the path
+    /// (the leaf itself when it exists, the sandbox root at the latest) is
+    /// canonicalized and must stay inside the canonical root — this rejects
+    /// symlink escapes planted inside the sandbox **even when the leaf path
+    /// does not exist yet**, and rejects dangling symlinks (which cannot be
+    /// proven safe) as well.
     pub fn resolve_confined(&self, rel: &str) -> Result<PathBuf, AthenaError> {
         validate_rel_path(rel)?;
         let joined = self.root.join(rel);
-        if joined.symlink_metadata().is_ok() {
-            let canonical = strip_verbatim_prefix(&joined.canonicalize().map_err(|e| {
-                AthenaError::Tool {
-                    tool: SANDBOX_TOOL.to_string(),
-                    message: format!("failed to canonicalize `{rel}`: {e}"),
+
+        // Walk up from the leaf to the longest existing ancestor. The walk
+        // always terminates at the sandbox root in practice (it exists).
+        let mut anchor: &Path = joined.as_path();
+        while anchor.symlink_metadata().is_err() {
+            match anchor.parent() {
+                Some(parent) => anchor = parent,
+                // Defensive: nothing in the chain exists (impossible while
+                // the sandbox root exists) — treat as unresolvable.
+                None => {
+                    return Err(AthenaError::Tool {
+                        tool: SANDBOX_TOOL.to_string(),
+                        message: format!("path `{rel}` has no existing ancestor"),
+                    });
                 }
-            })?);
-            if !canonical.starts_with(&self.root_canonical) {
-                return Err(AthenaError::Tool {
-                    tool: SANDBOX_TOOL.to_string(),
-                    message: format!("path `{rel}` escapes the trial sandbox"),
-                });
             }
+        }
+        let canonical_anchor = strip_verbatim_prefix(&anchor.canonicalize().map_err(|e| {
+            AthenaError::Tool {
+                tool: SANDBOX_TOOL.to_string(),
+                message: format!("failed to canonicalize `{rel}`: {e}"),
+            }
+        })?);
+        if !canonical_anchor.starts_with(&self.root_canonical) {
+            return Err(AthenaError::Tool {
+                tool: SANDBOX_TOOL.to_string(),
+                message: format!("path `{rel}` escapes the trial sandbox"),
+            });
         }
         Ok(joined)
     }
@@ -316,6 +393,50 @@ mod tests {
     fn empty_and_dot_only_paths_are_rejected() {
         for bad in ["", ".", "./", "././."] {
             assert!(validate_rel_path(bad).is_err(), "expected rejection for {bad}");
+        }
+    }
+
+    #[test]
+    fn windows_reserved_device_names_and_control_chars_are_rejected() {
+        for bad in [
+            "CON",
+            "con.txt",
+            "Nul",
+            "aux",
+            "prn.log",
+            "COM1",
+            "com9.bak",
+            "LPT4",
+            "lpt1",
+            "nested/CON",
+            r"sub\dir\COM7",
+            // Reserved stem wins even under further extensions.
+            "con.txt.exe",
+            // Control / NUL characters anywhere in a component.
+            "ctrl\u{1}char.txt",
+            "bell\u{7}.txt",
+            "bad\u{0}name",
+        ] {
+            assert!(
+                validate_rel_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        // Non-reserved stems stay allowed.
+        for good in [
+            "console.txt",
+            "auxiliary.rs",
+            "com10.txt",
+            "lpt0",
+            "nuclear.txt",
+            "prefix-con",
+            "con artist.txt",
+            "con-txt",
+        ] {
+            assert!(
+                validate_rel_path(good).is_ok(),
+                "expected acceptance for {good:?}"
+            );
         }
     }
 
@@ -430,6 +551,50 @@ mod tests {
             sandbox.resolve_confined("etc_link/passwd").is_err(),
             "symlink escape must be rejected"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parent_symlink_escape_is_rejected_even_when_leaf_is_missing() {
+        let sandbox = TrialSandbox::create().await.expect("sandbox");
+        std::os::unix::fs::symlink("/etc", sandbox.root().join("etc_link"))
+            .expect("create symlink");
+        // The leaf does not exist: the escape must still be caught via the
+        // longest existing (symlinked) ancestor.
+        assert!(
+            sandbox.resolve_confined("etc_link/definitely-missing.txt").is_err(),
+            "missing leaf under an escaping parent must be rejected"
+        );
+        assert!(
+            sandbox
+                .resolve_confined("etc_link/deeper/missing/nested.txt")
+                .is_err(),
+            "deeply missing leaf under an escaping parent must be rejected"
+        );
+
+        // In-sandbox symlinks remain resolvable.
+        sandbox
+            .materialize_seeds(&BTreeMap::from([(
+                "data/file.txt".to_string(),
+                "abc".to_string(),
+            )]))
+            .await
+            .expect("seed");
+        std::os::unix::fs::symlink("data/file.txt", sandbox.root().join("alias.txt"))
+            .expect("create in-sandbox symlink");
+        assert!(
+            sandbox.resolve_confined("alias.txt").is_ok(),
+            "in-sandbox symlink must stay allowed"
+        );
+        // A dangling symlink cannot be proven safe and is rejected.
+        std::os::unix::fs::symlink("data/gone.txt", sandbox.root().join("dangling.txt"))
+            .expect("create dangling symlink");
+        assert!(
+            sandbox.resolve_confined("dangling.txt").is_err(),
+            "dangling symlink must be rejected"
+        );
+        // Missing paths under a clean (non-symlink) prefix still resolve.
+        assert!(sandbox.resolve_confined("fresh/dir/leaf.txt").is_ok());
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use athena_contract::AthenaError;
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 fn err(s: impl Into<String>) -> AthenaError {
@@ -13,31 +13,11 @@ fn err(s: impl Into<String>) -> AthenaError {
     }
 }
 fn checked_path(root: &Path, name: &str) -> Result<PathBuf, AthenaError> {
-    let root = root.canonicalize()?;
-    let given = Path::new(name);
-    let p = if given.is_absolute() {
-        given.to_path_buf()
-    } else {
-        root.join(given)
-    };
-    let relative = p
-        .strip_prefix(&root)
-        .map_err(|_| err("patch path escapes workspace"))?;
-    if relative
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-    {
-        return Err(err("patch path escapes workspace"));
-    }
-    let mut ancestor = p.as_path();
-    while !ancestor.exists() {
-        ancestor = ancestor.parent().ok_or_else(|| err("invalid patch path"))?;
-    }
-    let canonical = ancestor.canonicalize()?;
-    if !canonical.starts_with(&root) {
-        return Err(err("patch path escapes workspace through a symlink"));
-    }
-    Ok(p)
+    checked_path_mode(root, name, true)
+}
+
+fn checked_path_mode(root: &Path, name: &str, restricted: bool) -> Result<PathBuf, AthenaError> {
+    crate::paths::resolve(root, name, restricted, false, restricted)
 }
 fn read_current(
     p: &Path,
@@ -55,8 +35,18 @@ fn read_current(
 /// installed through sibling temp files; any installation failure rolls back
 /// every already-installed path.
 pub fn apply_patch(root: impl AsRef<Path>, patch: &str) -> Result<(), AthenaError> {
+    apply_patch_with_mode(root, patch, true)
+}
+
+/// Apply a patch with the caller's sandbox policy. Restricted mode rejects
+/// escaping symlinks and leaf symlinks; bypass mode permits absolute paths.
+pub fn apply_patch_with_mode(
+    root: impl AsRef<Path>,
+    patch: &str,
+    restricted: bool,
+) -> Result<(), AthenaError> {
     let root = root.as_ref();
-    let staged = preview_patch(root, patch)?;
+    let staged = preview_patch_with_mode(root, patch, restricted)?;
     install_transaction(staged).map_err(|error| patch_neighborhood(error, root, patch))
 }
 
@@ -66,11 +56,23 @@ pub fn preview_patch(
     root: impl AsRef<Path>,
     patch: &str,
 ) -> Result<BTreeMap<PathBuf, Option<String>>, AthenaError> {
-    let root = root.as_ref().canonicalize()?;
-    stage_patch(&root, patch).map_err(|error| patch_neighborhood(error, &root, patch))
+    preview_patch_with_mode(root, patch, true)
 }
 
-fn stage_patch(root: &Path, patch: &str) -> Result<BTreeMap<PathBuf, Option<String>>, AthenaError> {
+pub fn preview_patch_with_mode(
+    root: impl AsRef<Path>,
+    patch: &str,
+    restricted: bool,
+) -> Result<BTreeMap<PathBuf, Option<String>>, AthenaError> {
+    let root = crate::paths::strip_verbatim(&root.as_ref().canonicalize()?);
+    stage_patch(&root, patch, restricted).map_err(|error| patch_neighborhood(error, &root, patch))
+}
+
+fn stage_patch(
+    root: &Path,
+    patch: &str,
+    restricted: bool,
+) -> Result<BTreeMap<PathBuf, Option<String>>, AthenaError> {
     let mut lines = patch.lines().peekable();
     if lines.next() != Some("*** Begin Patch") {
         return Err(err("missing *** Begin Patch"));
@@ -83,7 +85,7 @@ fn stage_patch(root: &Path, patch: &str) -> Result<BTreeMap<PathBuf, Option<Stri
             break;
         }
         if let Some(name) = line.strip_prefix("*** Add File: ") {
-            let p = checked_path(&root, name)?;
+            let p = checked_path_mode(root, name, restricted)?;
             let mut body = String::new();
             while lines.peek().is_some_and(|l| !l.starts_with("*** ")) {
                 let l = lines.next().unwrap();
@@ -94,7 +96,7 @@ fn stage_patch(root: &Path, patch: &str) -> Result<BTreeMap<PathBuf, Option<Stri
             continue;
         }
         if let Some(name) = line.strip_prefix("*** Delete File: ") {
-            let p = checked_path(&root, name)?;
+            let p = checked_path_mode(root, name, restricted)?;
             if !p.exists() {
                 return Err(err(format!("file not found: {}", p.display())));
             }
@@ -102,20 +104,23 @@ fn stage_patch(root: &Path, patch: &str) -> Result<BTreeMap<PathBuf, Option<Stri
             continue;
         }
         if let Some(name) = line.strip_prefix("*** Update File: ") {
-            let p = checked_path(&root, name)?;
+            let p = checked_path_mode(root, name, restricted)?;
             let original = read_current(&p, &staged)?;
             let newline = if original.contains("\r\n") {
                 "\r\n"
             } else {
                 "\n"
             };
-            let mut content = original.replace("\r\n", "\n");
+            let (bom, original_body) = original
+                .strip_prefix('\u{feff}')
+                .map_or(("", original.as_str()), |body| ("\u{feff}", body));
+            let mut content = original_body.replace("\r\n", "\n");
             let mut move_to = None;
             while let Some(h) = lines.peek() {
                 if let Some(to) = h.strip_prefix("*** Move to: ") {
                     let to = to.to_owned();
                     lines.next();
-                    move_to = Some(checked_path(&root, &to)?);
+                    move_to = Some(checked_path_mode(root, &to, restricted)?);
                     continue;
                 }
                 if h.starts_with("*** ") {
@@ -151,19 +156,39 @@ fn stage_patch(root: &Path, patch: &str) -> Result<BTreeMap<PathBuf, Option<Stri
                 let needle = old.join("\n");
                 let replacement = new.join("\n");
                 if old.is_empty() {
+                    let had_final_newline = content.ends_with('\n');
+                    if !content.is_empty() && !had_final_newline {
+                        content.push('\n');
+                    }
                     content.push_str(&replacement);
+                    if had_final_newline {
+                        content.push('\n');
+                    }
                 } else {
-                    let n = content.matches(&needle).count();
+                    let matches = line_boundary_matches(&content, &needle);
+                    let n = matches.len();
                     if n != 1 {
                         return Err(err(format!(
                             "hunk context matched {n} times in {}",
                             p.display()
                         )));
                     }
-                    content = content.replacen(&needle, &replacement, 1);
+                    let start = matches[0];
+                    let end = start + needle.len();
+                    if new.is_empty() {
+                        if end < content.len() && content.as_bytes()[end] == b'\n' {
+                            content.replace_range(start..end + 1, "");
+                        } else if start > 0 && content.as_bytes()[start - 1] == b'\n' {
+                            content.replace_range(start - 1..end, "");
+                        } else {
+                            content.replace_range(start..end, "");
+                        }
+                    } else {
+                        content.replace_range(start..end, &replacement);
+                    }
                 }
             }
-            let content = content.replace('\n', newline);
+            let content = format!("{}{}", bom, content.replace('\n', newline));
             if let Some(to) = move_to {
                 staged.insert(p, None);
                 staged.insert(to, Some(content));
@@ -178,6 +203,18 @@ fn stage_patch(root: &Path, patch: &str) -> Result<BTreeMap<PathBuf, Option<Stri
         return Err(err("missing *** End Patch"));
     }
     Ok(staged)
+}
+
+fn line_boundary_matches(content: &str, needle: &str) -> Vec<usize> {
+    content
+        .match_indices(needle)
+        .filter_map(|(start, _)| {
+            let end = start + needle.len();
+            let begins_line = start == 0 || content.as_bytes().get(start - 1) == Some(&b'\n');
+            let ends_line = end == content.len() || content.as_bytes().get(end) == Some(&b'\n');
+            (begins_line && ends_line).then_some(start)
+        })
+        .collect()
 }
 
 fn patch_neighborhood(error: AthenaError, root: &Path, patch: &str) -> AthenaError {
@@ -231,23 +268,31 @@ fn install_transaction(staged: BTreeMap<PathBuf, Option<String>>) -> Result<(), 
     let mut operations = Vec::new();
     for (p, content) in staged {
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)?;
+            if let Err(error) = fs::create_dir_all(parent) {
+                remove_temporary_operations(&operations);
+                return Err(error.into());
+            }
         }
         let id = uuid::Uuid::new_v4();
         let tmp = p.with_file_name(format!(".athena-patch-{id}.tmp"));
         let backup = p.with_file_name(format!(".athena-patch-{id}.bak"));
         if let Some(body) = content {
-            fs::write(&tmp, body)?;
+            if let Err(error) = fs::write(&tmp, body) {
+                let _ = fs::remove_file(&tmp);
+                remove_temporary_operations(&operations);
+                return Err(error.into());
+            }
         }
         operations.push((p, tmp, backup));
     }
     // Reconstruct whether each operation writes based on prepared temp existence.
     let mut completed = Vec::<(PathBuf, Option<PathBuf>)>::new();
-    for (p, tmp, backup) in operations {
+    for (p, tmp, backup) in &operations {
         let exists = p.exists();
         let backup_path = if exists {
-            if let Err(e) = fs::rename(&p, &backup) {
+            if let Err(e) = fs::rename(p, backup) {
                 rollback(&completed);
+                remove_temporary_operations(&operations);
                 return Err(e.into());
             }
             Some(backup.clone())
@@ -255,22 +300,29 @@ fn install_transaction(staged: BTreeMap<PathBuf, Option<String>>) -> Result<(), 
             None
         };
         if tmp.exists() {
-            if let Err(e) = fs::rename(&tmp, &p) {
+            if let Err(e) = fs::rename(tmp, p) {
                 if let Some(b) = &backup_path {
-                    let _ = fs::rename(b, &p);
+                    let _ = fs::rename(b, p);
                 }
                 rollback(&completed);
+                remove_temporary_operations(&operations);
                 return Err(e.into());
             }
         }
-        completed.push((p, backup_path));
+        completed.push((p.clone(), backup_path));
     }
+    remove_temporary_operations(&operations);
     for (_, b) in completed {
         if let Some(b) = b {
             let _ = fs::remove_file(b);
         }
     }
     Ok(())
+}
+fn remove_temporary_operations(operations: &[(PathBuf, PathBuf, PathBuf)]) {
+    for (_, temporary, _) in operations {
+        let _ = fs::remove_file(temporary);
+    }
 }
 fn rollback(done: &[(PathBuf, Option<PathBuf>)]) {
     for (p, b) in done.iter().rev() {
@@ -294,7 +346,7 @@ mod tests {
         fs::write(directory.path().join("gone"), "delete me\n").unwrap();
         let patch = "*** Begin Patch\n*** Update File: existing\n@@\n-before\n+after\n*** Add File: nested/new\n+created\n*** Delete File: gone\n*** End Patch";
         let staged = preview_patch(directory.path(), patch).unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = crate::paths::strip_verbatim(&directory.path().canonicalize().unwrap());
         assert_eq!(staged[&root.join("existing")].as_deref(), Some("after\r\n"));
         assert_eq!(
             staged[&root.join("nested/new")].as_deref(),
@@ -333,5 +385,62 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(path).unwrap(), original);
         assert!(!directory.path().join("new").exists());
+    }
+
+    #[test]
+    fn hunks_match_whole_lines_and_preserve_bom_and_final_newline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.rs");
+        fs::write(&path, "\u{feff}my_foo()\nfoo()\n").unwrap();
+        let patch =
+            "*** Begin Patch\n*** Update File: source.rs\n@@\n-foo()\n+bar()\n*** End Patch";
+        apply_patch(directory.path(), patch).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "\u{feff}my_foo()\nbar()\n"
+        );
+    }
+
+    #[test]
+    fn deletion_hunks_remove_one_line_separator_and_preserve_eof_state() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, source, patch, expected) in [
+            (
+                "middle",
+                "a\nb\nc\n",
+                "*** Begin Patch\n*** Update File: middle\n@@\n-b\n*** End Patch",
+                "a\nc\n",
+            ),
+            (
+                "last",
+                "a\nb",
+                "*** Begin Patch\n*** Update File: last\n@@\n-b\n*** End Patch",
+                "a",
+            ),
+            (
+                "only",
+                "a\n",
+                "*** Begin Patch\n*** Update File: only\n@@\n-a\n*** End Patch",
+                "",
+            ),
+        ] {
+            fs::write(directory.path().join(name), source).unwrap();
+            apply_patch(directory.path(), patch).unwrap();
+            assert_eq!(
+                fs::read_to_string(directory.path().join(name)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn pure_addition_inserts_newline_separated_lines_and_keeps_trailing_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.txt");
+        fs::write(&path, "first").unwrap();
+        let patch =
+            "*** Begin Patch\n*** Update File: source.txt\n@@\n+second\n+third\n*** End Patch";
+        apply_patch(directory.path(), patch).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "first\nsecond\nthird");
     }
 }

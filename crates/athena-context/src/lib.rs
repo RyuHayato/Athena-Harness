@@ -254,4 +254,20 @@ impl ContextEngine for AthenaContextEngine {
     fn cache_telemetry(&self, session_id: &str) -> Option<athena_contract::CacheTelemetrySnapshot> {
         self.state.cache_telemetry_snapshot(session_id)
     }
+
+    fn check_budget(&self, session_id: &str) -> Result<(), AthenaError> {
+        AthenaContextEngine::check_budget(self, session_id)
+    }
+
+    fn compaction_due(&self, session_id: &str) -> bool {
+        AthenaContextEngine::compaction_due(self, session_id)
+    }
+
+    fn apply_compaction(
+        &self,
+        session_id: &str,
+        result: CompactionResult,
+    ) -> Result<Option<ConversationTurn>, AthenaError> {
+        AthenaContextEngine::apply_compaction(self, session_id, result).map(Some)
+    }
 }

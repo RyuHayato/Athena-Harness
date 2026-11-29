@@ -1,6 +1,6 @@
 //! Session-scoped tools preserve originals until a confirmed compaction boundary.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use crate::assembler::prefix_fingerprint;
@@ -136,18 +136,35 @@ impl SessionState {
             .filter(|(_, turn)| self.native_boundaries.contains(&turn.id))
             .map(|(index, turn)| (turn.id.as_str(), index))
             .collect();
+        // Only boundaries the current protocol can replay natively may hide
+        // their folded originals: signed compaction blocks round-trip on both
+        // stateful wires, while OpenAI's encrypted reasoning state is opaque
+        // to Anthropic and must keep restoring its originals.
+        let consumable: BTreeSet<usize> = self
+            .turns
+            .iter()
+            .enumerate()
+            .filter(|(_, turn)| self.native_boundaries.contains(&turn.id))
+            .filter(|(_, turn)| boundary_replays_natively(turn, self.wire_protocol))
+            .map(|(index, _)| index)
+            .collect();
         self.turns
             .iter()
             .enumerate()
             .filter(|(index, turn)| {
-                if turn.pinned || self.wire_protocol != Some(WireProtocol::OpenaiResponses) {
+                if turn.pinned {
                     return true;
                 }
-                !turn
+                match turn
                     .folded_into_turn_id
                     .as_deref()
                     .and_then(|id| boundaries.get(id))
-                    .is_some_and(|boundary| *boundary > *index)
+                {
+                    // A consumable boundary archives the original natively;
+                    // a foreign one must keep restoring its originals.
+                    Some(boundary) if *boundary > *index => !consumable.contains(boundary),
+                    _ => true,
+                }
             })
             .map(|(_, turn)| turn.clone())
             .collect()
@@ -162,10 +179,54 @@ impl SessionState {
     }
 }
 
+/// True when the boundary's opaque state replays natively on this protocol,
+/// so hiding its folded originals is safe. OpenAI encrypted reasoning state is
+/// unreadable on Anthropic; signed compaction blocks round-trip on both.
+fn boundary_replays_natively(
+    turn: &ConversationTurn,
+    wire_protocol: Option<WireProtocol>,
+) -> bool {
+    match turn.blocks.first() {
+        Some(ContentBlock::EncryptedReasoning { .. }) => {
+            wire_protocol == Some(WireProtocol::OpenaiResponses)
+        }
+        Some(ContentBlock::Compaction {
+            signature: Some(_),
+            ..
+        }) => matches!(
+            wire_protocol,
+            Some(WireProtocol::OpenaiResponses) | Some(WireProtocol::AnthropicMessages)
+        ),
+        _ => wire_protocol == Some(WireProtocol::OpenaiResponses),
+    }
+}
+
+/// Bound idle session bookkeeping; the oldest inserted session is evicted
+/// past this size so long-lived stores never grow without limit.
+const MAX_STORE_SESSIONS: usize = 512;
+
+#[derive(Default)]
+struct StoreInner {
+    sessions: BTreeMap<String, SessionState>,
+    order: VecDeque<String>,
+}
+
+fn store_entry<'a>(inner: &'a mut StoreInner, session_id: &str) -> &'a mut SessionState {
+    if !inner.sessions.contains_key(session_id) {
+        if inner.sessions.len() >= MAX_STORE_SESSIONS {
+            if let Some(oldest) = inner.order.pop_front() {
+                inner.sessions.remove(&oldest);
+            }
+        }
+        inner.order.push_back(session_id.to_owned());
+    }
+    inner.sessions.entry(session_id.to_owned()).or_default()
+}
+
 /// Clones share state, while each session id has isolated turns and mutations.
 #[derive(Clone, Default)]
 pub struct ContextStore {
-    sessions: Arc<RwLock<BTreeMap<String, SessionState>>>,
+    inner: Arc<RwLock<StoreInner>>,
 }
 
 impl ContextStore {
@@ -174,24 +235,26 @@ impl ContextStore {
     }
 
     pub fn session_snapshot(&self, session_id: &str) -> Option<SessionContextSnapshot> {
-        self.sessions
+        self.inner
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
+            .sessions
             .get(session_id)
             .map(SessionState::snapshot)
     }
 
     pub fn compaction_due(&self, session_id: &str) -> bool {
-        self.sessions
+        self.inner
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
+            .sessions
             .get(session_id)
             .is_some_and(|state| state.turns_since_compaction() >= DEFAULT_COMPACTION_INTERVAL)
     }
 
     pub(crate) fn observe_request(&self, req: &ModelInvocationRequest, policy: BudgetPolicy) {
-        let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
-        let state = sessions.entry(req.session_id.clone()).or_default();
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        let state = store_entry(&mut inner, &req.session_id);
         state.max_context_tokens = req.target.max_context_tokens;
         state.wire_protocol = Some(req.target.wire_protocol);
         state.budget_estimate = Some(estimate_budget(req, policy));
@@ -212,8 +275,8 @@ impl ContextStore {
         req: &ModelInvocationRequest,
         usage: UsageTelemetry,
     ) {
-        let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
-        let state = sessions.entry(session_id.to_owned()).or_default();
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        let state = store_entry(&mut inner, session_id);
         let key = target_key(&req.target);
         let fingerprint = prefix_fingerprint(req);
         if state.last_assembled_target_key.as_deref() == Some(key.as_str())
@@ -234,8 +297,8 @@ impl ContextStore {
     /// Record usage against the most recently assembled session target.
     /// The target and prefix identity are captured during request assembly.
     pub fn record_usage_current(&self, session_id: &str, usage: UsageTelemetry) {
-        let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
-        let Some(state) = sessions.get_mut(session_id) else {
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = inner.sessions.get_mut(session_id) else {
             return;
         };
         let (Some(key), Some(fingerprint)) = (
@@ -264,9 +327,10 @@ impl ContextStore {
         session_id: &str,
         target: &ModelTarget,
     ) -> Option<CacheTelemetry> {
-        self.sessions
+        self.inner
             .read()
             .unwrap_or_else(|p| p.into_inner())
+            .sessions
             .get(session_id)
             .and_then(|state| state.telemetry_by_target.get(&target_key(target)))
             .cloned()
@@ -274,8 +338,8 @@ impl ContextStore {
 
     /// Cumulative cache and usage telemetry across every target in this session.
     pub fn cache_telemetry_snapshot(&self, session_id: &str) -> Option<CacheTelemetrySnapshot> {
-        let sessions = self.sessions.read().unwrap_or_else(|p| p.into_inner());
-        let state = sessions.get(session_id)?;
+        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let state = inner.sessions.get(session_id)?;
         Some(crate::telemetry::session_snapshot(
             session_id,
             state.telemetry_by_target.values(),
@@ -290,9 +354,10 @@ impl ContextStore {
         session_id: &str,
         fallback: BudgetPolicy,
     ) -> BudgetPolicy {
-        self.sessions
+        self.inner
             .read()
             .unwrap_or_else(|p| p.into_inner())
+            .sessions
             .get(session_id)
             .map(SessionState::effective_budget_policy)
             .unwrap_or(fallback)
@@ -301,8 +366,9 @@ impl ContextStore {
     /// Cumulative `(input + output) tokens` and cost recorded for a session
     /// across every model target it has touched.
     pub(crate) fn cumulative_session_usage(&self, session_id: &str) -> (u64, f64) {
-        let sessions = self.sessions.read().unwrap_or_else(|p| p.into_inner());
-        sessions
+        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        inner
+            .sessions
             .get(session_id)
             .map(|state| {
                 state
@@ -326,11 +392,11 @@ impl ContextStore {
         target: &ModelTarget,
         mut turns: Vec<ConversationTurn>,
     ) -> (Vec<ConversationTurn>, Option<i64>) {
-        let mut sessions = self
-            .sessions
+        let mut inner = self
+            .inner
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
-        let state = sessions.entry(session_id.to_owned()).or_default();
+        let state = store_entry(&mut inner, session_id);
         state.max_context_tokens = target.max_context_tokens;
         state.wire_protocol = Some(target.wire_protocol);
         let extra_ids: BTreeSet<_> = state.extras.iter().map(|extra| &extra.turn.id).collect();
@@ -379,17 +445,28 @@ impl ContextStore {
                 "native compaction must return an opaque compaction or encrypted block",
             ));
         }
-        let mut sessions = self
-            .sessions
+        let mut inner = self
+            .inner
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
-        let state = sessions
+        let state = inner
+            .sessions
             .get_mut(session_id)
             .ok_or_else(|| tool_error("context_fold", "unknown session"))?;
         let ids: BTreeSet<_> = result.replaced_turn_ids.into_iter().collect();
         validate_ids(state, &ids, "context_fold", false)?;
+        // Tool transactions retire atomically: pairs of replaced turns fold
+        // with them, unless the pair itself is pinned.
+        let mut expanded = expand_tool_pairs(&state.turns, &ids);
+        expanded.retain(|id| {
+            state
+                .turns
+                .iter()
+                .find(|turn| &turn.id == id)
+                .is_some_and(|turn| !turn.pinned)
+        });
         let turn = summary_turn(state, "compact", vec![result.compacted_block]);
-        for id in ids {
+        for id in expanded {
             state.folded.insert(id, turn.id.clone());
         }
         for original in &mut state.turns {
@@ -414,6 +491,52 @@ fn summary_turn(state: &SessionState, kind: &str, blocks: Vec<ContentBlock>) -> 
         pinned: false,
         folded_into_turn_id: None,
     }
+}
+
+/// Transitively grow `seeds` across paired `(ToolUse.id, ToolResult.tool_call_id)`
+/// turns so pin/fold/compaction never split a tool transaction into orphans.
+pub(crate) fn expand_tool_pairs(
+    turns: &[ConversationTurn],
+    seeds: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    if seeds.is_empty() {
+        return seeds.clone();
+    }
+    let mut expanded = seeds.clone();
+    loop {
+        let touched_calls: BTreeSet<&str> = turns
+            .iter()
+            .filter(|turn| expanded.contains(&turn.id))
+            .flat_map(|turn| turn.blocks.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                ContentBlock::ToolResult {
+                    tool_call_id, ..
+                } => Some(tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let before = expanded.len();
+        for turn in turns {
+            if expanded.contains(&turn.id) {
+                continue;
+            }
+            let paired = turn.blocks.iter().any(|block| match block {
+                ContentBlock::ToolUse { id, .. } => touched_calls.contains(id.as_str()),
+                ContentBlock::ToolResult {
+                    tool_call_id, ..
+                } => touched_calls.contains(tool_call_id.as_str()),
+                _ => false,
+            });
+            if paired {
+                expanded.insert(turn.id.clone());
+            }
+        }
+        if expanded.len() == before {
+            break;
+        }
+    }
+    expanded
 }
 
 fn target_key(target: &ModelTarget) -> String {
@@ -649,12 +772,13 @@ impl Tool for ContextTool {
         if !args.is_object() {
             return Err(tool_error(self.kind.name(), "arguments must be an object"));
         }
-        let mut sessions = self
+        let mut inner = self
             .store
-            .sessions
+            .inner
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
-        let state = sessions
+        let state = inner
+            .sessions
             .get_mut(&ctx.session_id)
             .ok_or_else(|| tool_error(self.kind.name(), "unknown session"))?;
         let output = match self.kind {
@@ -747,6 +871,8 @@ impl Tool for ContextTool {
             ContextToolKind::Pin => {
                 let ids = turn_ids(&args, self.kind.name())?;
                 validate_ids(state, &ids, self.kind.name(), true)?;
+                // Pinning half of a tool transaction pins the whole pair.
+                let ids = expand_tool_pairs(&state.turns, &ids);
                 let pinned = match args.get("pinned") {
                     None => true,
                     Some(Value::Bool(value)) => *value,
@@ -764,6 +890,8 @@ impl Tool for ContextTool {
             }
             ContextToolKind::Fold => {
                 let ids = turn_ids(&args, self.kind.name())?;
+                // Folding one half of a tool transaction folds the whole pair.
+                let ids = expand_tool_pairs(&state.turns, &ids);
                 validate_ids(state, &ids, self.kind.name(), false)?;
                 let summary = args
                     .get("summary")

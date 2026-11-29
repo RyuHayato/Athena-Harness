@@ -552,6 +552,10 @@ fn subsequent_native_compaction_retires_earlier_boundary_and_keeps_opaque_payloa
     assert_eq!(projected.turns[0], second);
     assert_eq!(projected.turns[1].id, "tail");
     assert_eq!(engine.session_snapshot("s").unwrap().turns.len(), 5);
+    // Anthropic now projects natively-replayable boundaries too: folds into
+    // the signed compaction summary hide exactly as on OpenAI, while the
+    // fold behind the OpenAI-only encrypted boundary still restores its
+    // original because Anthropic cannot decrypt that opaque state.
     let mut cross_provider = target;
     cross_provider.wire_protocol = WireProtocol::AnthropicMessages;
     let preserved = assemble(
@@ -560,9 +564,67 @@ fn subsequent_native_compaction_retires_earlier_boundary_and_keeps_opaque_payloa
         &cross_provider,
         vec![old, next, turn("tail", "continue")],
     );
-    assert_eq!(preserved.turns.len(), 5);
-    assert_eq!(preserved.turns[1].blocks, first.blocks);
-    assert_eq!(preserved.turns[3].blocks, second.blocks);
+    assert_eq!(
+        preserved
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["old", second.id.as_str(), "tail"]
+    );
+}
+
+/// A foreign OpenAI-only encrypted boundary never hides its originals on
+/// Anthropic: the protocol cannot decrypt the opaque state, so the archival
+/// turns stay in the projection until a native compaction retires them.
+#[test]
+fn anthropic_keeps_originals_behind_openai_only_encrypted_boundaries() {
+    let engine = AthenaContextEngine::new();
+    let target = ModelTarget::gpt_6_1_sol_default();
+    let old = turn("old", "details");
+    assemble(&engine, "s", &target, vec![old.clone()]);
+    engine
+        .apply_compaction(
+            "s",
+            CompactionResult {
+                compacted_block: ContentBlock::EncryptedReasoning {
+                    encrypted_content: "opaque+/=".into(),
+                },
+                replaced_turn_ids: vec!["old".into()],
+                tokens_saved: 10,
+            },
+        )
+        .unwrap();
+    let mut anthropic = target;
+    anthropic.wire_protocol = WireProtocol::AnthropicMessages;
+    let preserved = assemble(&engine, "s", &anthropic, vec![old.clone()]);
+    assert_eq!(preserved.turns.len(), 2);
+    assert_eq!(preserved.turns[0].id, "old");
+    let boundary_id = preserved.turns[1].id.clone();
+    engine
+        .apply_compaction(
+            "s",
+            CompactionResult {
+                compacted_block: ContentBlock::Compaction {
+                    payload: "anthropic-native".into(),
+                    signature: Some("signed".into()),
+                },
+                replaced_turn_ids: vec!["old".into(), boundary_id],
+                tokens_saved: 10,
+            },
+        )
+        .unwrap();
+    let projected = assemble(&engine, "s", &anthropic, vec![old]);
+    assert_eq!(projected.turns.len(), 1);
+    match &projected.turns[0].blocks[0] {
+        ContentBlock::Compaction {
+            payload, signature, ..
+        } => {
+            assert_eq!(payload, "anthropic-native");
+            assert_eq!(signature.as_deref(), Some("signed"));
+        }
+        other => panic!("expected native compaction block, found {other:?}"),
+    }
 }
 
 #[tokio::test]

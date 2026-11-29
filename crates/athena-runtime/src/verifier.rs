@@ -15,7 +15,7 @@ pub struct ProtectedFileVerifier {
 impl ProtectedFileVerifier {
     /// Capture the protected-file baseline before implementation begins.
     pub fn snapshot(root: impl AsRef<Path>) -> Result<Self, AthenaError> {
-        let root = root.as_ref().canonicalize()?;
+        let root = normalize_windows_prefix(root.as_ref()).canonicalize()?;
         let baseline = digests(&root)?;
         Ok(Self { root, baseline })
     }
@@ -28,7 +28,7 @@ impl ProtectedFileVerifier {
         root: impl AsRef<Path>,
         approved_paths: &[PathBuf],
     ) -> Result<Vec<String>, AthenaError> {
-        let root = root.as_ref().canonicalize()?;
+        let root = normalize_windows_prefix(root.as_ref()).canonicalize()?;
         if root != self.root {
             return Err(AthenaError::Config(
                 "protected-file baseline belongs to a different workspace".into(),
@@ -38,9 +38,11 @@ impl ProtectedFileVerifier {
         let approved: Vec<String> = approved_paths
             .iter()
             .map(|p| {
-                p.strip_prefix(&root)
+                let normalized = normalize_windows_prefix(p);
+                normalized
+                    .strip_prefix(&root)
                     .map(normalize_approved)
-                    .unwrap_or_else(|_| normalize_approved(p))
+                    .unwrap_or_else(|_| normalize_approved(&normalized))
             })
             .collect();
         let mut changed = Vec::new();
@@ -81,10 +83,22 @@ impl ProtectedFileVerifier {
     }
 }
 fn normalize_approved(path: &Path) -> String {
-    path.to_string_lossy()
+    normalize_windows_prefix(path)
+        .to_string_lossy()
         .replace('\\', "/")
         .trim_start_matches("./")
         .to_owned()
+}
+/// Strip extended-length prefixes before canonical path comparisons.
+fn normalize_windows_prefix(path: &Path) -> PathBuf {
+    let value = path.to_string_lossy();
+    if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{unc}"))
+    } else if let Some(rest) = value.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
 }
 fn ignored(entry: &DirEntry) -> bool {
     if !entry.file_type().is_dir() {
@@ -98,9 +112,24 @@ fn ignored(entry: &DirEntry) -> bool {
 fn protected(path: &Path) -> bool {
     let s = path.to_string_lossy().replace('\\', "/");
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let lower = s.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+    let in_tests_tree = lower.split('/').any(|component| component == "tests")
+        && [".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go"]
+            .iter()
+            .any(|extension| lower_name.ends_with(extension));
+    let python_or_go_test_name = (lower_name.starts_with("test_") && lower_name.ends_with(".py"))
+        || lower_name.ends_with("_test.py")
+        || lower_name.ends_with("_test.go");
     (name.contains("test") && name.ends_with(".rs"))
         || name.contains(".test.")
         || name.contains(".spec.")
+        || in_tests_tree
+        || python_or_go_test_name
+        || matches!(
+            lower.as_str(),
+            ".agents/hooks.json" | "mcp_config.json" | ".agents/mcp_config.json" | "plugins.json"
+        )
         || s.starts_with(".github/workflows/")
 }
 fn digests(root: &Path) -> Result<BTreeMap<String, String>, AthenaError> {
@@ -153,6 +182,42 @@ mod tests {
             v.differences(root, &[PathBuf::from("tests/sample_test.rs")])
                 .unwrap(),
             vec![".github/workflows/ci.yml"]
+        );
+    }
+
+    #[test]
+    fn protects_test_trees_and_sensitive_configuration() {
+        for path in [
+            "tests/unit.rs",
+            "crates/example/tests/case.py",
+            "a/tests/nested/case.ts",
+            "tests/case.tsx",
+            "tests/case.js",
+            "tests/case.jsx",
+            "tests/case.go",
+            "src/test_unit.py",
+            "src/unit_test.py",
+            "src/unit_test.go",
+            ".agents/hooks.json",
+            "mcp_config.json",
+            ".agents/mcp_config.json",
+            "plugins.json",
+        ] {
+            assert!(protected(Path::new(path)), "{path} should be protected");
+        }
+        assert!(!protected(Path::new("src/ordinary.rs")));
+        assert!(!protected(Path::new("src/ordinary.py")));
+    }
+
+    #[test]
+    fn normalizes_extended_length_windows_paths() {
+        assert_eq!(
+            normalize_windows_prefix(Path::new(r"\\?\C:\repo\workspace")),
+            PathBuf::from(r"C:\repo\workspace")
+        );
+        assert_eq!(
+            normalize_windows_prefix(Path::new(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
         );
     }
 }

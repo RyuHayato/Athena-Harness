@@ -11,6 +11,8 @@ use serde_json::Value;
 
 const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com";
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Model catalogs are small JSON documents; a 4 MiB bound defeats gzip bombs.
+const DISCOVERY_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredModel {
@@ -46,7 +48,8 @@ pub async fn discover_models(
             .map_err(|_| AthenaError::Config("invalid custom discovery header name".into()))?;
         let mut value = HeaderValue::from_str(value)
             .map_err(|_| AthenaError::Config("invalid custom discovery header value".into()))?;
-        if name.as_str().eq_ignore_ascii_case("x-api-key") {
+        let lowered = name.as_str().to_ascii_lowercase();
+        if lowered == "authorization" || lowered == "x-api-key" || lowered == "api-key" {
             value.set_sensitive(true);
         }
         headers.insert(name, value);
@@ -75,10 +78,8 @@ pub async fn discover_models(
             message: format!("model discovery returned HTTP {}", response.status()),
         });
     }
-    let value: Value = response
-        .json()
-        .await
-        .map_err(|_| AthenaError::Protocol("invalid model discovery JSON".into()))?;
+    let value = crate::transport::read_json_body(response, DISCOVERY_MAX_BODY_BYTES, "model discovery")
+        .await?;
     parse_models(value)
 }
 

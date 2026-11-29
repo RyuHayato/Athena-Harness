@@ -1,5 +1,6 @@
 //! Offline hybrid memory with auditable supersession and nonblocking async access.
 
+mod curator;
 mod digest;
 mod ranking;
 mod store;
@@ -9,7 +10,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use athena_contract::{AthenaError, MemoryEngine, MemoryEntry, MemoryQuery, Tool};
+use athena_contract::{
+    AthenaError, ConversationTurn, MemoryEngine, MemoryEntry, MemoryQuery, Tool,
+};
 
 /// Cloneable handle to a single-writer SQLite memory graph.
 #[derive(Clone)]
@@ -49,5 +52,22 @@ impl MemoryEngine for AthenaMemoryStore {
 
     fn memory_tools(&self) -> Vec<Arc<dyn Tool>> {
         tools::memory_tools(self)
+    }
+
+    async fn import_markdown(&self, cwd: &Path) -> Result<(), AthenaError> {
+        self.import_markdown_files(cwd).await
+    }
+
+    async fn export_markdown(&self, cwd: &Path) -> Result<(), AthenaError> {
+        self.export_markdown_files(cwd).await
+    }
+
+    async fn curate_from_turns(
+        &self,
+        workspace: Option<&Path>,
+        session_id: &str,
+        turns: &[ConversationTurn],
+    ) -> Result<Vec<String>, AthenaError> {
+        AthenaMemoryStore::curate_from_turns(self, workspace, session_id, turns).await
     }
 }

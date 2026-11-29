@@ -212,6 +212,8 @@ function handleEvent(ev) {
     renderApprovals();
   } else if (ev.type === "approval_resolved" && pending.has(ev.request_id)) {
     pending.delete(ev.request_id); renderApprovals();
+  } else if (ev.error) {
+    segment("Error: " + ev.error + "\n", "seg-err");
   }
 }
 

@@ -90,6 +90,9 @@ struct Candidate {
 /// Exact matches retain their original semantics; fallback matching only changes
 /// CRLF/LF and a single, uniform indentation prefix on complete lines.
 pub fn preview_replace(text: &str, old: &str, new: &str) -> Result<String, AthenaError> {
+    let (bom, text) = text
+        .strip_prefix('\u{feff}')
+        .map_or(("", text), |body| ("\u{feff}", body));
     if old.is_empty() {
         return Err(error("old_string must not be empty"));
     }
@@ -97,7 +100,7 @@ pub fn preview_replace(text: &str, old: &str, new: &str) -> Result<String, Athen
     if exact.len() == 1 {
         let mut result = text.to_owned();
         result.replace_range(exact[0]..exact[0] + old.len(), new);
-        return Ok(result);
+        return Ok(format!("{bom}{result}"));
     }
     if exact.len() > 1 {
         return Err(match_error(text, &exact));
@@ -203,7 +206,7 @@ pub fn preview_replace(text: &str, old: &str, new: &str) -> Result<String, Athen
     let replacement = replacement.replace('\n', newline);
     let mut result = text.to_owned();
     result.replace_range(start..end, &replacement);
-    Ok(result)
+    Ok(format!("{bom}{result}"))
 }
 
 fn match_error(text: &str, positions: &[usize]) -> AthenaError {
@@ -232,9 +235,8 @@ pub fn str_replace(path: impl AsRef<Path>, old: &str, new: &str) -> Result<(), A
     })?;
     let result = preview_replace(&text, old, new)
         .map_err(|error| neighborhood::attach(error, "str_replace", path, &text, old, None))?;
-    fs::write(path, result).map_err(|error| {
-        neighborhood::attach(error.into(), "str_replace", path, &text, old, None)
-    })?;
+    crate::paths::atomic_write(path, result.as_bytes())
+        .map_err(|error| neighborhood::attach(error, "str_replace", path, &text, old, None))?;
     Ok(())
 }
 
@@ -307,5 +309,14 @@ mod tests {
         assert!(error.contains("21:") && error.contains("changed();"));
         assert!(!error.contains("\n1:"));
         assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn replacement_ignores_and_preserves_a_leading_bom() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bom.txt");
+        fs::write(&path, "\u{feff}old\n").unwrap();
+        str_replace(&path, "old", "new").unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "\u{feff}new\n");
     }
 }

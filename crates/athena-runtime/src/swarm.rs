@@ -1,4 +1,5 @@
 //! Bounded child sessions, optional Git worktrees, and model-callable delegation.
+use crate::store::EventStore;
 use crate::AthenaKernel;
 use async_trait::async_trait;
 use athena_contract::{
@@ -37,6 +38,13 @@ pub(crate) async fn run(
         }
     }))
     .await)
+}
+
+pub(crate) fn step_budget(phase: TaskPhase) -> usize {
+    match phase {
+        TaskPhase::Index | TaskPhase::Plan => 24,
+        TaskPhase::Implement | TaskPhase::InteractiveEdit | TaskPhase::Verify => 64,
+    }
 }
 
 async fn run_child(kernel: &AthenaKernel, cwd: PathBuf, spec: SubagentSpec) -> SubagentResult {
@@ -154,8 +162,55 @@ async fn diff_summary(path: &Path) -> Result<String, AthenaError> {
     let mut out = stat;
     out.push_str(&patch);
     if !untracked.is_empty() {
-        out.push_str("\nUntracked files:\n");
-        out.push_str(&untracked);
+        out.push_str("\nUntracked file diffs:\n");
+        let mut remaining = 64 * 1024usize;
+        let root = tokio::fs::canonicalize(path).await?;
+        for relative in untracked.lines() {
+            if remaining == 0 || relative.contains('\n') || relative.contains('\r') {
+                break;
+            }
+            let file = path.join(relative);
+            let Ok(metadata) = tokio::fs::symlink_metadata(&file).await else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                continue;
+            }
+            let Ok(real_file) = tokio::fs::canonicalize(&file).await else {
+                continue;
+            };
+            if !real_file.starts_with(&root) {
+                continue;
+            }
+            let Ok(bytes) = tokio::fs::read(real_file).await else {
+                continue;
+            };
+            let Ok(contents) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if contents.len() > 16 * 1024 {
+                continue;
+            }
+            let lines: Vec<_> = contents.lines().collect();
+            let mut diff = format!(
+                "--- /dev/null\n+++ b/{relative}\n@@ -0,0 +1,{} @@\n",
+                lines.len()
+            );
+            for line in lines {
+                diff.push('+');
+                diff.push_str(line);
+                diff.push('\n');
+            }
+            if diff.len() > remaining {
+                remaining = 0;
+                break;
+            }
+            remaining -= diff.len();
+            out.push_str(&diff);
+        }
+        if remaining == 0 {
+            out.push_str("\n[untracked diff output capped]\n");
+        }
     }
     Ok(out)
 }
@@ -210,17 +265,98 @@ fn safe_slug(slug: &str) -> String {
     }
 }
 
-pub(crate) fn tools(kernel: Arc<dyn HarnessKernel>) -> Vec<Arc<dyn Tool>> {
-    vec![
-        Arc::new(DelegateTool {
-            kernel: kernel.clone(),
-            fanout: false,
-        }),
-        Arc::new(DelegateTool {
-            kernel,
-            fanout: true,
-        }),
-    ]
+pub(crate) fn tools(
+    kernel: Arc<dyn HarnessKernel>,
+    store: EventStore,
+    swarm_depth: usize,
+) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(SessionRecallTool { store })];
+    if swarm_depth == 0 {
+        tools.extend([
+            Arc::new(DelegateTool {
+                kernel: kernel.clone(),
+                fanout: false,
+            }) as Arc<dyn Tool>,
+            Arc::new(DelegateTool {
+                kernel,
+                fanout: true,
+            }) as Arc<dyn Tool>,
+        ]);
+    }
+    tools
+}
+
+#[derive(Deserialize)]
+struct RecallArgs {
+    query: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default = "default_recall_limit")]
+    limit: usize,
+}
+
+fn default_recall_limit() -> usize {
+    5
+}
+
+struct SessionRecallTool {
+    store: EventStore,
+}
+
+#[async_trait]
+impl Tool for SessionRecallTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "session_recall".into(),
+            description: "Search past sessions for relevant solutions and return short excerpts."
+                .into(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "query":{"type":"string"},
+                    "session_id":{"type":"string","description":"Optional session to constrain the search"},
+                    "limit":{"type":"integer","minimum":1,"maximum":20,"default":5}
+                },
+                "required":["query"]
+            }),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let args: RecallArgs = serde_json::from_value(args)?;
+        let limit = args.limit.clamp(1, 20);
+        let results = self
+            .store
+            .recall_sessions(&args.query, args.session_id.as_deref(), limit)
+            .await?;
+        let results: Vec<Value> = results
+            .into_iter()
+            .map(|(summary, excerpt)| {
+                let mut excerpt: String = excerpt.chars().take(2400).collect();
+                if excerpt.len() >= 2400 {
+                    excerpt.push_str("...");
+                }
+                json!({
+                    "session_id": summary.session_id,
+                    "title": summary.title,
+                    "updated_at": summary.updated_at,
+                    "turn_count": summary.turn_count,
+                    "excerpt": excerpt
+                })
+            })
+            .collect();
+        Ok(ToolOutput {
+            output: serde_json::to_string(&results)?,
+            is_error: false,
+            metadata: Default::default(),
+        })
+    }
 }
 
 struct DelegateTool {
@@ -547,6 +683,11 @@ mod tests {
                     args["content"].as_str().unwrap(),
                 )
                 .await?;
+                tokio::fs::write(
+                    ctx.cwd.join("generated-note.txt"),
+                    args["content"].as_str().unwrap(),
+                )
+                .await?;
             }
             Ok(ToolOutput {
                 output: "ok".into(),
@@ -728,6 +869,7 @@ mod tests {
             assert_eq!(result.slug, input.slug);
             assert_eq!(result.final_response, format!("completed {}", input.prompt));
             assert!(result.diff_summary.contains(&format!("+{}", input.prompt)));
+            assert!(result.diff_summary.contains("--- /dev/null"));
             let path = result.worktree_path.as_ref().unwrap();
             assert_eq!(
                 path.parent().unwrap(),
@@ -767,6 +909,77 @@ mod tests {
             .iter()
             .filter(|r| user_prompt(r) != specs[1].prompt)
             .all(|r| r.target == ModelTarget::gpt_6_1_sol_default()));
+    }
+
+    #[test]
+    fn child_swarm_sessions_expose_recall_but_not_delegation_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = Arc::new(kernel(
+            dir.path(),
+            Arc::new(WorkerProvider::default()),
+            Arc::new(WorkerToolset::default()),
+        ));
+        let kernel: Arc<dyn HarnessKernel> = kernel;
+        let store = EventStore::open(dir.path().join("recall.sqlite")).unwrap();
+        let schemas: Vec<_> = tools(kernel, store, 1)
+            .into_iter()
+            .map(|tool| tool.schema().name)
+            .collect();
+        assert_eq!(schemas, vec!["session_recall"]);
+    }
+
+    #[tokio::test]
+    async fn session_recall_returns_a_bounded_past_session_excerpt() {
+        use crate::approvals::ApprovalQueue;
+        use athena_contract::{ConversationTurn, SandboxMode};
+        use chrono::Utc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path().join("recall.sqlite")).unwrap();
+        store
+            .create_session("past", dir.path(), "Past fix")
+            .await
+            .unwrap();
+        store
+            .append_turn(
+                "past",
+                ConversationTurn {
+                    id: "t1".into(),
+                    parent_id: None,
+                    role: TurnRole::User,
+                    blocks: vec![ContentBlock::Text {
+                        text: "Resolved semaphore timeout by bounding worker concurrency".into(),
+                        cache_control: None,
+                    }],
+                    created_at: Utc::now(),
+                    pinned: false,
+                    folded_into_turn_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let tool = SessionRecallTool { store };
+        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ToolExecutionContext {
+            session_id: "current".into(),
+            cwd: dir.path().to_owned(),
+            worktree_path: None,
+            sandbox_mode: SandboxMode::Restricted,
+            edit_strategy: EditStrategy::ApplyPatch,
+            approval_gate: Arc::new(ApprovalQueue::new("current", events)),
+        };
+        let result = tool
+            .execute(json!({"query":"semaphore timeout"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        let recalled: Vec<Value> = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(recalled[0]["title"], "Past fix");
+        assert_eq!(
+            recalled[0]["excerpt"],
+            "Resolved semaphore timeout by bounding worker concurrency"
+        );
     }
 
     #[tokio::test]

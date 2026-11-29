@@ -23,6 +23,16 @@ use tokio::task::JoinHandle;
 /// Keep the JSON argument below common Windows command-line and Unix per-argument limits.
 const DEFAULT_SDK_REQUEST_LIMIT: usize = 20 * 1024;
 
+/// Prompts larger than this ride over piped stdin instead of argv, avoiding
+/// the 32K UTF-16 `CreateProcessW` cap and the 8K `.cmd` shim limit alike.
+const STDIN_PROMPT_THRESHOLD_UTF16: usize = 8_000;
+
+/// Upper bound for one streamed tool-argument accumulation.
+const MAX_TOOL_ARGUMENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default quiet period after which a silent CLI child is considered hung.
+const DEFAULT_LINE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[cfg(any(windows, test))]
 const WINDOWS_COMMAND_LINE_LIMIT: usize = 32_767;
 
@@ -115,7 +125,10 @@ async def main():
         emit({"type":"error", "code":"antigravity_sdk_unavailable", "message":"Could not load google.antigravity Agent and LocalAgentConfig", "exception_type":type(exc).__name__})
         return 2
     try:
-        request = json.loads(sys.argv[1])
+        payload = sys.argv[1] if len(sys.argv) > 1 else "-"
+        # A "-" payload means the request arrived over piped stdin, which
+        # bypasses the Windows CreateProcessW and .cmd argument limits.
+        request = json.loads(sys.stdin.read() if payload == "-" else payload)
         target = request.get("target", {})
         system_parts = [text_of(block) for block in request.get("static_system_blocks", [])]
         tools = request.get("tools", [])
@@ -227,6 +240,7 @@ pub struct CliBridge {
     python_path: Option<PathBuf>,
     sdk_request_limit: usize,
     sdk_script_override: Option<String>,
+    line_idle_timeout: Duration,
 }
 
 impl Default for CliBridge {
@@ -241,6 +255,7 @@ impl Default for CliBridge {
             python_path: None,
             sdk_request_limit: DEFAULT_SDK_REQUEST_LIMIT,
             sdk_script_override: None,
+            line_idle_timeout: DEFAULT_LINE_IDLE_TIMEOUT,
         }
     }
 }
@@ -298,7 +313,15 @@ impl CliBridge {
         self
     }
 
-    fn command(&self, req: &ModelInvocationRequest) -> Result<Command, AthenaError> {
+    /// Abort a child that streams no output line for this long (default 120s).
+    pub fn with_line_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.line_idle_timeout = timeout;
+        self
+    }
+
+    /// Build the child command plus any payload that must be delivered over
+    /// piped stdin (`Some(payload)` means argv carries `-` placeholders).
+    fn command(&self, req: &ModelInvocationRequest) -> Result<(Command, Option<String>), AthenaError> {
         let kind = self
             .kind
             .or_else(|| req.target.base_url.as_deref().and_then(CliKind::parse))
@@ -309,19 +332,12 @@ impl CliBridge {
                     req.target.provider_id
                 ))
             })?;
-        // Preserve every block, including opaque reasoning and signed thinking.
-        let (executable, arguments) = if kind == CliKind::AntigravitySdk {
-            let serialized = serde_json::to_vec(req)?;
+        // Never leak credential-bearing custom headers into the child's argv.
+        let mut sanitized = req.clone();
+        sanitized.target.custom_headers.clear();
+        let (executable, arguments, stdin_payload) = if kind == CliKind::AntigravitySdk {
+            let serialized = serde_json::to_vec(&sanitized)?;
             let character_count = String::from_utf8_lossy(&serialized).encode_utf16().count();
-            if character_count > self.sdk_request_limit {
-                return Err(AthenaError::Config(format!(
-                    "serialized Antigravity SDK request exceeds the {}-character process argument limit",
-                    self.sdk_request_limit
-                )));
-            }
-            let serialized = String::from_utf8(serialized).map_err(|error| {
-                AthenaError::Config(format!("request JSON was not UTF-8: {error}"))
-            })?;
             let script = self
                 .sdk_script_override
                 .as_deref()
@@ -331,40 +347,87 @@ impl CliBridge {
                 .clone()
                 .or_else(|| self.executables.get(&kind).cloned())
                 .unwrap_or_else(|| PathBuf::from("python"));
-            (
-                executable,
-                vec!["-u".into(), "-c".into(), script.into(), serialized],
-            )
+            if character_count > DEFAULT_SDK_REQUEST_LIMIT {
+                // Oversized requests ride stdin; the script reads "-" from argv.
+                let serialized = String::from_utf8(serialized).map_err(|error| {
+                    AthenaError::Config(format!("request JSON was not UTF-8: {error}"))
+                })?;
+                (
+                    executable,
+                    vec!["-u".into(), "-c".into(), script.into(), "-".into()],
+                    Some(serialized),
+                )
+            } else if character_count > self.sdk_request_limit {
+                return Err(AthenaError::Config(format!(
+                    "serialized Antigravity SDK request exceeds the {}-character process argument limit",
+                    self.sdk_request_limit
+                )));
+            } else {
+                let serialized = String::from_utf8(serialized).map_err(|error| {
+                    AthenaError::Config(format!("request JSON was not UTF-8: {error}"))
+                })?;
+                (
+                    executable,
+                    vec!["-u".into(), "-c".into(), script.into(), serialized],
+                    None,
+                )
+            }
         } else {
             let prompt = serde_json::to_string(&json!({
-                "system": req.static_system_blocks,
-                "tools": req.tools,
-                "conversation": req.turns,
+                "system": sanitized.static_system_blocks,
+                "tools": sanitized.tools,
+                "conversation": sanitized.turns,
             }))?;
             let executable = self
                 .executables
                 .get(&kind)
                 .cloned()
                 .unwrap_or_else(|| PathBuf::from(kind.executable()));
-            (executable, kind.arguments(prompt))
+            if prompt.encode_utf16().count() > STDIN_PROMPT_THRESHOLD_UTF16 {
+                // claude/agy read the prompt from stdin when `-p` has no
+                // value; codex reads a literal `-` prompt from stdin.
+                let arguments = match kind {
+                    CliKind::Codex => vec!["exec".into(), "--json".into(), "-".into()],
+                    CliKind::Claude | CliKind::Antigravity => vec![
+                        "-p".into(),
+                        "--output-format".into(),
+                        "stream-json".into(),
+                        "--verbose".into(),
+                    ],
+                    CliKind::AntigravitySdk => unreachable!("handled above"),
+                };
+                (executable, arguments, Some(prompt))
+            } else {
+                let mut arguments = kind.arguments(prompt);
+                // `claude -p --output-format stream-json` requires --verbose
+                // when talking to the real CLI in non-interactive mode.
+                if kind == CliKind::Claude {
+                    arguments.push("--verbose".into());
+                }
+                (executable, arguments, None)
+            }
         };
         #[cfg(windows)]
-        if kind == CliKind::AntigravitySdk {
+        if kind == CliKind::AntigravitySdk && stdin_payload.is_none() {
             validate_windows_command_line(executable.as_os_str(), &arguments)?;
         }
         let mut command = Command::new(executable);
         command.args(arguments);
         command
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if stdin_payload.is_some() {
+            command.stdin(Stdio::piped());
+        } else {
+            command.stdin(Stdio::null());
+        }
         if kind == CliKind::AntigravitySdk {
             if let Some(path) = &self.python_path {
                 command.env("PYTHONPATH", path);
             }
         }
         command.kill_on_drop(true);
-        Ok(command)
+        Ok((command, stdin_payload))
     }
 }
 
@@ -376,7 +439,8 @@ impl ProviderAdapter for CliBridge {
 
     async fn stream(&self, req: ModelInvocationRequest) -> Result<DeltaStream, AthenaError> {
         let provider = req.target.provider_id.clone();
-        let mut child = self.command(&req)?.spawn().map_err(|error| {
+        let (mut command, stdin_payload) = self.command(&req)?;
+        let mut child = command.spawn().map_err(|error| {
             provider_error(
                 &provider,
                 format!("could not spawn authenticated CLI: {error}"),
@@ -390,6 +454,17 @@ impl ProviderAdapter for CliBridge {
             .stderr
             .take()
             .ok_or_else(|| provider_error(&provider, "missing stderr"))?;
+        if let Some(payload) = stdin_payload {
+            if let Some(mut stdin) = child.stdin.take() {
+                // Deliver off the hot path so an unread pipe can never stall
+                // the stream; a killed child simply fails the write.
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let _written = stdin.write_all(payload.as_bytes()).await;
+                    let _flush = stdin.flush().await;
+                });
+            }
+        }
         let state = CliStreamState {
             child,
             stdout: BufReader::new(stdout),
@@ -400,6 +475,7 @@ impl ProviderAdapter for CliBridge {
             done: false,
             post_eof_timeout: self.post_eof_timeout,
             max_line_bytes: self.max_line_bytes,
+            line_idle_timeout: self.line_idle_timeout,
         };
         Ok(Box::pin(stream::unfold(state, |mut state| async move {
             let next = state.next().await;
@@ -433,6 +509,7 @@ struct CliStreamState {
     done: bool,
     post_eof_timeout: Duration,
     max_line_bytes: usize,
+    line_idle_timeout: Duration,
 }
 
 impl CliStreamState {
@@ -444,8 +521,25 @@ impl CliStreamState {
             if self.done {
                 return None;
             }
-            match read_bounded_line(&mut self.stdout, self.max_line_bytes).await {
-                Ok(Some(line)) => match self.parser.parse_line(&line) {
+            let read =
+                tokio::time::timeout(
+                    self.line_idle_timeout,
+                    read_bounded_line(&mut self.stdout, self.max_line_bytes),
+                )
+                .await;
+            match read {
+                Err(_elapsed) => {
+                    self.done = true;
+                    let _ = self.child.start_kill();
+                    return Some(Err(provider_error(
+                        &self.provider,
+                        format!(
+                            "CLI produced no output within the configured {:?} idle timeout",
+                            self.line_idle_timeout
+                        ),
+                    )));
+                }
+                Ok(Ok(Some(line))) => match self.parser.parse_line(&line) {
                     Ok(deltas) => self.pending.extend(deltas),
                     Err(error) => {
                         self.done = true;
@@ -453,12 +547,12 @@ impl CliStreamState {
                         return Some(Err(error));
                     }
                 },
-                Err(error) => {
+                Ok(Err(error)) => {
                     self.done = true;
                     let _ = self.child.start_kill();
                     return Some(Err(provider_error(&self.provider, error.to_string())));
                 }
-                Ok(None) => {
+                Ok(Ok(None)) => {
                     self.done = true;
                     let status =
                         tokio::time::timeout(self.post_eof_timeout, self.child.wait()).await;
@@ -573,8 +667,21 @@ impl StderrDrain {
             .iter()
             .copied()
             .collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        redact_secrets(&String::from_utf8_lossy(&bytes))
     }
+}
+
+/// Credential-shaped substrings never reach operator-visible diagnostics.
+fn redact_secrets(text: &str) -> String {
+    static SK_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static BEARER_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let sk = SK_PATTERN
+        .get_or_init(|| regex::Regex::new(r"sk-[A-Za-z0-9_-]{4,}").expect("redaction pattern"));
+    let bearer = BEARER_PATTERN.get_or_init(|| {
+        regex::Regex::new(r"(?i)bearer[ \t]+[A-Za-z0-9._~+/=-]+").expect("redaction pattern")
+    });
+    let redacted = sk.replace_all(text, "sk-[REDACTED]");
+    bearer.replace_all(&redacted, "Bearer [REDACTED]").into_owned()
 }
 
 impl Drop for StderrDrain {
@@ -609,6 +716,9 @@ pub struct CliJsonlParser {
     output_tokens: u64,
     cached_input_tokens: u64,
     cost_usd: f64,
+    /// Bit-level snapshot of the last emitted usage so identical repeats are
+    /// suppressed (`Option` distinguishes "nothing emitted yet").
+    last_emitted_usage: Option<(u64, u64, u64, u64)>,
 }
 
 impl CliJsonlParser {
@@ -706,8 +816,18 @@ impl CliJsonlParser {
                                 "CLI tool argument delta has no content_block_start".into(),
                             )
                         })?;
-                        tool.arguments
-                            .push_str(delta["partial_json"].as_str().unwrap_or_default());
+                        let fragment = delta["partial_json"].as_str().unwrap_or_default();
+                        if tool
+                            .arguments
+                            .len()
+                            .saturating_add(fragment.len())
+                            > MAX_TOOL_ARGUMENT_BYTES
+                        {
+                            return Err(AthenaError::Protocol(
+                                "CLI tool arguments exceeded 16 MiB".into(),
+                            ));
+                        }
+                        tool.arguments.push_str(fragment);
                     }
                     _ => {}
                 }
@@ -958,6 +1078,9 @@ impl CliJsonlParser {
 
     fn usage(&mut self, usage: &Value, output: &mut Vec<StreamDelta>) {
         // Usage events are provider snapshots, matching the HTTP adapters.
+        // Emit only when the snapshot changes so repeated usage records
+        // (message_start, message_delta, result, ...) are never triple-counted
+        // by downstream telemetry.
         self.emitted_usage = true;
         if let Some(tokens) = usage["input_tokens"].as_u64() {
             self.input_tokens = tokens;
@@ -979,6 +1102,16 @@ impl CliJsonlParser {
         if let Some(cost) = usage["cost_usd"].as_f64() {
             self.cost_usd = cost;
         }
+        let snapshot = (
+            self.input_tokens,
+            self.output_tokens,
+            self.cached_input_tokens,
+            self.cost_usd.to_bits(),
+        );
+        if self.last_emitted_usage == Some(snapshot) {
+            return;
+        }
+        self.last_emitted_usage = Some(snapshot);
         output.push(StreamDelta::Usage {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
@@ -1063,11 +1196,16 @@ mod tests {
                 vec!["-p", &prompt, "--output-format", "stream-json"]
             );
         }
-        let command = CliBridge::new()
-            .command(&request("claude"))
-            .expect("command");
+        let (command, stdin_payload) =
+            CliBridge::new()
+                .command(&request("claude"))
+                .expect("command");
+        assert!(stdin_payload.is_none());
         assert_eq!(command.as_std().get_program(), "claude");
-        assert_eq!(command.as_std().get_args().count(), 4);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        // `claude -p --output-format stream-json` needs --verbose.
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[4], "--verbose");
     }
 
     #[test]
@@ -1076,7 +1214,11 @@ mod tests {
             assert_eq!(CliKind::parse(alias), Some(CliKind::AntigravitySdk));
         }
         let bridge = CliBridge::new().with_python_interpreter("python");
-        let command = bridge.command(&request("agy-sdk")).expect("sdk command");
+        let (command, stdin_payload) =
+            bridge
+                .command(&request("agy-sdk"))
+                .expect("sdk command");
+        assert!(stdin_payload.is_none());
         assert_eq!(command.as_std().get_program(), "python");
         let args: Vec<_> = command.as_std().get_args().collect();
         assert_eq!(args[0], "-u");
@@ -1463,6 +1605,22 @@ class Agent:
                 }
                 std::process::exit(0);
             }
+            "silent" => {
+                // Never writes to stdout: exercises the per-line idle timeout.
+                std::thread::sleep(Duration::from_secs(5));
+                std::process::exit(0);
+            }
+            "stdin_echo" => {
+                // Echoes the piped request size back as a text delta.
+                use std::io::Read;
+                let mut payload = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut payload)
+                    .expect("read piped payload");
+                println!(r#"{{"type":"text","text":"received-{}"}}"#, payload.len());
+                std::io::stdout().flush().expect("delta");
+                std::process::exit(0);
+            }
             "success" => {
                 print!(r#"{{"type":"text","text":"complete"}}"#);
                 std::io::stdout().flush().expect("delta");
@@ -1515,6 +1673,7 @@ class Agent:
             done: false,
             post_eof_timeout: Duration::from_millis(250),
             max_line_bytes: 1024,
+            line_idle_timeout: Duration::from_secs(120),
         }
     }
 

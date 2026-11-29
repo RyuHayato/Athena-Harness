@@ -13,11 +13,13 @@ use athena_contract::{
 };
 use serde_json::{json, Value};
 
+use crate::paths::{normalize_canonical_path, strip_verbatim_prefix};
+
 const MAX_FRONTMATTER: usize = 65_536;
 
 /// Return the closest directory first, ending at the Git repository boundary.
 pub fn workspace_hierarchy(cwd: &Path) -> Result<Vec<PathBuf>, AthenaError> {
-    let cwd = fs::canonicalize(cwd)?;
+    let cwd = normalize_canonical_path(cwd)?;
     if !cwd.is_dir() {
         return Err(AthenaError::Config(
             "customization working directory must be a directory".into(),
@@ -34,24 +36,183 @@ pub fn workspace_hierarchy(cwd: &Path) -> Result<Vec<PathBuf>, AthenaError> {
     Ok(paths)
 }
 
+#[derive(Debug, Default, Clone)]
+struct FilterSpec {
+    include_only: Option<HashSet<String>>,
+    exclude: HashSet<String>,
+}
+
+impl FilterSpec {
+    fn from_object(map: &serde_json::Map<String, Value>) -> Self {
+        let include_only = map
+            .get("include_only")
+            .or_else(|| map.get("includeOnly"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<HashSet<_>>()
+            });
+        let exclude = map
+            .get("exclude")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        Self {
+            include_only,
+            exclude,
+        }
+    }
+
+    fn allows(&self, name: &str, dir_name: Option<&str>) -> bool {
+        let excluded = self.exclude.contains(name)
+            || dir_name.is_some_and(|d| self.exclude.contains(d));
+        if excluded {
+            return false;
+        }
+        if let Some(include) = &self.include_only {
+            return include.contains(name)
+                || dir_name.is_some_and(|d| include.contains(d));
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DeclaredEntry {
+    path: PathBuf,
+    filter: FilterSpec,
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    } else if raw == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_declared_path(raw: &str, base: &Path, repo_root: Option<&Path>) -> PathBuf {
+    let expanded = expand_tilde_path(raw);
+    if expanded.is_absolute() {
+        return expanded;
+    }
+    let primary = base.join(&expanded);
+    if primary.exists() {
+        return primary;
+    }
+    if let Some(root) = repo_root {
+        let fallback = root.join(&expanded);
+        if fallback.exists() {
+            return fallback;
+        }
+    }
+    primary
+}
+
+fn read_plugin_config_overrides(directories: &[PathBuf], global: Option<&Path>) -> BTreeMap<String, bool> {
+    let mut overrides = BTreeMap::new();
+    // Global first, then outer-to-inner workspace so closer configs win.
+    let mut candidates = Vec::new();
+    if let Some(global) = global {
+        candidates.push(global.join("config.json"));
+    }
+    for dir in directories.iter().rev() {
+        candidates.push(dir.join("config.json"));
+        candidates.push(dir.join(".agents/config.json"));
+    }
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        let Some(plugins) = value.get("plugins").and_then(Value::as_object) else { continue };
+        for (name, entry) in plugins {
+            if let Some(enabled) = entry.as_bool() {
+                overrides.insert(name.clone(), enabled);
+            } else if let Some(enabled) = entry.get("enabled").and_then(Value::as_bool) {
+                overrides.insert(name.clone(), enabled);
+            }
+        }
+    }
+    overrides
+}
+
+fn plugin_is_enabled(plugin_dir: &Path, config_overrides: &BTreeMap<String, bool>) -> bool {
+    let dir_name = plugin_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let mut manifest_name: Option<String> = None;
+    let mut manifest_disabled = false;
+    let manifest_path = plugin_dir.join("plugin.json");
+    if manifest_path.is_file() {
+        if let Ok(bytes) = fs::read(&manifest_path) {
+            if let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) {
+                manifest_name = manifest
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if manifest.get("disabled").and_then(Value::as_bool) == Some(true)
+                    || manifest.get("enabled").and_then(Value::as_bool) == Some(false)
+                {
+                    manifest_disabled = true;
+                }
+            }
+        }
+    }
+    if let Some(name) = manifest_name.as_deref() {
+        if let Some(&enabled) = config_overrides.get(name) {
+            return enabled;
+        }
+    }
+    if let Some(name) = dir_name.as_deref() {
+        if let Some(&enabled) = config_overrides.get(name) {
+            return enabled;
+        }
+    }
+    !manifest_disabled
+}
+
 /// The global argument is the config directory itself; None disables global discovery.
 /// Earlier discoveries win when a skill or MCP server has the same name.
 pub fn load(cwd: &Path, global: Option<&Path>) -> Result<CustomizationBundle, AthenaError> {
     let hierarchy = workspace_hierarchy(cwd)?;
-    let mut discovery = Discovery::default();
+    let repo_root = hierarchy.last().cloned();
+    let plugin_overrides = read_plugin_config_overrides(&hierarchy, global);
+    let mut discovery = Discovery {
+        repo_root,
+        plugin_overrides,
+        ..Default::default()
+    };
     for directory in &hierarchy {
         discovery.scan_workspace(directory)?;
     }
     for directory in &hierarchy {
         discovery.scan_declarations(directory)?;
+        discovery.scan_plugins_directory(&directory.join(".agents/plugins"))?;
         discovery.mcp(&directory.join("mcp_config.json"))?;
         discovery.mcp(&directory.join(".agents/mcp_config.json"))?;
     }
     if let Some(global) = global {
         if global.is_dir() {
             discovery.scan_workspace(global)?;
-            discovery.scan_plugin(global)?;
+            discovery.scan_plugin(global, &FilterSpec::default(), false)?;
             discovery.scan_declarations(global)?;
+            discovery.scan_plugins_directory(&global.join("plugins"))?;
         }
     }
     Ok(discovery.bundle)
@@ -64,6 +225,8 @@ struct Discovery {
     skills: HashSet<PathBuf>,
     skill_names: HashSet<String>,
     plugins: HashSet<PathBuf>,
+    repo_root: Option<PathBuf>,
+    plugin_overrides: BTreeMap<String, bool>,
 }
 
 impl Discovery {
@@ -71,7 +234,7 @@ impl Discovery {
         if !path.is_file() {
             return Ok(());
         }
-        let path = fs::canonicalize(path)?;
+        let path = normalize_canonical_path(path)?;
         if self.rules.insert(path.clone()) {
             let markdown = fs::read_to_string(&path)?;
             self.bundle.merged_rules_markdown.push_str(&format!(
@@ -83,7 +246,14 @@ impl Discovery {
         Ok(())
     }
 
-    fn skill(&mut self, path: &Path) -> Result<(), AthenaError> {
+    fn skill_filtered(&mut self, path: &Path, filter: &FilterSpec) -> Result<(), AthenaError> {
+        let dir_name = if path.is_dir() {
+            path.file_name().map(|n| n.to_string_lossy().into_owned())
+        } else {
+            path.parent()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned())
+        };
         let path = if path.is_dir() {
             path.join("SKILL.md")
         } else {
@@ -92,16 +262,17 @@ impl Discovery {
         if !path.is_file() {
             return Ok(());
         }
-        let path = fs::canonicalize(path)?;
-        if self.skills.insert(path.clone()) {
-            let (name, description) = read_skill_metadata(&path)?;
-            if self.skill_names.insert(name.clone()) {
-                self.bundle.discovered_skills.push(SkillSummary {
-                    name,
-                    description,
-                    skill_md_path: path,
-                });
-            }
+        let path = normalize_canonical_path(&path)?;
+        let (name, description) = read_skill_metadata(&path)?;
+        if !filter.allows(&name, dir_name.as_deref()) {
+            return Ok(());
+        }
+        if self.skills.insert(path.clone()) && self.skill_names.insert(name.clone()) {
+            self.bundle.discovered_skills.push(SkillSummary {
+                name,
+                description,
+                skill_md_path: path,
+            });
         }
         Ok(())
     }
@@ -115,14 +286,14 @@ impl Discovery {
         Ok(())
     }
 
-    fn skills_directory(&mut self, path: &Path) -> Result<(), AthenaError> {
+    fn skills_directory(&mut self, path: &Path, filter: &FilterSpec) -> Result<(), AthenaError> {
         for entry in sorted_entries(path)? {
             if entry.is_dir()
                 && !entry
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().starts_with('.'))
             {
-                self.skill(&entry)?;
+                self.skill_filtered(&entry, filter)?;
             }
         }
         Ok(())
@@ -132,35 +303,74 @@ impl Discovery {
         self.rule(&directory.join("GEMINI.md"))?;
         self.rule(&directory.join("AGENTS.md"))?;
         self.rules_directory(&directory.join(".agents/rules"))?;
-        self.skills_directory(&directory.join(".agents/skills"))
+        self.skills_directory(&directory.join(".agents/skills"), &FilterSpec::default())
     }
 
-    fn scan_plugin(&mut self, directory: &Path) -> Result<(), AthenaError> {
+    fn scan_plugins_directory(&mut self, path: &Path) -> Result<(), AthenaError> {
+        for entry in sorted_entries(path)? {
+            if entry.is_dir()
+                && !entry
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            {
+                self.scan_plugin(&entry, &FilterSpec::default(), true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_plugin(
+        &mut self,
+        directory: &Path,
+        filter: &FilterSpec,
+        check_enabled: bool,
+    ) -> Result<(), AthenaError> {
         if !directory.is_dir() {
             return Ok(());
         }
-        let canonical = fs::canonicalize(directory)?;
+        if check_enabled && !plugin_is_enabled(directory, &self.plugin_overrides) {
+            return Ok(());
+        }
+        let dir_name = directory
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let manifest_name = fs::read(directory.join("plugin.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned));
+        let effective_name = manifest_name
+            .as_deref()
+            .or(dir_name.as_deref())
+            .unwrap_or_default();
+        if !filter.allows(effective_name, dir_name.as_deref()) {
+            return Ok(());
+        }
+        let canonical = normalize_canonical_path(directory)?;
         if !self.plugins.insert(canonical) {
             return Ok(());
         }
         self.scan_workspace(directory)?;
         self.rules_directory(&directory.join("rules"))?;
-        self.skills_directory(&directory.join("skills"))?;
+        self.skills_directory(&directory.join("skills"), &FilterSpec::default())?;
         self.mcp(&directory.join("mcp_config.json"))
     }
 
     fn scan_declarations(&mut self, directory: &Path) -> Result<(), AthenaError> {
+        let repo_root = self.repo_root.clone();
         for filename in ["skills.json", ".agents/skills.json"] {
-            for path in declared_paths(&directory.join(filename), "skills")? {
-                self.skill(&path)?;
-                if path.is_dir() && !path.join("SKILL.md").is_file() {
-                    self.skills_directory(&path)?;
+            for entry in declared_entries(&directory.join(filename), "skills", repo_root.as_deref())?
+            {
+                self.skill_filtered(&entry.path, &entry.filter)?;
+                if entry.path.is_dir() && !entry.path.join("SKILL.md").is_file() {
+                    self.skills_directory(&entry.path, &entry.filter)?;
                 }
             }
         }
         for filename in ["plugins.json", ".agents/plugins.json"] {
-            for path in declared_paths(&directory.join(filename), "plugins")? {
-                self.scan_plugin(&path)?;
+            for entry in
+                declared_entries(&directory.join(filename), "plugins", repo_root.as_deref())?
+            {
+                self.scan_plugin(&entry.path, &entry.filter, true)?;
             }
         }
         Ok(())
@@ -200,37 +410,102 @@ fn sorted_entries(path: &Path) -> Result<Vec<PathBuf>, AthenaError> {
     Ok(paths)
 }
 
-/// Local manifests accept arrays, wrapped arrays, or name-keyed path objects.
-/// Disabled entries are skipped. Remote sources must be installed first.
-pub fn declared_paths(manifest: &Path, key: &str) -> Result<Vec<PathBuf>, AthenaError> {
+fn declared_entries(
+    manifest: &Path,
+    key: &str,
+    repo_root: Option<&Path>,
+) -> Result<Vec<DeclaredEntry>, AthenaError> {
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    collect_manifest(manifest, key, repo_root, &mut visited, &mut out)?;
+    Ok(out)
+}
+
+fn collect_manifest(
+    manifest: &Path,
+    key: &str,
+    repo_root: Option<&Path>,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<DeclaredEntry>,
+) -> Result<(), AthenaError> {
     if !manifest.is_file() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let value: Value = serde_json::from_slice(&fs::read(manifest)?)?;
-    let value = value.get(key).unwrap_or(&value);
+    let canonical = normalize_canonical_path(manifest)?;
+    if !visited.insert(canonical) {
+        return Ok(());
+    }
+    let root_value: Value = serde_json::from_slice(&fs::read(manifest)?)?;
     let base = manifest.parent().unwrap_or(Path::new("."));
-    let mut paths = Vec::new();
-    fn collect(value: &Value, base: &Path, paths: &mut Vec<PathBuf>) {
+    let root_filter = root_value
+        .as_object()
+        .map(FilterSpec::from_object)
+        .unwrap_or_default();
+
+    // Process `inherits` first so child entries take precedence (or merge cleanly).
+    if let Some(inherits) = root_value.get("inherits") {
+        let targets: Vec<&str> = match inherits {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for target in targets {
+            let mut inherited_path = resolve_declared_path(target, base, repo_root);
+            if inherited_path.is_dir() {
+                let candidate = inherited_path.join(format!("{key}.json"));
+                if candidate.is_file() {
+                    inherited_path = candidate;
+                }
+            }
+            collect_manifest(&inherited_path, key, repo_root, visited, out)?;
+        }
+    }
+
+    let value = root_value.get(key).unwrap_or(&root_value);
+    fn collect(
+        value: &Value,
+        base: &Path,
+        repo_root: Option<&Path>,
+        inherited_filter: &FilterSpec,
+        out: &mut Vec<DeclaredEntry>,
+    ) {
         match value {
-            Value::String(path) => paths.push(base.join(path)),
+            Value::String(path) => out.push(DeclaredEntry {
+                path: resolve_declared_path(path, base, repo_root),
+                filter: inherited_filter.clone(),
+            }),
             Value::Array(items) => {
                 for item in items {
-                    collect(item, base, paths);
+                    collect(item, base, repo_root, inherited_filter, out);
                 }
             }
             Value::Object(map) => {
-                if map.get("enabled") == Some(&Value::Bool(false)) {
+                if map.get("enabled") == Some(&Value::Bool(false))
+                    || map.get("disabled") == Some(&Value::Bool(true))
+                {
                     return;
                 }
+                let local_filter = merge_filter(inherited_filter, &FilterSpec::from_object(map));
                 if let Some(path) = ["path", "root", "localPath", "installPath"]
                     .iter()
-                    .find_map(|key| map.get(*key).and_then(Value::as_str))
+                    .find_map(|field| map.get(*field).and_then(Value::as_str))
                 {
-                    paths.push(base.join(path));
+                    out.push(DeclaredEntry {
+                        path: resolve_declared_path(path, base, repo_root),
+                        filter: local_filter,
+                    });
                 } else {
-                    for (key, value) in map {
-                        if key != "enabled" {
-                            collect(value, base, paths);
+                    for (field, child) in map {
+                        if !matches!(
+                            field.as_str(),
+                            "enabled"
+                                | "disabled"
+                                | "inherits"
+                                | "include_only"
+                                | "includeOnly"
+                                | "exclude"
+                        ) {
+                            collect(child, base, repo_root, &local_filter, out);
                         }
                     }
                 }
@@ -238,8 +513,32 @@ pub fn declared_paths(manifest: &Path, key: &str) -> Result<Vec<PathBuf>, Athena
             _ => {}
         }
     }
-    collect(value, base, &mut paths);
-    Ok(paths)
+    collect(value, base, repo_root, &root_filter, out);
+    Ok(())
+}
+
+fn merge_filter(parent: &FilterSpec, child: &FilterSpec) -> FilterSpec {
+    let include_only = match (&parent.include_only, &child.include_only) {
+        (Some(p), Some(c)) => Some(p.intersection(c).cloned().collect()),
+        (Some(p), None) => Some(p.clone()),
+        (None, Some(c)) => Some(c.clone()),
+        (None, None) => None,
+    };
+    let mut exclude = parent.exclude.clone();
+    exclude.extend(child.exclude.iter().cloned());
+    FilterSpec {
+        include_only,
+        exclude,
+    }
+}
+
+/// Local manifests accept arrays, wrapped arrays, or name-keyed path objects.
+/// Disabled entries are skipped. Remote sources must be installed first.
+pub fn declared_paths(manifest: &Path, key: &str) -> Result<Vec<PathBuf>, AthenaError> {
+    Ok(declared_entries(manifest, key, None)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect())
 }
 
 pub fn plugin_roots(cwd: &Path) -> Result<Vec<PathBuf>, AthenaError> {
@@ -251,21 +550,51 @@ pub fn plugin_roots_with_global(
     cwd: &Path,
     global: Option<&Path>,
 ) -> Result<Vec<PathBuf>, AthenaError> {
-    let mut directories = workspace_hierarchy(cwd)?;
-    if let Some(global) = global {
-        directories.push(global.to_path_buf());
-    }
+    let hierarchy = workspace_hierarchy(cwd)?;
+    let repo_root = hierarchy.last().cloned();
+    let overrides = read_plugin_config_overrides(&hierarchy, global);
     let mut seen = HashSet::new();
     let mut roots = Vec::new();
-    for directory in directories {
+    let mut push_plugin = |path: PathBuf| -> Result<(), AthenaError> {
+        if path.is_dir() && plugin_is_enabled(&path, &overrides) {
+            let canonical = normalize_canonical_path(&path)?;
+            if seen.insert(canonical.clone()) {
+                roots.push(canonical);
+            }
+        }
+        Ok(())
+    };
+    for directory in &hierarchy {
         for filename in ["plugins.json", ".agents/plugins.json"] {
-            for path in declared_paths(&directory.join(filename), "plugins")? {
-                if path.is_dir() {
-                    let canonical = fs::canonicalize(path)?;
-                    if seen.insert(canonical.clone()) {
-                        roots.push(canonical);
-                    }
-                }
+            for entry in
+                declared_entries(&directory.join(filename), "plugins", repo_root.as_deref())?
+            {
+                push_plugin(entry.path)?;
+            }
+        }
+        for entry in sorted_entries(&directory.join(".agents/plugins"))? {
+            if entry.is_dir()
+                && !entry
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            {
+                push_plugin(entry)?;
+            }
+        }
+    }
+    if let Some(global) = global {
+        for filename in ["plugins.json", ".agents/plugins.json"] {
+            for entry in declared_entries(&global.join(filename), "plugins", None)? {
+                push_plugin(entry.path)?;
+            }
+        }
+        for entry in sorted_entries(&global.join("plugins"))? {
+            if entry.is_dir()
+                && !entry
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            {
+                push_plugin(entry)?;
             }
         }
     }
@@ -458,7 +787,8 @@ impl Tool for ActivateSkill {
             .ok_or_else(|| {
                 AthenaError::Config(format!("unknown skill {name}; rediscover workspace skills"))
             })?;
-        if tokio::fs::canonicalize(&skill.skill_md_path).await? != skill.skill_md_path {
+        let current = strip_verbatim_prefix(&tokio::fs::canonicalize(&skill.skill_md_path).await?);
+        if current != skill.skill_md_path {
             return Err(AthenaError::Config(
                 "skill path changed after discovery; rediscover workspace skills".into(),
             ));

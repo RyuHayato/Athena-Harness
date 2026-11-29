@@ -1,6 +1,6 @@
 use super::{neighborhood, read_file::line_hash};
 use athena_contract::AthenaError;
-use std::{fs, io::Write, path::Path};
+use std::{fs, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashEditKind {
@@ -57,12 +57,19 @@ pub fn apply_hashline_edits(path: impl AsRef<Path>, edits: &[HashEdit]) -> Resul
             edits.first().map(|edit| edit.start_line),
         )
     })?;
+    let (bom, source) = text
+        .strip_prefix('\u{feff}')
+        .map_or(("", text.as_str()), |body| ("\u{feff}", body));
     if edits.is_empty() {
         return Ok(());
     }
     let apply = || -> Result<(), AthenaError> {
-        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut lines: Vec<String> = source.lines().map(str::to_owned).collect();
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(edits.len());
         for edit in edits {
             let start = edit
@@ -115,10 +122,8 @@ pub fn apply_hashline_edits(path: impl AsRef<Path>, edits: &[HashEdit]) -> Resul
             let start = edit.start_line - 1;
             let end = edit.end_line.unwrap_or(edit.start_line);
             let replacement = edit.replacement.replace("\r\n", "\n").replace('\r', "\n");
-            let replacement: Vec<_> = replacement
-                .split_terminator('\n')
-                .map(str::to_owned)
-                .collect();
+            let replacement = replacement.strip_suffix('\n').unwrap_or(&replacement);
+            let replacement: Vec<_> = replacement.split('\n').map(str::to_owned).collect();
             match edit.kind {
                 HashEditKind::InsertAfter => {
                     lines.splice(start + 1..start + 1, replacement);
@@ -132,11 +137,12 @@ pub fn apply_hashline_edits(path: impl AsRef<Path>, edits: &[HashEdit]) -> Resul
             }
         }
         let mut output = lines.join(newline);
-        if !lines.is_empty() && text.ends_with('\n') {
+        if !lines.is_empty() && source.ends_with('\n') {
             output.push_str(newline);
         }
+        output.insert_str(0, bom);
         if output != text {
-            atomic_write(path, output.as_bytes())?;
+            crate::paths::atomic_write(path, output.as_bytes())?;
         }
         Ok(())
     };
@@ -150,38 +156,6 @@ pub fn apply_hashline_edits(path: impl AsRef<Path>, edits: &[HashEdit]) -> Resul
             edits.first().map(|edit| edit.start_line),
         )
     })
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AthenaError> {
-    let id = uuid::Uuid::new_v4();
-    let tmp = path.with_file_name(format!(".athena-hashline-{id}.tmp"));
-    let backup = path.with_file_name(format!(".athena-hashline-{id}.bak"));
-    let prepare = || -> Result<(), std::io::Error> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.set_permissions(fs::metadata(path)?.permissions())?;
-        file.sync_all()?;
-        Ok(())
-    };
-    if let Err(error) = prepare() {
-        let _ = fs::remove_file(&tmp);
-        return Err(error.into());
-    }
-    if let Err(error) = fs::rename(path, &backup) {
-        let _ = fs::remove_file(&tmp);
-        return Err(error.into());
-    }
-    if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::rename(&backup, path);
-        let _ = fs::remove_file(&tmp);
-        return Err(error.into());
-    }
-    // A failed backup cleanup must not report an edit failure after committing.
-    let _ = fs::remove_file(backup);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -244,5 +218,22 @@ mod tests {
         deletion.kind = HashEditKind::DeleteRange;
         apply_hashline_edits(&path, &[deletion]).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"");
+    }
+
+    #[test]
+    fn empty_replacements_insert_or_replace_with_one_blank_line_and_keep_bom() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        fs::write(&path, "\u{feff}a\nb\n").unwrap();
+        let first_hash = line_hash("a");
+        let mut insert = edit(1, "a", "");
+        insert.kind = HashEditKind::InsertAfter;
+        apply_hashline_edits(&path, &[insert]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}a\n\nb\n");
+
+        let mut replace = edit(1, "a", "");
+        replace.start_hash = first_hash;
+        apply_hashline_edits(&path, &[replace]).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "\u{feff}\n\nb\n");
     }
 }

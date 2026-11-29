@@ -2,9 +2,13 @@ use crate::{
     anthropic_messages::AnthropicMessagesAdapter,
     cascade::{fallback_chain_from_env, normalize_request},
     cli_bridge::CliBridge,
-    health::{HealthKey, HealthMatrix, HealthPolicy, InstrumentedStream, ProviderHealthSnapshot},
+    health::{
+        HealthKey, HealthMatrix, HealthPolicy, InstrumentedStream, ProbeGuard,
+        ProviderHealthSnapshot,
+    },
     openai_compat::{CompatCapabilities, OpenaiCompatAdapter},
     openai_responses::OpenaiResponsesAdapter,
+    transport::default_client,
     vault::AuthVault,
 };
 use async_trait::async_trait;
@@ -16,10 +20,127 @@ use athena_contract::{
 use futures::{stream, StreamExt};
 use reqwest::Client;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Instant,
 };
+
+/// Bound idle session bookkeeping so a long-lived router never grows without
+/// limit; the least recently touched session is evicted past this size.
+const MAX_SESSION_ENTRIES: usize = 512;
+
+/// Realistic vision budget for one embedded image payload. Providers bill a
+/// base64 screenshot as a fixed-size vision token block, never as raw ASCII.
+const VISION_IMAGE_TOKENS: usize = 1_600;
+
+const DATA_URI_PREFIX: &str = "data:image/";
+const ATTACHMENT_TAG: &str = "<attachment";
+
+fn is_base64_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+}
+
+/// Locate the next recognized image anchor: an inline `data:image/` URI or an
+/// `<attachment` tag. Returns the offset and whether it is the data URI form.
+fn find_next_anchor(text: &str) -> Option<(usize, bool)> {
+    let data = text.find(DATA_URI_PREFIX).map(|at| (at, true));
+    let attach = text.find(ATTACHMENT_TAG).map(|at| (at, false));
+    match (data, attach) {
+        (Some(data), Some(attach)) => Some(if data.0 <= attach.0 { data } else { attach }),
+        (found, None) => found,
+        (None, found) => found,
+    }
+}
+
+/// `(run_offset, run_length)` of the base64 payload following
+/// `data:image/<subtype>;base64,` inside `rest`.
+fn data_uri_payload_span(rest: &str) -> Option<(usize, usize)> {
+    let bytes = rest.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len()
+        && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'.' | b'+' | b'-'))
+    {
+        index += 1;
+    }
+    if index == 0 {
+        return None;
+    }
+    let after = rest[index..].strip_prefix(";base64,")?;
+    let run = after
+        .bytes()
+        .take_while(|byte| is_base64_byte(*byte))
+        .count();
+    (run > 0).then_some((index + ";base64,".len(), run))
+}
+
+/// Span of the base64 payload inside the `data` attribute of an
+/// `<attachment ...>` tag. Handles both raw and JSON-escaped quotes so
+/// serialized blocks are recognized identically.
+fn attachment_payload_span(tag_text: &str) -> Option<(usize, usize)> {
+    let close = tag_text.find('>')?;
+    let attributes = &tag_text[..close];
+    for quote in [r#"""#, r#"\""#] {
+        let pattern = format!("data={quote}");
+        if let Some(rel) = attributes.find(&pattern) {
+            let value_start = rel + pattern.len();
+            if let Some(end_rel) = attributes[value_start..].find(quote) {
+                let run = attributes[value_start..value_start + end_rel]
+                    .bytes()
+                    .take_while(|byte| is_base64_byte(*byte))
+                    .count();
+                if run > 0 {
+                    return Some((value_start, value_start + run));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Byte ranges of every embedded image payload in `text`.
+fn image_payload_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    while let Some((offset, is_data_uri)) = find_next_anchor(&text[cursor..]) {
+        let at = cursor + offset;
+        if is_data_uri {
+            match data_uri_payload_span(&text[at + DATA_URI_PREFIX.len()..]) {
+                Some((run_offset, run_len)) => {
+                    let start = at + DATA_URI_PREFIX.len() + run_offset;
+                    spans.push((start, start + run_len));
+                    cursor = start + run_len;
+                }
+                None => cursor = at + DATA_URI_PREFIX.len(),
+            }
+        } else {
+            match attachment_payload_span(&text[at..]) {
+                Some((start, end)) => {
+                    spans.push((at + start, at + end));
+                    cursor = at + end;
+                }
+                None => cursor = at + ATTACHMENT_TAG.len(),
+            }
+        }
+    }
+    spans
+}
+
+/// Split out embedded base64 image payloads, returning `(image_count,
+/// residual_text)`. Works on both raw transcripts and JSON-serialized blocks.
+fn extract_vision_payloads(text: &str) -> (usize, String) {
+    let spans = image_payload_spans(text);
+    if spans.is_empty() {
+        return (0, text.to_owned());
+    }
+    let mut residual = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    for (start, end) in &spans {
+        residual.push_str(&text[copied..*start]);
+        copied = *end;
+    }
+    residual.push_str(&text[copied..]);
+    (spans.len(), residual)
+}
 
 #[derive(Default)]
 struct SessionState {
@@ -27,6 +148,44 @@ struct SessionState {
     since_compaction: usize,
     boundaries: Vec<Boundary>,
     last_target: Option<TargetKey>,
+    /// Turn ids already delivered under the current anchor lineage. Lets a
+    /// stateful Responses request slice to the post-anchor delta turns
+    /// instead of replaying the entire transcript under `previous_response_id`.
+    sent: HashSet<String>,
+}
+
+/// LRU-bounded session map shared by every router clone.
+#[derive(Default)]
+struct SessionCache {
+    map: HashMap<String, Arc<tokio::sync::Mutex<SessionState>>>,
+    order: VecDeque<String>,
+}
+
+impl SessionCache {
+    fn entry(&mut self, id: &str) -> Arc<tokio::sync::Mutex<SessionState>> {
+        if let Some(existing) = self.map.get(id) {
+            let existing = existing.clone();
+            if let Some(position) = self.order.iter().position(|candidate| candidate == id) {
+                self.order.remove(position);
+                self.order.push_back(id.to_owned());
+            }
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(SessionState::default()));
+        if self.map.len() >= MAX_SESSION_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.map.insert(id.to_owned(), created.clone());
+        self.order.push_back(id.to_owned());
+        created
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.map.remove(id);
+        self.order.retain(|candidate| candidate != id);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -57,7 +216,7 @@ pub struct MultiProtocolRouter {
     compat: OpenaiCompatAdapter,
     cli: CliBridge,
     health: Arc<HealthMatrix>,
-    sessions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<SessionState>>>>,
+    sessions: Mutex<SessionCache>,
     compaction_interval: usize,
     max_attempts: usize,
     fallback_chain: Vec<ModelTarget>,
@@ -70,7 +229,7 @@ impl MultiProtocolRouter {
             .with_fallback_chain(fallback_chain_from_env().unwrap_or_default())
     }
     pub fn with_vault(vault: Arc<AuthVault>) -> Self {
-        Self::with_client(vault, Client::new())
+        Self::with_client(vault, default_client())
     }
     pub fn with_client(vault: Arc<AuthVault>, client: Client) -> Self {
         Self {
@@ -80,7 +239,7 @@ impl MultiProtocolRouter {
             compat: OpenaiCompatAdapter::new(client),
             cli: CliBridge::new(),
             health: Arc::new(HealthMatrix::new()),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(SessionCache::default()),
             compaction_interval: 60,
             max_attempts: 8,
             fallback_chain: Vec::new(),
@@ -164,9 +323,7 @@ impl MultiProtocolRouter {
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .entry(id.into())
-            .or_default()
-            .clone()
+            .entry(id)
     }
     async fn invoke_stream(
         &self,
@@ -221,6 +378,9 @@ impl MultiProtocolRouter {
                 });
                 continue;
             }
+            // RAII probe ownership: dropped guards release the HalfOpen slot,
+            // covering prepare errors and caller-future cancellation alike.
+            let guard = ProbeGuard::arm(&self.health, &health_key, admission.probe);
             let candidate = self.normalize_for_target(&req, &target).await;
             // A fallback may have a much smaller context window than the
             // primary. Re-evaluate pressure against its own capabilities.
@@ -233,10 +393,10 @@ impl MultiProtocolRouter {
                 Err(error) => return Err(error),
             };
             match self
-                .dispatch_stream_target(candidate, admission.probe)
+                .dispatch_stream_target(candidate, admission.probe, guard)
                 .await
             {
-                Ok(stream) => {
+                Ok((stream, sent)) => {
                     // The runtime will persist this stream's response id.
                     // Remember the actual provider, rather than the originally
                     // requested target, so a later primary request cannot send
@@ -249,6 +409,7 @@ impl MultiProtocolRouter {
                         target.wire_protocol,
                         target.base_url,
                     ));
+                    state.sent.extend(sent);
                     return Ok(stream);
                 }
                 Err(error) if retryable(&error) => last_error = Some(error),
@@ -275,18 +436,25 @@ impl MultiProtocolRouter {
         &self,
         req: ModelInvocationRequest,
         mut probe: bool,
-    ) -> Result<DeltaStream, AthenaError> {
+        mut guard: ProbeGuard,
+    ) -> Result<(DeltaStream, Vec<String>), AthenaError> {
         let health_key: HealthKey =
             (req.target.provider_id.clone(), req.target.model_id.clone());
+        let sent: Vec<String> = req.turns.iter().map(|turn| turn.id.clone()).collect();
         if req.target.wire_protocol == WireProtocol::CliBridge {
             let started = Instant::now();
-            let inner = self.cli.stream(req).await?;
+            let inner = match self.cli.stream(req).await {
+                Ok(inner) => inner,
+                // Dropping the guard releases the HalfOpen probe slot.
+                Err(error) => return Err(error),
+            };
             let mut stream =
                 InstrumentedStream::new(self.health.clone(), health_key, started, inner, probe);
+            guard.defuse();
             return match stream.next().await {
-                Some(Ok(first)) => Ok(stream::iter([Ok(first)]).chain(stream).boxed()),
+                Some(Ok(first)) => Ok((stream::iter([Ok(first)]).chain(stream).boxed(), sent)),
                 Some(Err(error)) => Err(error),
-                None => Ok(stream.boxed()),
+                None => Ok((stream.boxed(), sent)),
             };
         }
         let provider = self.pool_id(&req);
@@ -316,11 +484,13 @@ impl MultiProtocolRouter {
                         probe,
                     );
                     probe = false;
+                    // The stream now owns probe completion.
+                    guard.defuse();
                     match stream.next().await {
                         Some(Ok(first)) => {
-                            return Ok(stream::iter([Ok(first)]).chain(stream).boxed());
+                            return Ok((stream::iter([Ok(first)]).chain(stream).boxed(), sent));
                         }
-                        None => return Ok(stream.boxed()),
+                        None => return Ok((stream.boxed(), sent)),
                         Some(Err(error)) => {
                             // Stream-phase outcomes were already recorded by
                             // the instrumented wrapper.
@@ -342,12 +512,17 @@ impl MultiProtocolRouter {
                 }
                 Err(error) => {
                     // Pre-stream failures (connect errors, HTTP status) are
-                    // the breaker's primary trip signal.
-                    self.health.record_failure(&health_key, &error);
+                    // the breaker's primary trip signal — unless this 429 is
+                    // only one key's cooldown and healthy un-tried keys
+                    // remain, in which case rotation alone should respond.
+                    let (status, delay) = error_status(&error);
+                    let rotating = status == 429 && self.vault.has_healthy_untried(&provider, &excluded);
+                    if !rotating {
+                        self.health.record_failure(&health_key, &error);
+                    }
                     if !retryable(&error) {
                         return Err(error);
                     }
-                    let (status, delay) = error_status(&error);
                     if let Some(lease) = lease {
                         self.vault.report_status(&provider, &lease, status, delay);
                         if matches!(status, 401 | 403 | 429) {
@@ -358,10 +533,7 @@ impl MultiProtocolRouter {
                     }
                     last_error = Some(error);
                     if attempt + 1 < self.max_attempts {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            25 * (attempt as u64 + 1),
-                        ))
-                        .await;
+                        tokio::time::sleep(jittered_backoff(25, attempt)).await;
                     }
                 }
             }
@@ -488,7 +660,9 @@ impl MultiProtocolRouter {
         // The compaction dispatcher owns fallback and origin tracking.
         // Re-entering the generation cascade here would lose that origin and
         // recursively apply pressure compaction to the summary request.
-        let mut stream = self.dispatch_stream_target(req, false).await?;
+        let (mut stream, _) = self
+            .dispatch_stream_target(req, false, ProbeGuard::idle())
+            .await?;
         let mut payload = String::new();
         while let Some(delta) = stream.next().await {
             if let StreamDelta::TextDelta { delta } = delta? {
@@ -516,6 +690,11 @@ impl MultiProtocolRouter {
         let session = self.session(&req.session_id);
         let mut state = session.lock().await;
         let target = TargetKey::from_request(&req);
+        let anchor_lineage = state
+            .last_target
+            .as_ref()
+            .map(|previous| previous == &target)
+            .unwrap_or(false);
         if state
             .last_target
             .as_ref()
@@ -603,6 +782,37 @@ impl MultiProtocolRouter {
                     // another provider. Restore archived originals whenever
                     // the next generation target cannot decrypt that state.
                     project_boundaries(&mut req, &state.boundaries, &target);
+                }
+            }
+        }
+        // A stateful Responses anchor must never replay over the entire
+        // transcript. When this target already received the earlier turns,
+        // slice to the post-anchor delta; a pure re-send drops the stale
+        // anchor and falls back to stateless replay instead.
+        if anchor_lineage
+            && req.store
+            && req.previous_response_id.is_some()
+            && req.target.wire_protocol == WireProtocol::OpenaiResponses
+            && !req.turns.is_empty()
+        {
+            let state = session.lock().await;
+            if !state.sent.is_empty() {
+                let all_seen = req
+                    .turns
+                    .iter()
+                    .all(|turn| state.sent.contains(&turn.id));
+                if all_seen {
+                    req.previous_response_id = None;
+                } else {
+                    let unseen: Vec<ConversationTurn> = req
+                        .turns
+                        .iter()
+                        .filter(|turn| !state.sent.contains(&turn.id))
+                        .cloned()
+                        .collect();
+                    if unseen.len() < req.turns.len() {
+                        req.turns = unseen;
+                    }
                 }
             }
         }
@@ -831,6 +1041,49 @@ fn detect_cli_models(base_url: Option<&str>) -> Vec<DiscoveredModel> {
         .collect()
 }
 
+/// Transitively grow `seeds` across paired `(ToolUse.id, ToolResult.tool_call_id)`
+/// turns so tool transactions are never split into orphaned halves.
+fn expand_tool_pairs(turns: &[ConversationTurn], seeds: &HashSet<String>) -> HashSet<String> {
+    if seeds.is_empty() {
+        return seeds.clone();
+    }
+    let mut expanded = seeds.clone();
+    loop {
+        let touched_calls: HashSet<&str> = turns
+            .iter()
+            .filter(|turn| expanded.contains(&turn.id))
+            .flat_map(|turn| turn.blocks.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                ContentBlock::ToolResult {
+                    tool_call_id, ..
+                } => Some(tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let before = expanded.len();
+        for turn in turns {
+            if expanded.contains(&turn.id) {
+                continue;
+            }
+            let paired = turn.blocks.iter().any(|block| match block {
+                ContentBlock::ToolUse { id, .. } => touched_calls.contains(id.as_str()),
+                ContentBlock::ToolResult {
+                    tool_call_id, ..
+                } => touched_calls.contains(tool_call_id.as_str()),
+                _ => false,
+            });
+            if paired {
+                expanded.insert(turn.id.clone());
+            }
+        }
+        if expanded.len() == before {
+            break;
+        }
+    }
+    expanded
+}
+
 fn project_boundaries(
     req: &mut ModelInvocationRequest,
     boundaries: &[Boundary],
@@ -860,14 +1113,15 @@ fn project_boundaries(
         if !summary_present && !all_originals_present {
             continue;
         }
+        // Keep whole tool transactions together across pin/fold boundaries.
+        let replaced = expand_tool_pairs(&req.turns, &boundary.replaced);
         if &boundary.origin == target {
             let position = req
                 .turns
                 .iter()
-                .position(|t| boundary.replaced.contains(&t.id))
+                .position(|t| replaced.contains(&t.id))
                 .unwrap_or(0);
-            req.turns
-                .retain(|t| !boundary.replaced.contains(&t.id) || t.pinned);
+            req.turns.retain(|t| !replaced.contains(&t.id) || t.pinned);
             if !summary_present {
                 req.turns
                     .insert(position.min(req.turns.len()), boundary.summary.clone());
@@ -876,7 +1130,7 @@ fn project_boundaries(
             let position = req
                 .turns
                 .iter()
-                .rposition(|t| boundary.replaced.contains(&t.id))
+                .rposition(|t| replaced.contains(&t.id))
                 .map_or(req.turns.len(), |i| i + 1);
             req.turns.insert(position, boundary.summary.clone());
         }
@@ -900,6 +1154,18 @@ fn error_status(error: &AthenaError) -> (u16, Option<u64>) {
 }
 fn retryable(error: &AthenaError) -> bool {
     matches!(error_status(error).0, 401 | 403 | 429 | 500..=599)
+}
+
+/// Exponential backoff with clock-derived jitter so simultaneous retriers
+/// never synchronize their retry storms.
+fn jittered_backoff(base_ms: u64, attempt: usize) -> std::time::Duration {
+    let spread = base_ms * (attempt as u64 + 1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| u64::from(since.subsec_nanos()))
+        .unwrap_or(0);
+    let jitter = nanos ^ u64::from(u32::wrapping_mul(attempt as u32, 0x9E37_79B9));
+    std::time::Duration::from_millis(spread + jitter % (spread / 2 + 1))
 }
 
 fn compaction_candidates(turns: &[ConversationTurn]) -> HashSet<String> {
@@ -952,9 +1218,13 @@ fn estimate_request_tokens(req: &ModelInvocationRequest) -> usize {
     // fast word-run/punctuation approximation. Counting serialized framing is
     // conservative for the router's safety threshold.
     fn text_tokens(text: &str) -> usize {
-        let mut total = 0usize;
+        // Embedded base64 screenshots are billed as vision tokens, not as
+        // megabytes of ASCII; counting the raw alphabet rejects legitimate
+        // screenshot prompts with a false 503 capacity error.
+        let (images, residual) = extract_vision_payloads(text);
+        let mut total = images.saturating_mul(VISION_IMAGE_TOKENS);
         let mut word = 0usize;
-        for character in text.chars() {
+        for character in residual.chars() {
             if character.is_ascii_alphanumeric() || character == '_' {
                 word = word.saturating_add(1);
             } else {

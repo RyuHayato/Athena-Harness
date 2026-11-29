@@ -4,8 +4,13 @@ use bytes::Bytes;
 use futures::{stream, StreamExt};
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::time::Duration;
 
 const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Per-chunk idle bound. Active long-running reasoning streams keep flowing;
+/// only a provider that stops sending data for this long aborts the stream.
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub struct SseDecoder {
@@ -108,9 +113,19 @@ where
                 if done {
                     return None;
                 }
-                let frames = match source.next().await {
-                    Some(Ok(chunk)) => decoder.push(chunk),
-                    Some(Err(_)) => {
+                let next = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, source.next()).await;
+                let frames = match next {
+                    Err(_elapsed) => {
+                        done = true;
+                        Err(AthenaError::Provider {
+                            provider: "sse-transport".into(),
+                            status: None,
+                            retry_after_secs: None,
+                            message: "SSE stream idle timeout: no chunk arrived within 120s".into(),
+                        })
+                    }
+                    Ok(Some(Ok(chunk))) => decoder.push(chunk),
+                    Ok(Some(Err(_))) => {
                         done = true;
                         Err(AthenaError::Provider {
                             provider: "sse-transport".into(),
@@ -119,7 +134,7 @@ where
                             message: "SSE body transport interrupted".into(),
                         })
                     }
-                    None => {
+                    Ok(None) => {
                         done = true;
                         decoder.finish()
                     }

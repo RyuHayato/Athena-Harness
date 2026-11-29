@@ -1,13 +1,38 @@
 //! One config schema shared by CLI defaults, model switching and doctor.
 use std::{collections::BTreeMap, path::{Path, PathBuf}};
-use athena_contract::{EditStrategy, ModelTarget, ReasoningEffort, SandboxMode, ServiceTier, WireProtocol};
+use athena_contract::{ModelTarget, ReasoningEffort, SandboxMode, ServiceTier, WireProtocol};
+use athena_protocols::paths::{apply_protocol_defaults, resolve_model_target};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ModelProfile { pub provider: String, pub model: String, pub base_url: Option<String>, pub protocol: WireProtocol }
+pub struct ModelProfile {
+    pub provider: String,
+    pub model: String,
+    pub base_url: Option<String>,
+    pub protocol: WireProtocol,
+    /// Explicit context window override; protocol defaults apply when absent.
+    pub max_context_tokens: Option<usize>,
+    /// Explicit output cap override; protocol defaults apply when absent.
+    pub max_output_tokens: Option<usize>,
+    /// Environment variable holding the API key, overriding the provider default.
+    pub api_key_env: Option<String>,
+    /// Extra HTTP headers sent with every request to this profile.
+    pub custom_headers: BTreeMap<String, String>,
+}
 impl Default for ModelProfile {
-    fn default() -> Self { Self { provider: "openai".into(), model: "gpt-6.1-sol".into(), base_url: None, protocol: WireProtocol::OpenaiResponses } }
+    fn default() -> Self {
+        Self {
+            provider: "openai".into(),
+            model: "gpt-6.1-sol".into(),
+            base_url: None,
+            protocol: WireProtocol::OpenaiResponses,
+            max_context_tokens: None,
+            max_output_tokens: None,
+            api_key_env: None,
+            custom_headers: BTreeMap::new(),
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -18,17 +43,38 @@ pub struct AthenaConfig {
     pub sandbox: SandboxMode,
     pub verification: bool,
     pub profiles: BTreeMap<String, ModelProfile>,
+    /// Ordered model fallbacks tried when the primary profile fails.
+    pub fallback_chain: Vec<String>,
+    /// Per-phase model overrides keyed by `index|plan|implement|interactive_edit|verify`.
+    pub phase_overrides: BTreeMap<String, String>,
+    /// Extra `POST /models` style endpoints probed by `models discover`.
+    pub discovery_urls: Vec<String>,
+    /// Session budget guardrails; unset means unlimited.
+    pub max_session_cost_usd: Option<f64>,
+    pub max_session_tokens: Option<u64>,
 }
 impl Default for AthenaConfig {
     fn default() -> Self {
-        Self { model: "gpt-6.1-sol".into(), effort: ReasoningEffort::High, tier: ServiceTier::Standard, sandbox: SandboxMode::Restricted, verification: true, profiles: BTreeMap::from([
-            ("gpt-6.1-sol".into(), ModelProfile::default()),
-            ("anthropic".into(), ModelProfile { provider: "anthropic".into(), model: "claude-sonnet-4-5".into(), protocol: WireProtocol::AnthropicMessages, base_url: None }),
-            ("custom".into(), ModelProfile { provider: "custom".into(), model: "local-model".into(), protocol: WireProtocol::OpenaiChatCompletions, base_url: Some("http://localhost:8000/v1".into()) }),
-            ("agy".into(), ModelProfile { provider: "agy".into(), model: "agy".into(), protocol: WireProtocol::CliBridge, base_url: None }),
-            ("claude-cli".into(), ModelProfile { provider: "claude".into(), model: "claude".into(), protocol: WireProtocol::CliBridge, base_url: None }),
-            ("codex-cli".into(), ModelProfile { provider: "codex".into(), model: "codex".into(), protocol: WireProtocol::CliBridge, base_url: None }),
-        ]) }
+        Self {
+            model: "gpt-6.1-sol".into(),
+            effort: ReasoningEffort::High,
+            tier: ServiceTier::Standard,
+            sandbox: SandboxMode::Restricted,
+            verification: true,
+            profiles: BTreeMap::from([
+                ("gpt-6.1-sol".into(), ModelProfile::default()),
+                ("anthropic".into(), ModelProfile { provider: "anthropic".into(), model: "claude-sonnet-4-5".into(), protocol: WireProtocol::AnthropicMessages, ..Default::default() }),
+                ("custom".into(), ModelProfile { provider: "custom".into(), model: "local-model".into(), protocol: WireProtocol::OpenaiChatCompletions, base_url: Some("http://localhost:8000/v1".into()), ..Default::default() }),
+                ("agy".into(), ModelProfile { provider: "agy".into(), model: "agy".into(), protocol: WireProtocol::CliBridge, ..Default::default() }),
+                ("claude-cli".into(), ModelProfile { provider: "claude".into(), model: "claude".into(), protocol: WireProtocol::CliBridge, ..Default::default() }),
+                ("codex-cli".into(), ModelProfile { provider: "codex".into(), model: "codex".into(), protocol: WireProtocol::CliBridge, ..Default::default() }),
+            ]),
+            fallback_chain: Vec::new(),
+            phase_overrides: BTreeMap::new(),
+            discovery_urls: Vec::new(),
+            max_session_cost_usd: None,
+            max_session_tokens: None,
+        }
     }
 }
 impl AthenaConfig {
@@ -47,21 +93,29 @@ impl AthenaConfig {
     }
     pub fn target(&self, model: Option<&str>) -> anyhow::Result<ModelTarget> {
         let model = model.unwrap_or(&self.model);
-        let mut target = ModelTarget::gpt_6_1_sol_default();
-        if let Some(profile) = self.profiles.get(model) {
+        anyhow::ensure!(!model.trim().is_empty(), "model cannot be empty");
+        // Raw ids infer their wire protocol (`claude-*` speaks Anthropic
+        // /v1/messages; `agy`/`claude-cli`/`codex-cli` are CLI bridges).
+        let mut target = resolve_model_target(Some(model));
+        let profile = self.profiles.get(model);
+        if let Some(profile) = profile {
             target.provider_id.clone_from(&profile.provider); target.model_id.clone_from(&profile.model);
             target.base_url.clone_from(&profile.base_url); target.wire_protocol = profile.protocol;
-        } else { target.model_id = model.into(); }
+            target.custom_headers = profile.custom_headers.clone();
+        }
         anyhow::ensure!(!target.model_id.trim().is_empty(), "model cannot be empty");
         if let Some(url) = &target.base_url { anyhow::ensure!(url.starts_with("http://") || url.starts_with("https://"), "profile base_url must use HTTP or HTTPS"); }
         target.reasoning_effort = Some(self.effort); target.service_tier = Some(self.tier);
-        target.preferred_edit_strategy = match target.wire_protocol {
-            WireProtocol::OpenaiResponses => EditStrategy::ApplyPatch,
-            WireProtocol::AnthropicMessages => EditStrategy::StrReplace,
-            WireProtocol::OpenaiChatCompletions | WireProtocol::CliBridge => EditStrategy::Hashline,
-        };
-        target.supports_deferred_tools = target.wire_protocol == WireProtocol::AnthropicMessages;
-        target.supports_model_context_api = target.wire_protocol == WireProtocol::OpenaiResponses; Ok(target)
+        let (context_override, output_override) = profile
+            .map(|p| (p.max_context_tokens, p.max_output_tokens))
+            .unwrap_or((None, None));
+        apply_protocol_defaults(&mut target, context_override, output_override);
+        Ok(target)
+    }
+    /// The model id configured for `phase` (`implement`, `verify`, ...), falling
+    /// back to the default model when no phase override matches.
+    pub fn model_for_phase(&self, phase: &str) -> String {
+        self.phase_overrides.get(phase).cloned().unwrap_or_else(|| self.model.clone())
     }
 }
 fn read(path: &Path) -> anyhow::Result<toml::Value> {
@@ -77,23 +131,107 @@ pub fn parse_effort(s: &str) -> anyhow::Result<ReasoningEffort> { Ok(match s { "
 pub fn parse_tier(s: &str) -> anyhow::Result<ServiceTier> { Ok(match s { "flex" => ServiceTier::Flex, "standard" => ServiceTier::Standard, "fast" => ServiceTier::Fast, "ultrafast" => ServiceTier::Ultrafast, _ => anyhow::bail!("tier must be flex|standard|fast|ultrafast") }) }
 #[derive(Debug, Clone, Serialize)]
 pub struct Diagnostic { pub name: String, pub ok: bool, pub required: bool, pub detail: String }
+
+/// The provider default credential variable pair for HTTP wire protocols.
+fn credential_envs(provider: &str, api_key_env: Option<&str>) -> (String, String) {
+    if let Some(explicit) = api_key_env {
+        return (explicit.to_owned(), format!("{explicit}S"));
+    }
+    let prefix = match provider {
+        "anthropic" => "ANTHROPIC",
+        "custom" => "CUSTOM_OPENAI",
+        _ => "OPENAI",
+    };
+    (format!("{prefix}_API_KEY"), format!("{prefix}_API_KEYS"))
+}
+
+fn is_localhost_url(base_url: Option<&str>) -> bool {
+    let Some(url) = base_url else { return false };
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(after) = host_port.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.ends_with(".localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The bridge binary a CliBridge profile shells out to.
+fn bridge_binary(provider: &str, model: &str) -> String {
+    match provider {
+        "agy" => "agy".into(),
+        "claude" => "claude".into(),
+        "codex" => "codex".into(),
+        _ => model.to_owned(),
+    }
+}
+
 pub fn doctor(cwd: &Path) -> Vec<Diagnostic> {
     let mut out = vec![Diagnostic { name: "workspace".into(), ok: cwd.is_dir(), required: true, detail: cwd.display().to_string() }];
     match AthenaConfig::load(cwd) {
         Ok(config) => {
             out.push(Diagnostic { name: "config".into(), ok: true, required: true, detail: format!("model={} effort={} tier={} sandbox={:?} verification={}", config.model, config.effort.as_api_str(), config.tier.as_api_str(), config.sandbox, config.verification) });
             if let Ok(target) = config.target(None) {
-                let key = match target.provider_id.as_str() { "anthropic" => "ANTHROPIC_API_KEY", "custom" => "CUSTOM_OPENAI_API_KEY", _ => "OPENAI_API_KEY" };
-                out.push(Diagnostic { name: "credentials".into(), ok: std::env::var_os(key).is_some(), required: true, detail: format!("{key} {}", if std::env::var_os(key).is_some() { "is set" } else { "is not set" }) });
+                let profile = config.profiles.get(&config.model);
+                if target.wire_protocol == WireProtocol::CliBridge {
+                    // CLI bridges authenticate through their own binary; check the
+                    // bridge is installed instead of demanding an API key.
+                    let binary = bridge_binary(&target.provider_id, &target.model_id);
+                    let found = command_on_path(&binary);
+                    out.push(Diagnostic {
+                        name: "credentials".into(),
+                        ok: found,
+                        required: true,
+                        detail: if found {
+                            format!("{binary} is available on PATH (CLI bridge manages its own credentials)")
+                        } else {
+                            format!("{binary} is not on PATH; install the CLI bridge used by profile `{}`", config.model)
+                        },
+                    });
+                } else {
+                    let (key, keys) = credential_envs(
+                        profile.map(|p| p.provider.as_str()).unwrap_or(target.provider_id.as_str()),
+                        profile.and_then(|p| p.api_key_env.as_deref()),
+                    );
+                    let localhost = is_localhost_url(target.base_url.as_deref());
+                    let set = std::env::var(&key).is_ok_and(|v| !v.trim().is_empty())
+                        || std::env::var(&keys).is_ok_and(|v| !v.trim().is_empty());
+                    out.push(Diagnostic {
+                        name: "credentials".into(),
+                        ok: set || localhost,
+                        required: !localhost,
+                        detail: if set {
+                            format!("{key} is set")
+                        } else if localhost {
+                            format!("{key} not set (optional for localhost endpoint {})", target.base_url.as_deref().unwrap_or(""))
+                        } else {
+                            format!("{key} is not set")
+                        },
+                    });
+                }
             }
         }
         Err(error) => out.push(Diagnostic { name: "config".into(), ok: false, required: true, detail: error.to_string() }),
     }
     let user_path: PathBuf = dirs::config_dir().unwrap_or_default().join("athena/athena.toml");
     out.push(Diagnostic { name: "user_config".into(), ok: true, required: false, detail: user_path.display().to_string() });
-    for program in ["git", "agy", "claude", "codex"] {
+    for program in ["git", "agy", "claude", "codex", "athena"] {
         let found = command_on_path(program);
-        out.push(Diagnostic { name: format!("optional:{program}"), ok: true, required: false, detail: if found { "available on PATH".into() } else { "not found on PATH (optional)".into() } });
+        let detail = if program == "athena" && !found {
+            "athena itself is not on PATH (informational; invoke it via cargo or an absolute path)".into()
+        } else if found {
+            "available on PATH".into()
+        } else {
+            "not found on PATH (optional)".into()
+        };
+        out.push(Diagnostic { name: format!("optional:{program}"), ok: true, required: false, detail });
     }
     out
 }

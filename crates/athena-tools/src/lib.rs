@@ -2,6 +2,7 @@
 pub mod diagnostics;
 pub mod edit;
 pub mod list_dir;
+pub mod paths;
 pub mod preview_diff;
 pub mod repomap;
 pub mod shadow_git;
@@ -16,14 +17,18 @@ use athena_contract::{
     SandboxMode, Tool, ToolExecutionContext, ToolOutput, ToolSchema, ToolsetProvider,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use tokio::sync::Mutex;
 
 #[derive(Default)]
 pub struct AthenaToolset {
     shadow: Arc<shadow_git::ShadowGit>,
+    shell_tasks: Arc<shell::ShellRegistry>,
+    todos: Arc<Mutex<HashMap<String, Vec<TodoItem>>>>,
 }
 impl AthenaToolset {
     pub fn new() -> Self {
@@ -46,6 +51,15 @@ fn output(s: String) -> Result<ToolOutput, AthenaError> {
         metadata: Default::default(),
     })
 }
+fn output_with_metadata(s: String, metadata: Value) -> Result<ToolOutput, AthenaError> {
+    let mut result = output(s)?;
+    if let Some(values) = metadata.as_object() {
+        result
+            .metadata
+            .extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    Ok(result)
+}
 fn argstr<'a>(args: &'a Value, key: &str) -> Result<&'a str, AthenaError> {
     args.get(key)
         .and_then(Value::as_str)
@@ -59,88 +73,40 @@ fn path_in_ctx(
     ctx: &ToolExecutionContext,
     must_exist: bool,
 ) -> Result<PathBuf, AthenaError> {
-    let p = Path::new(raw);
-    let p = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        ctx.cwd.join(p)
-    };
-    if ctx.sandbox_mode == SandboxMode::Restricted {
-        let root = ctx.cwd.canonicalize()?;
-        let resolved = if must_exist {
-            p.canonicalize()?
-        } else {
-            let parent = p.parent().unwrap_or(&ctx.cwd).canonicalize()?;
-            parent.join(p.file_name().unwrap_or_default())
-        };
-        if !resolved.starts_with(root) {
-            return Err(AthenaError::Tool {
-                tool: "path".into(),
-                message: "path escapes workspace".into(),
-            });
-        }
-        Ok(resolved)
-    } else {
-        Ok(p)
-    }
+    paths::resolve(
+        &ctx.cwd,
+        raw,
+        ctx.sandbox_mode == SandboxMode::Restricted,
+        must_exist,
+        false,
+    )
 }
 fn future_path_in_ctx(raw: &str, ctx: &ToolExecutionContext) -> Result<PathBuf, AthenaError> {
-    let root = strip_verbatim(&ctx.cwd.canonicalize()?);
-    let input = strip_verbatim(Path::new(raw));
-    let candidate = if input.is_absolute() {
-        input.to_path_buf()
-    } else {
-        root.join(&input)
-    };
-    if ctx.sandbox_mode == SandboxMode::Restricted {
-        if candidate
+    let input = paths::strip_verbatim(Path::new(raw));
+    if ctx.sandbox_mode == SandboxMode::Restricted
+        && input
             .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
-            return Err(AthenaError::Tool {
-                tool: "worktree".into(),
-                message: "worktree path may not contain '..'".into(),
-            });
-        }
-        if !candidate.starts_with(&root) {
-            return Err(AthenaError::Tool {
-                tool: "worktree".into(),
-                message: "worktree path escapes workspace".into(),
-            });
-        }
-        let mut existing = candidate.as_path();
-        while !existing.exists() {
-            existing = existing.parent().ok_or_else(|| AthenaError::Tool {
-                tool: "worktree".into(),
-                message: "invalid worktree path".into(),
-            })?;
-        }
-        if !strip_verbatim(&existing.canonicalize()?).starts_with(&root) {
-            return Err(AthenaError::Tool {
-                tool: "worktree".into(),
-                message: "worktree path escapes workspace through a symlink".into(),
-            });
-        }
+            .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        return Err(AthenaError::Tool {
+            tool: "worktree".into(),
+            message: "worktree path may not contain '..'".into(),
+        });
     }
-    Ok(candidate)
-}
-
-fn strip_verbatim(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(plain) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(plain)
-    } else {
-        path.to_path_buf()
-    }
+    paths::resolve(
+        &ctx.cwd,
+        raw,
+        ctx.sandbox_mode == SandboxMode::Restricted,
+        false,
+        false,
+    )
 }
 struct ReadTool;
 struct WriteFileTool;
 struct EditTool {
     strategy: EditStrategy,
 }
-struct ShellTool;
+struct ShellTool(Arc<shell::ShellRegistry>);
 struct GrepTool;
 struct DiagnosticsTool;
 struct ListDirTool;
@@ -149,6 +115,28 @@ struct WorktreeCreateTool;
 struct WorktreeListTool;
 struct WorktreeDiffTool;
 struct WorktreePruneTool;
+struct ShellOutputTool(Arc<shell::ShellRegistry>);
+struct ShellKillTool(Arc<shell::ShellRegistry>);
+struct GlobTool;
+struct TodoWriteTool(Arc<Mutex<HashMap<String, Vec<TodoItem>>>>);
+struct TodoReadTool(Arc<Mutex<HashMap<String, Vec<TodoItem>>>>);
+struct WorktreeApplyTool;
+struct WorktreeRemoveTool;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TodoItem {
+    id: String,
+    content: String,
+    status: TodoStatus,
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
 
 fn parse_hash_edits(args: &Value) -> Result<Vec<edit::hashline::HashEdit>, AthenaError> {
     #[derive(serde::Deserialize)]
@@ -330,7 +318,11 @@ impl Tool for PreviewDiffTool {
                     message: "provide a patch or a replacement, not both".into(),
                 });
             }
-            edit::apply_patch::preview_patch(&root, argstr(&args, "patch")?)?
+            edit::apply_patch::preview_patch_with_mode(
+                &root,
+                argstr(&args, "patch")?,
+                ctx.sandbox_mode == SandboxMode::Restricted,
+            )?
         } else {
             let path = path_in_ctx(argstr(&args, "path")?, ctx, true)?;
             let original = std::fs::read_to_string(&path)?;
@@ -369,7 +361,13 @@ impl Tool for WriteFileTool {
         let raw_path = argstr(&a, "path")?;
         let content = argstr(&a, "content")?;
         let overwrite = a.get("overwrite").and_then(Value::as_bool).unwrap_or(true);
-        let candidate = future_path_in_ctx(raw_path, c)?;
+        let candidate = paths::resolve(
+            &c.cwd,
+            raw_path,
+            c.sandbox_mode == SandboxMode::Restricted,
+            false,
+            true,
+        )?;
         if candidate.exists() && !overwrite {
             return Err(AthenaError::Tool {
                 tool: "write_file".into(),
@@ -379,7 +377,7 @@ impl Tool for WriteFileTool {
         if let Some(parent) = candidate.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&candidate, content)?;
+        paths::atomic_write(&candidate, content.as_bytes())?;
         output(format!(
             "wrote {} bytes to {}",
             content.len(),
@@ -509,11 +507,21 @@ impl Tool for EditTool {
         let result = match self.strategy {
             EditStrategy::ApplyPatch => {
                 let patch = argstr(&a, "patch")?;
-                edit::apply_patch::apply_patch(&c.cwd, patch)?;
+                edit::apply_patch::apply_patch_with_mode(
+                    &c.cwd,
+                    patch,
+                    c.sandbox_mode == SandboxMode::Restricted,
+                )?;
                 "patch applied".to_string()
             }
             EditStrategy::StrReplace => {
-                let p = path_in_ctx(argstr(&a, "path")?, c, true)?;
+                let p = paths::resolve(
+                    &c.cwd,
+                    argstr(&a, "path")?,
+                    c.sandbox_mode == SandboxMode::Restricted,
+                    true,
+                    true,
+                )?;
                 edit::str_replace::str_replace(
                     p,
                     argstr(&a, "old_string")?,
@@ -522,7 +530,13 @@ impl Tool for EditTool {
                 "replacement applied".to_string()
             }
             EditStrategy::Hashline => {
-                let p = path_in_ctx(argstr(&a, "path")?, c, true)?;
+                let p = paths::resolve(
+                    &c.cwd,
+                    argstr(&a, "path")?,
+                    c.sandbox_mode == SandboxMode::Restricted,
+                    true,
+                    true,
+                )?;
                 let edits = parse_hash_edits(&a).map_err(|error| {
                     let text = std::fs::read_to_string(&p).unwrap_or_default();
                     edit::error_with_neighborhood(
@@ -548,21 +562,92 @@ impl Tool for ShellTool {
         ToolSchema {
             name: "shell".into(),
             description: "Run a shell command with timeout and approval checks".into(),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"},"cwd":{"type":"string"},"background":{"type":"boolean"}},"required":["command"],"additionalProperties":false}),
             defer_loading: false,
             read_only: false,
         }
     }
     async fn execute(&self, a: Value, c: &ToolExecutionContext) -> Result<ToolOutput, AthenaError> {
+        let cwd = if let Some(raw) = a.get("cwd").and_then(Value::as_str) {
+            let resolved = path_in_ctx(raw, c, true)?;
+            if !resolved.is_dir() {
+                return Err(AthenaError::Tool {
+                    tool: "shell".into(),
+                    message: "cwd must be a directory".into(),
+                });
+            }
+            resolved
+        } else {
+            c.cwd.clone()
+        };
+        let command = argstr(&a, "command")?;
+        if a.get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let value = self.0.spawn_background(command, &cwd, c).await?;
+            return output(value.to_string());
+        }
         output(
-            shell::run_shell(
-                argstr(&a, "command")?,
+            shell::run_shell_at(
+                command,
                 a.get("timeout_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(30_000),
                 c,
+                &cwd,
             )
             .await?,
+        )
+    }
+}
+
+#[async_trait]
+impl Tool for ShellOutputTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "shell_output".into(),
+            description: "Read recent output and status for a background shell task".into(),
+            input_schema: json!({"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false}),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        _: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        output(
+            self.0
+                .task_output(argstr(&args, "task_id")?)
+                .await?
+                .to_string(),
+        )
+    }
+}
+
+#[async_trait]
+impl Tool for ShellKillTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "shell_kill".into(),
+            description: "Terminate a background shell task and its process tree".into(),
+            input_schema: json!({"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false}),
+            defer_loading: false,
+            read_only: false,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        _: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        output(
+            self.0
+                .kill_task(argstr(&args, "task_id")?)
+                .await?
+                .to_string(),
         )
     }
 }
@@ -572,20 +657,229 @@ impl Tool for GrepTool {
         ToolSchema {
             name: "grep_search".into(),
             description: "Search tracked and untracked non-ignored text files".into(),
-            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}),
+            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"},"case_insensitive":{"type":"boolean"},"context_lines":{"type":"integer","minimum":0},"max_results":{"type":"integer","minimum":0}},"required":["pattern"],"additionalProperties":false}),
             defer_loading: false,
             read_only: true,
         }
     }
     async fn execute(&self, a: Value, c: &ToolExecutionContext) -> Result<ToolOutput, AthenaError> {
-        output(
-            repomap::grep_search(&c.cwd, argstr(&a, "pattern")?)
-                .map_err(|e| AthenaError::Tool {
-                    tool: "grep_search".into(),
-                    message: e,
-                })?
-                .join("\n"),
-        )
+        let search_path = a
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|p| path_in_ctx(p, c, true))
+            .transpose()?;
+        let root = c.cwd.clone();
+        let pattern = argstr(&a, "pattern")?.to_owned();
+        let include = a.get("include").and_then(Value::as_str).map(str::to_owned);
+        let case_insensitive = a
+            .get("case_insensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let context_lines = bounded_usize(&a, "context_lines", 0, 20)?;
+        let max_results = bounded_usize(&a, "max_results", 200, 5000)?;
+        let lines = tokio::task::spawn_blocking(move || {
+            repomap::grep_search_with_options(
+                &root,
+                &pattern,
+                repomap::GrepOptions {
+                    path: search_path.as_deref(),
+                    include: include.as_deref(),
+                    case_insensitive,
+                    context_lines,
+                    max_results,
+                },
+            )
+        })
+        .await
+        .map_err(|error| AthenaError::Tool {
+            tool: "grep_search".into(),
+            message: error.to_string(),
+        })?
+        .map_err(|message| AthenaError::Tool {
+            tool: "grep_search".into(),
+            message,
+        })?;
+        output(lines.join("\n"))
+    }
+}
+
+#[async_trait]
+impl Tool for GlobTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "glob_search".into(),
+            description: "Find gitignore-aware workspace paths matching a glob pattern".into(),
+            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"max_results":{"type":"integer","minimum":0}},"required":["pattern"],"additionalProperties":false}),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|p| path_in_ctx(p, ctx, true))
+            .transpose()?;
+        let root = ctx.cwd.clone();
+        let pattern = argstr(&args, "pattern")?.to_owned();
+        let max_results = bounded_usize(&args, "max_results", 200, 5000)?;
+        let matches = tokio::task::spawn_blocking(move || {
+            repomap::glob_search(&root, path.as_deref(), &pattern, max_results)
+        })
+        .await
+        .map_err(|error| AthenaError::Tool {
+            tool: "glob_search".into(),
+            message: error.to_string(),
+        })?
+        .map_err(|message| AthenaError::Tool {
+            tool: "glob_search".into(),
+            message,
+        })?;
+        output(matches.join("\n"))
+    }
+}
+
+#[async_trait]
+impl Tool for TodoWriteTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "todo_write".into(),
+            description: "Replace the current session checklist".into(),
+            input_schema: json!({"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["id","content","status"],"additionalProperties":false}}},"required":["todos"],"additionalProperties":false}),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let todos: Vec<TodoItem> =
+            serde_json::from_value(args.get("todos").cloned().ok_or_else(|| {
+                AthenaError::Tool {
+                    tool: "todo_write".into(),
+                    message: "missing todos array".into(),
+                }
+            })?)?;
+        let mut ids = std::collections::HashSet::new();
+        let active = todos
+            .iter()
+            .filter(|t| matches!(t.status, TodoStatus::InProgress))
+            .count();
+        if active > 1
+            || todos.iter().any(|t| {
+                t.id.trim().is_empty() || t.content.trim().is_empty() || !ids.insert(t.id.clone())
+            })
+        {
+            return Err(AthenaError::Tool { tool: "todo_write".into(), message: "todo IDs and content must be nonempty and unique, with at most one in_progress item".into() });
+        }
+        let mut store = self.0.lock().await;
+        store.insert(ctx.session_id.clone(), todos.clone());
+        let rendered = render_todos(&todos);
+        output_with_metadata(rendered, json!({"todos":todos}))
+    }
+}
+
+#[async_trait]
+impl Tool for TodoReadTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "todo_read".into(),
+            description: "Read the current session checklist".into(),
+            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let todos = self
+            .0
+            .lock()
+            .await
+            .get(&ctx.session_id)
+            .cloned()
+            .unwrap_or_default();
+        output_with_metadata(render_todos(&todos), json!({"todos":todos}))
+    }
+}
+
+fn render_todos(todos: &[TodoItem]) -> String {
+    todos
+        .iter()
+        .map(|todo| {
+            let (mark, status) = match todo.status {
+                TodoStatus::Pending => (" ", "pending"),
+                TodoStatus::InProgress => ("~", "in_progress"),
+                TodoStatus::Completed => ("x", "completed"),
+            };
+            format!("- [{mark}] {} ({status}): {}", todo.id, todo.content)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[async_trait]
+impl Tool for WorktreeApplyTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "worktree_apply".into(),
+            description: "Apply changes from a managed worktree to the workspace".into(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
+            defer_loading: false,
+            read_only: false,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let path = future_path_in_ctx(argstr(&args, "path")?, ctx)?;
+        let root = ctx.cwd.clone();
+        tokio::task::spawn_blocking(move || worktree::apply(&root, &path))
+            .await
+            .map_err(|e| AthenaError::Tool {
+                tool: "worktree_apply".into(),
+                message: e.to_string(),
+            })??;
+        output("Applied managed worktree changes".into())
+    }
+}
+
+#[async_trait]
+impl Tool for WorktreeRemoveTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "worktree_remove".into(),
+            description: "Remove a managed worktree".into(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
+            defer_loading: false,
+            read_only: false,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let path = future_path_in_ctx(argstr(&args, "path")?, ctx)?;
+        let root = ctx.cwd.clone();
+        tokio::task::spawn_blocking(move || worktree::remove(&root, &path))
+            .await
+            .map_err(|e| AthenaError::Tool {
+                tool: "worktree_remove".into(),
+                message: e.to_string(),
+            })??;
+        output("Removed managed worktree".into())
     }
 }
 
@@ -611,7 +905,18 @@ impl Tool for WorktreeCreateTool {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        worktree::create(&ctx.cwd, &path, branch)?;
+        let root = ctx.cwd.clone();
+        let branch = branch.to_string();
+        let worktree_path = path.clone();
+        let worktree_branch = branch.clone();
+        tokio::task::spawn_blocking(move || {
+            worktree::create(&root, &worktree_path, &worktree_branch)
+        })
+        .await
+        .map_err(|e| AthenaError::Tool {
+            tool: "worktree_create".into(),
+            message: e.to_string(),
+        })??;
         output(format!(
             "Created worktree {} on branch {branch}",
             path.display()
@@ -634,8 +939,15 @@ impl Tool for WorktreeListTool {
         _: Value,
         ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, AthenaError> {
+        let root = ctx.cwd.clone();
+        let paths = tokio::task::spawn_blocking(move || worktree::list(&root))
+            .await
+            .map_err(|e| AthenaError::Tool {
+                tool: "worktree_list".into(),
+                message: e.to_string(),
+            })??;
         output(
-            worktree::list(&ctx.cwd)?
+            paths
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
@@ -669,7 +981,17 @@ impl Tool for WorktreeDiffTool {
                 message: "revision names may not begin with '-' or contain whitespace".into(),
             });
         }
-        output(worktree::diff(&ctx.cwd, base, head)?)
+        let root = ctx.cwd.clone();
+        let base = base.to_string();
+        let head = head.to_string();
+        output(
+            tokio::task::spawn_blocking(move || worktree::diff(&root, &base, &head))
+                .await
+                .map_err(|e| AthenaError::Tool {
+                    tool: "worktree_diff".into(),
+                    message: e.to_string(),
+                })??,
+        )
     }
 }
 #[async_trait]
@@ -688,7 +1010,13 @@ impl Tool for WorktreePruneTool {
         _: Value,
         ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, AthenaError> {
-        worktree::prune(&ctx.cwd)?;
+        let root = ctx.cwd.clone();
+        tokio::task::spawn_blocking(move || worktree::prune(&root))
+            .await
+            .map_err(|e| AthenaError::Tool {
+                tool: "worktree_prune".into(),
+                message: e.to_string(),
+            })??;
         output("Pruned stale worktree metadata".into())
     }
 }
@@ -700,8 +1028,13 @@ impl ToolsetProvider for AthenaToolset {
             Arc::new(ReadTool),
             Arc::new(WriteFileTool),
             Arc::new(EditTool { strategy }),
-            Arc::new(ShellTool),
+            Arc::new(ShellTool(self.shell_tasks.clone())),
+            Arc::new(ShellOutputTool(self.shell_tasks.clone())),
+            Arc::new(ShellKillTool(self.shell_tasks.clone())),
             Arc::new(GrepTool),
+            Arc::new(GlobTool),
+            Arc::new(TodoWriteTool(self.todos.clone())),
+            Arc::new(TodoReadTool(self.todos.clone())),
             Arc::new(DiagnosticsTool),
             Arc::new(ListDirTool),
             Arc::new(PreviewDiffTool),
@@ -709,6 +1042,8 @@ impl ToolsetProvider for AthenaToolset {
             Arc::new(WorktreeListTool),
             Arc::new(WorktreeDiffTool),
             Arc::new(WorktreePruneTool),
+            Arc::new(WorktreeApplyTool),
+            Arc::new(WorktreeRemoveTool),
         ]
     }
     async fn snapshot_workspace(&self, cwd: &Path, label: &str) -> Result<String, AthenaError> {
@@ -718,7 +1053,13 @@ impl ToolsetProvider for AthenaToolset {
         self.shadow.restore_snapshot(cwd, sha).await
     }
     async fn generate_repo_map(&self, root: &Path) -> Result<String, AthenaError> {
-        Ok(repomap::generate_repo_map(root, 12_000))
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || repomap::generate_repo_map(&root, 12_000))
+            .await
+            .map_err(|e| AthenaError::Tool {
+                tool: "repo_map".into(),
+                message: e.to_string(),
+            })
     }
     async fn collect_diagnostics(
         &self,

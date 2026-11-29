@@ -3,8 +3,9 @@
 
 use async_trait::async_trait;
 use athena_contract::{
-    AthenaError, HarnessEvent, HarnessKernel, ModelTarget, StreamDelta, TaskPhase,
+    ApprovalDecision, AthenaError, HarnessEvent, HarnessKernel, StreamDelta, TaskPhase,
 };
+use crate::paths::resolve_model_target;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Timelike, Utc};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ use uuid::Uuid;
 
 const MAX_RESPONSE: usize = 1024 * 1024;
 const SEARCH_MINUTES: i64 = 60 * 24 * 366 * 8;
+/// Wall-clock budget for one unattended job execution.
+const JOB_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronExpression {
@@ -331,50 +334,70 @@ pub async fn run_due_jobs_once(
     notifier: Option<Arc<dyn CronNotifier>>,
     now: DateTime<Utc>,
 ) -> Result<Vec<CronJobRun>, AthenaError> {
-    let _guard = store.gate.lock().await;
-    let mut jobs = store.read().await?;
+    // Mark due jobs under the gate, persist their last_run_at immediately (so a
+    // concurrent scheduler cannot double-run them), then release the gate while
+    // the model sessions actually execute.
     let mut results = Vec::new();
-    let mut changed = false;
-    for job in jobs.iter_mut().filter(|job| job.enabled) {
-        let cron = match CronExpression::parse(&job.cron) {
-            Ok(cron) => cron,
-            Err(error) => {
-                results.push(CronJobRun {
-                    job_id: job.id.clone(),
-                    session_id: None,
-                    succeeded: false,
-                    summary: error.to_string(),
-                    notification_error: None,
-                });
+    let due: Vec<CronJob> = {
+        let _guard = store.gate.lock().await;
+        let mut jobs = store.read().await?;
+        let mut due = Vec::new();
+        let mut changed = false;
+        for job in jobs.iter_mut().filter(|job| job.enabled) {
+            let cron = match CronExpression::parse(&job.cron) {
+                Ok(cron) => cron,
+                Err(error) => {
+                    results.push(CronJobRun {
+                        job_id: job.id.clone(),
+                        session_id: None,
+                        succeeded: false,
+                        summary: error.to_string(),
+                        notification_error: None,
+                    });
+                    continue;
+                }
+            };
+            if !cron
+                .next_fire_after(job.last_run_at.unwrap_or(job.created_at))
+                .is_some_and(|fire| fire <= now)
+            {
                 continue;
             }
-        };
-        if !cron
-            .next_fire_after(job.last_run_at.unwrap_or(job.created_at))
-            .is_some_and(|fire| fire <= now)
-        {
-            continue;
+            job.last_run_at = Some(now);
+            changed = true;
+            due.push(job.clone());
         }
-        job.last_run_at = Some(now);
-        changed = true;
-        let mut result = match execute(job, kernel.clone()).await {
-            Ok((id, summary)) => CronJobRun {
+        if changed {
+            store.write(&jobs).await?;
+        }
+        due
+    };
+    for job in due {
+        let mut execution = match tokio::time::timeout(JOB_TIMEOUT, execute(&job, kernel.clone())).await {
+            Ok(Ok((id, summary))) => CronJobRun {
                 job_id: job.id.clone(),
                 session_id: Some(id),
                 succeeded: true,
                 summary,
                 notification_error: None,
             },
-            Err(error) => CronJobRun {
+            Ok(Err(error)) => CronJobRun {
                 job_id: job.id.clone(),
                 session_id: None,
                 succeeded: false,
                 summary: error.to_string(),
                 notification_error: None,
             },
+            Err(_) => CronJobRun {
+                job_id: job.id.clone(),
+                session_id: None,
+                succeeded: false,
+                summary: format!("scheduled job timed out after {} seconds", JOB_TIMEOUT.as_secs()),
+                notification_error: None,
+            },
         };
         if let (Some(channel), Some(notifier)) = (&job.notify_channel, &notifier) {
-            let status = if result.succeeded {
+            let status = if execution.succeeded {
                 "completed"
             } else {
                 "failed"
@@ -383,16 +406,13 @@ pub async fn run_due_jobs_once(
                 "Athena scheduled job '{}' {}: {}",
                 job.name,
                 status,
-                truncate(&result.summary, 1000)
+                truncate(&execution.summary, 1000)
             );
             if let Err(error) = notifier.notify(channel, &message).await {
-                result.notification_error = Some(error.to_string());
+                execution.notification_error = Some(error.to_string());
             }
         }
-        results.push(result);
-    }
-    if changed {
-        store.write(&jobs).await?;
+        results.push(execution);
     }
     Ok(results)
 }
@@ -401,10 +421,7 @@ async fn execute(
     job: &CronJob,
     kernel: Arc<dyn HarnessKernel>,
 ) -> Result<(String, String), AthenaError> {
-    let mut target = ModelTarget::gpt_6_1_sol_default();
-    if let Some(model) = &job.model {
-        target.model_id = model.clone();
-    }
+    let target = resolve_model_target(job.model.as_deref());
     let session = kernel
         .create_session(PathBuf::from(&job.cwd), target)
         .await?;
@@ -414,17 +431,30 @@ async fn execute(
         .await?;
     let mut output = String::new();
     while let Some(event) = stream.next().await {
-        if let HarnessEvent::StreamDelta {
-            delta: StreamDelta::TextDelta { delta },
-            ..
-        } = event?
-        {
-            if output.len().saturating_add(delta.len()) > MAX_RESPONSE {
-                return Err(AthenaError::Protocol(
-                    "scheduled response exceeds 1 MiB".into(),
-                ));
+        match event? {
+            HarnessEvent::StreamDelta {
+                delta: StreamDelta::TextDelta { delta },
+                ..
+            } => {
+                if output.len().saturating_add(delta.len()) > MAX_RESPONSE {
+                    return Err(AthenaError::Protocol(
+                        "scheduled response exceeds 1 MiB".into(),
+                    ));
+                }
+                output.push_str(&delta);
             }
-            output.push_str(&delta);
+            HarnessEvent::ApprovalQueued { request, .. } => {
+                // Unattended cron jobs cannot prompt a human; auto-deny so the turn never deadlocks.
+                let _ = session
+                    .resolve_approval(
+                        &request.id,
+                        ApprovalDecision::Deny {
+                            feedback: Some("unattended cron job denied tool approval".into()),
+                        },
+                    )
+                    .await;
+            }
+            _ => {}
         }
     }
     if output.trim().is_empty() {

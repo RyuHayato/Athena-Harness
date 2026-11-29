@@ -9,8 +9,22 @@ use tokio::{process::{Child, ChildStdin, ChildStdout, Command}, sync::Mutex, tim
 use super::rpc::{self, RpcReader, MAX_FRAME_BYTES};
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAIN_WINDOW: Duration = Duration::from_millis(250);
+
+/// Negotiate an MCP protocol version against the supported set, preferring the
+/// peer's version when supported and falling back to [`PROTOCOL_VERSION`].
+pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|v| SUPPORTED_PROTOCOL_VERSIONS.iter().copied().find(|s| *s == v))
+        .unwrap_or(PROTOCOL_VERSION)
+}
 
 #[derive(Deserialize)]
 struct Config {
@@ -46,8 +60,14 @@ pub fn validate_spec(spec: &McpServerSpec) -> Result<(), AthenaError> {
     }
 }
 
+struct StdioTransport {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: RpcReader<ChildStdout>,
+}
+
 enum Transport {
-    Stdio { child: Child, stdin: Option<ChildStdin>, stdout: RpcReader<ChildStdout> },
+    Stdio(Box<StdioTransport>),
     Http { client: reqwest::Client, url: String, session_id: Option<String> },
 }
 
@@ -62,12 +82,25 @@ impl McpClient {
         validate_spec(spec)?;
         let transport = match spec {
             McpServerSpec::Stdio { command, args, env } => {
-                let mut child = Command::new(command).args(args).envs(env).current_dir(cwd)
-                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
-                    .kill_on_drop(true).spawn()?;
+                let mut cmd = Command::new(command);
+                cmd.args(args)
+                    .envs(env)
+                    .current_dir(cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    // Silence child stderr so stdio MCP servers never corrupt TUI raw mode.
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                #[cfg(windows)]
+                cmd.creation_flags(0x08000000);
+                let mut child = cmd.spawn()?;
                 let stdin = child.stdin.take().ok_or_else(|| AthenaError::Protocol("MCP stdin unavailable".into()))?;
                 let stdout = child.stdout.take().ok_or_else(|| AthenaError::Protocol("MCP stdout unavailable".into()))?;
-                Transport::Stdio { child, stdin: Some(stdin), stdout: RpcReader::new(stdout) }
+                Transport::Stdio(Box::new(StdioTransport {
+                    child,
+                    stdin: Some(stdin),
+                    stdout: RpcReader::new(stdout),
+                }))
             }
             McpServerSpec::StreamableHttp { url } => Transport::Http {
                 client: reqwest::Client::builder().timeout(REQUEST_TIMEOUT).redirect(reqwest::redirect::Policy::none())
@@ -81,7 +114,7 @@ impl McpClient {
             "clientInfo":{"name":"athena","version":env!("CARGO_PKG_VERSION")}
         })).await?;
         let version = initialized["protocolVersion"].as_str().ok_or_else(|| AthenaError::Protocol("MCP initialize missing protocolVersion".into()))?;
-        if !matches!(version, "2025-11-25" | "2025-06-18" | "2025-03-26") {
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
             return Err(AthenaError::Protocol(format!("Unsupported MCP protocol version: {version}")));
         }
         client.inner.lock().await.version = version.into();
@@ -119,7 +152,7 @@ impl McpClient {
                 let schema = ToolSchema { name: name.into(),
                     description: entry["description"].as_str().unwrap_or("MCP tool").into(),
                     input_schema: entry.get("inputSchema").cloned().unwrap_or(json!({"type":"object"})),
-                    defer_loading: true, read_only: entry["annotations"]["readOnlyHint"].as_bool().unwrap_or(false) };
+                    defer_loading: false, read_only: entry["annotations"]["readOnlyHint"].as_bool().unwrap_or(false) };
                 tools.push(Arc::new(McpTool { client: self.clone(), schema }));
             }
             match result["nextCursor"].as_str() {
@@ -131,17 +164,17 @@ impl McpClient {
         Ok(tools)
     }
 
-    /// EOF first, then a bounded drain: descendants cannot hold inherited pipes forever.
+    /// EOF first, then a bounded drain, then kill the full child process tree so
+    /// descendants cannot hold inherited pipes or outlive shutdown.
     pub async fn shutdown(&self) -> Result<(), AthenaError> {
         let mut connection = self.inner.lock().await;
         match &mut connection.transport {
-            Transport::Stdio { child, stdin, stdout } => {
-                drop(stdin.take());
-                let drain = async { while stdout.next().await?.is_some() {} Ok::<(),AthenaError>(()) };
+            Transport::Stdio(stdio) => {
+                drop(stdio.stdin.take());
+                let drain = async { while stdio.stdout.next().await?.is_some() {} Ok::<(),AthenaError>(()) };
                 let _ = timeout(DRAIN_WINDOW, drain).await;
-                if timeout(DRAIN_WINDOW, child.wait()).await.is_err() {
-                    let _ = child.start_kill();
-                    let _ = timeout(DRAIN_WINDOW, child.wait()).await;
+                if timeout(DRAIN_WINDOW, stdio.child.wait()).await.is_err() {
+                    kill_child_tree(&mut stdio.child).await;
                 }
             }
             Transport::Http { client, url, session_id } => {
@@ -154,6 +187,24 @@ impl McpClient {
     }
 }
 
+async fn kill_child_tree(child: &mut Child) {
+    #[cfg(windows)]
+    if let Some(id) = child.id() {
+        let _ = timeout(
+            Duration::from_millis(500),
+            Command::new("taskkill")
+                .args(["/PID", &id.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000)
+                .status(),
+        )
+        .await;
+    }
+    let _ = child.start_kill();
+    let _ = timeout(DRAIN_WINDOW, child.wait()).await;
+}
+
 fn http_error(error: reqwest::Error) -> AthenaError {
     AthenaError::Protocol(format!("MCP HTTP transport: {error}"))
 }
@@ -161,12 +212,12 @@ fn http_error(error: reqwest::Error) -> AthenaError {
 async fn exchange(transport: &mut Transport, version: &str, message: Value) -> Result<Value, AthenaError> {
     let id = message.get("id").cloned();
     match transport {
-        Transport::Stdio { stdin, stdout, .. } => {
-            let stdin = stdin.as_mut().ok_or_else(|| AthenaError::Protocol("MCP client is shut down".into()))?;
+        Transport::Stdio(stdio) => {
+            let stdin = stdio.stdin.as_mut().ok_or_else(|| AthenaError::Protocol("MCP client is shut down".into()))?;
             rpc::write(stdin, &message).await?;
             let Some(id) = id else { return Ok(Value::Null) };
             loop {
-                let incoming = stdout.next().await?.ok_or_else(|| AthenaError::Protocol("MCP server closed stdout".into()))?;
+                let incoming = stdio.stdout.next().await?.ok_or_else(|| AthenaError::Protocol("MCP server closed stdout".into()))?;
                 if incoming["jsonrpc"] != "2.0" { return Err(AthenaError::Protocol("Invalid MCP JSON-RPC version".into())); }
                 if incoming.get("method").is_some() {
                     if let Some(call_id) = incoming.get("id") {
@@ -220,8 +271,13 @@ async fn exchange(transport: &mut Transport, version: &str, message: Value) -> R
 }
 
 fn sse_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
-    bytes.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2))
-        .or_else(|| bytes.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4)))
+    [
+        bytes.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2)),
+        bytes.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4)),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|(pos, _)| *pos)
 }
 
 fn response_result(value: Value) -> Result<Value, AthenaError> {
@@ -237,5 +293,39 @@ impl Tool for McpTool {
     async fn execute(&self, args: Value, _ctx: &ToolExecutionContext) -> Result<ToolOutput, AthenaError> {
         let result = self.client.request("tools/call", json!({"name":self.schema.name,"arguments":args})).await?;
         Ok(ToolOutput { output: serde_json::to_string(&result)?, is_error: result["isError"].as_bool().unwrap_or(false), metadata: BTreeMap::new() })
+    }
+}
+
+/// Wrapper exposing a remote MCP tool under a `<server>__<tool>` namespace
+/// while forwarding calls to the inner tool with its original remote name.
+pub struct NamespacedMcpTool {
+    inner: Arc<dyn Tool>,
+    schema: ToolSchema,
+}
+
+impl NamespacedMcpTool {
+    pub fn new(inner: Arc<dyn Tool>, schema: ToolSchema) -> Self {
+        Self { inner, schema }
+    }
+}
+
+#[async_trait]
+impl Tool for NamespacedMcpTool {
+    fn schema(&self) -> ToolSchema { self.schema.clone() }
+    async fn execute(&self, args: Value, ctx: &ToolExecutionContext) -> Result<ToolOutput, AthenaError> {
+        self.inner.execute(args, ctx).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_boundary_picks_earliest_delimiter() {
+        let mixed = b"data: a\r\n\r\ndata: b\n\n";
+        assert_eq!(sse_boundary(mixed), Some((7, 4)));
+        let lf_first = b"data: a\n\ndata: b\r\n\r\n";
+        assert_eq!(sse_boundary(lf_first), Some((7, 2)));
     }
 }

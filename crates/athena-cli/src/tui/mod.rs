@@ -2,7 +2,7 @@
 pub mod state;
 
 use std::{io::{self, IsTerminal}, path::PathBuf, sync::{Arc, Once}, time::Duration};
-use athena_contract::{CustomizationProvider, HarnessEvent, HarnessKernel, HarnessSession, MemoryQuery, TaskPhase};
+use athena_contract::{ApprovalDecision, CustomizationProvider, HarnessEvent, HarnessKernel, HarnessSession, MemoryQuery, TaskPhase};
 use athena_protocols::AthenaProtocolHub;
 use crossterm::{event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
 use futures::StreamExt;
@@ -31,12 +31,19 @@ struct ActiveTurn(Option<JoinHandle<()>>);
 impl ActiveTurn { fn cancel(&mut self) { if let Some(task) = self.0.take() { task.abort(); } } }
 impl Drop for ActiveTurn { fn drop(&mut self) { self.cancel(); } }
 
-pub async fn run(mut session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKernel>, protocols: Arc<AthenaProtocolHub>, cwd: PathBuf, worktree: Option<PathBuf>) -> anyhow::Result<()> {
+pub async fn run(session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKernel>, protocols: Arc<AthenaProtocolHub>, cwd: PathBuf, worktree: Option<PathBuf>) -> anyhow::Result<()> {
+    run_with_notice(session, kernel, protocols, cwd, worktree, None).await
+}
+
+pub async fn run_with_notice(mut session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKernel>, protocols: Arc<AthenaProtocolHub>, cwd: PathBuf, worktree: Option<PathBuf>, initial_notice: Option<String>) -> anyhow::Result<()> {
     anyhow::ensure!(io::stdin().is_terminal() && io::stdout().is_terminal(), "interactive mode requires a terminal; use -p <PROMPT> for headless mode");
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut state = TuiState::new(session.current_target(), cwd, worktree, session.session_id().into());
     state.push(SegmentKind::Notice, "Athena · Enter sends · Alt+Enter/Ctrl+J newline · Tab thinking · PgUp/PgDn scroll · /help\n");
+    if let Some(notice) = initial_notice {
+        state.push(SegmentKind::Notice, format!("{notice}\n"));
+    }
     let (tx, mut rx) = mpsc::channel::<(u64, Pump)>(1024);
     let mut input = EventStream::new();
     let mut ticks = tokio::time::interval(FRAME_INTERVAL);
@@ -51,8 +58,8 @@ pub async fn run(mut session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKe
             Some((id, message)) = rx.recv() => {
                 if id == generation { match message {
                     Pump::Event(event) => state.reduce(event),
-                    Pump::Done => { state.busy = false; state.dirty = true; active.0 = None; },
-                    Pump::Error(error) => { state.push(SegmentKind::Notice, format!("{error}\n")); state.busy = false; active.0 = None; },
+                    Pump::Done => { state.busy = false; state.active_tool = None; state.dirty = true; active.0 = None; },
+                    Pump::Error(error) => { state.push(SegmentKind::Notice, format!("{error}\n")); state.busy = false; state.active_tool = None; active.0 = None; },
                 } }
             }
             event = input.next() => {
@@ -68,7 +75,12 @@ pub async fn run(mut session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKe
                     match action {
                         Action::Exit => break,
                         Action::Interrupt => {
-                            active.cancel(); generation += 1; state.busy = false;
+                            active.cancel();
+                            generation += 1;
+                            state.busy = false;
+                            state.active_tool = None;
+                            // Auto-deny every pending approval so background tool futures never hang.
+                            deny_pending_approvals(&session, &mut state).await;
                             state.push(SegmentKind::Notice, "Turn interrupted.\n");
                         }
                         Action::Submit(prompt) => {
@@ -96,6 +108,17 @@ pub async fn run(mut session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKe
     }
     active.cancel(); terminal.show_cursor()?; Ok(())
 }
+
+/// Deny every queued approval on the live session and clear the queue, so an
+/// interrupted turn never leaves a tool future blocked on a decision forever.
+pub async fn deny_pending_approvals(session: &Arc<dyn HarnessSession>, state: &mut TuiState) {
+    let pending: Vec<_> = state.pending_approvals.drain(..).collect();
+    for request in pending {
+        let _ = session.resolve_approval(&request.id, ApprovalDecision::Deny {
+            feedback: Some("turn interrupted by user".into()),
+        }).await;
+    }
+}
 async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn HarnessSession>, kernel: &Arc<dyn HarnessKernel>, protocols: &Arc<AthenaProtocolHub>) -> anyhow::Result<()> {
     let wave2_help = matches!(&action, Action::Help);
     match action {
@@ -118,6 +141,19 @@ async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn Ha
             let turn = if turn.is_empty() { state.last_turn_id.clone().ok_or_else(|| anyhow::anyhow!("no turn to fork; provide /fork <TURN_ID>"))? } else { turn };
             let id = session.fork_session(&turn).await?; *session = kernel.resume_session(&id).await?;
             state.session_id = id; state.target = session.current_target(); state.pending_approvals.clear(); state.push(SegmentKind::Notice, "Switched to fork.\n");
+        }
+        Action::Resume(id) => {
+            anyhow::ensure!(!state.busy, "interrupt the current turn before resuming another session");
+            let resumed = kernel.resume_session(&id).await?;
+            let turns = kernel.search_sessions("").await.ok()
+                .and_then(|list| list.into_iter().find(|s| s.session_id == resumed.session_id()).map(|s| s.turn_count))
+                .unwrap_or(0);
+            *session = resumed;
+            state.session_id = session.session_id().into();
+            state.target = session.current_target();
+            state.pending_approvals.clear();
+            state.active_tool = None;
+            state.push(SegmentKind::Notice, format!("Resumed session {} · model {} · {turns} turns in transcript history.\n", state.session_id, state.target.model_id));
         }
         Action::Worktree(name) => {
             anyhow::ensure!(!state.busy, "interrupt the current turn before creating a worktree");
@@ -199,7 +235,19 @@ async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn Ha
         Action::Cache => {
             state.push(SegmentKind::Notice, format!("Cache hit {:.1}% · estimated savings ${:.5}\n", state.cache_hit_percent(), state.estimated_savings_usd));
         }
-        Action::Help => state.push(SegmentKind::Notice, "/model <profile|model> · /gear <effort> [tier] · /undo · /fork [turn] · /worktree [name] · /approvals · /skills · /search <query> · /inspect · /checkpoint · /verify · /tools · /cache · /memory <query> · /bench · /help · /exit\nEsc interrupt · y allow once · p allow prefix · n deny · Alt+Enter/Ctrl+J newline · Tab toggle thinking\n"),
+        Action::Clear => {
+            state.transcript.clear();
+            state.scroll = 0;
+            state.push(SegmentKind::Notice, "Transcript cleared.\n");
+        }
+        Action::Cost => {
+            state.push(SegmentKind::Notice, format!(
+                "Session usage · In {} · Out {} · Cached {} ({:.1}%) · Cost ${:.5} · Saved ${:.5}\n",
+                state.input_tokens, state.output_tokens, state.cached_tokens,
+                state.cache_hit_percent(), state.cost_usd, state.estimated_savings_usd,
+            ));
+        }
+        Action::Help => state.push(SegmentKind::Notice, "/model <profile|model> · /gear <effort> [tier] · /undo · /fork [turn] · /resume <id> · /worktree [name] · /approvals · /skills · /search <query> · /inspect · /checkpoint · /verify · /tools · /cache · /cost · /clear · /memory <query> · /bench · /help · /quit · /exit\nEsc interrupt · y/Alt+y allow once · p/Alt+p allow prefix · n/Alt+n deny · Alt+Enter/Ctrl+J newline · Ctrl+U clear line · Ctrl+W delete word · Tab toggle thinking\n"),
         _ => {}
     }
     if wave2_help { state.push(SegmentKind::Notice, "/models · /swarm · /export <atropos|openhands|markdown> · /memory <query> · /bench · /cron · /gateway · /compact hint\n"); }
@@ -235,10 +283,12 @@ pub fn render(frame: &mut Frame<'_>, state: &TuiState) {
     let width = areas[1].width.saturating_sub(2).max(1) as usize;
     let visible_height = areas[1].height.saturating_sub(2) as usize;
     let wrapped_height: usize = lines.iter().map(|line| (line.width().max(1) - 1) / width + 1).sum();
-    let offset = wrapped_height.saturating_sub(visible_height).saturating_sub(state.scroll as usize).min(u16::MAX as usize) as u16;
+    let max_scroll = wrapped_height.saturating_sub(visible_height).min(u16::MAX as usize) as u16;
+    state.max_scroll.set(Some(max_scroll));
+    let offset = max_scroll.saturating_sub(state.scroll.min(max_scroll));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((offset, 0)).block(Block::default().borders(Borders::ALL).title("Transcript")), areas[1]);
     if let Some(approval) = state.pending_approvals.front() {
-        frame.render_widget(Paragraph::new(format!("{}\n[y] Allow Once | [p] Allow Prefix | [n] Deny", clean(&approval.summary))).style(Style::default().fg(Color::Yellow)).block(Block::default().borders(Borders::ALL).title("Permission")), areas[2]);
+        frame.render_widget(Paragraph::new(format!("{}\n[y/Alt+y] Allow Once | [p/Alt+p] Allow Prefix | [n/Alt+n] Deny", clean(&approval.summary))).style(Style::default().fg(Color::Yellow)).block(Block::default().borders(Borders::ALL).title("Permission")), areas[2]);
     } else {
         let palette = if state.composer.starts_with('/') {
             let prefix = state.composer.split_whitespace().next().unwrap_or("/"); SLASH_COMMANDS.iter().copied().filter(|c| c.starts_with(prefix)).collect::<Vec<_>>().join("  ")

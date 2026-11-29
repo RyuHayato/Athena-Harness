@@ -1,9 +1,14 @@
 //! Pure state transitions; event ingestion never draws a terminal frame.
-use std::{collections::VecDeque, path::PathBuf};
+use std::{cell::Cell, collections::VecDeque, path::PathBuf};
 use athena_contract::{ApprovalDecision, ApprovalRequest, ContentBlock, HarnessEvent, ModelTarget, StreamDelta, TurnRole};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-pub const SLASH_COMMANDS: &[&str] = &["/model", "/models", "/gear", "/undo", "/fork", "/worktree", "/approvals", "/skills", "/search", "/swarm", "/inspect", "/checkpoint", "/verify", "/tools", "/cache", "/export", "/memory", "/bench", "/cron", "/gateway", "/compact", "/help", "/exit"];
+pub const SLASH_COMMANDS: &[&str] = &[
+    "/model", "/models", "/gear", "/undo", "/fork", "/worktree", "/approvals", "/skills",
+    "/search", "/swarm", "/inspect", "/checkpoint", "/verify", "/tools", "/cache", "/export",
+    "/memory", "/bench", "/cron", "/gateway", "/compact", "/clear", "/cost", "/resume",
+    "/help", "/quit", "/exit",
+];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentKind { Text, Thinking, User, Tool, Notice, Diff }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,12 +16,14 @@ pub struct Segment { pub kind: SegmentKind, pub text: String }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Submit(String), Model(String), Gear(String, Option<String>), Undo, Fork(String), Worktree(String),
-    Approvals, Skills, Search(String), Inspector, Swarm, Models, Export(String), Memory(String), Bench, Cron, Gateway, Compact, Checkpoint, Verify, Tools, Cache, Help, Exit, Interrupt, Approve(String, ApprovalDecision),
+    Approvals, Skills, Search(String), Inspector, Swarm, Models, Export(String), Memory(String),
+    Bench, Cron, Gateway, Compact, Checkpoint, Verify, Tools, Cache, Clear, Cost, Resume(String),
+    Help, Exit, Interrupt, Approve(String, ApprovalDecision),
 }
 pub fn slash_command(input: &str) -> anyhow::Result<Action> {
-    let mut fields = input.trim().split_whitespace();
+    let mut fields = input.split_whitespace();
     let command = fields.next().unwrap_or_default();
-    let argument = fields.collect::<Vec<_>>().join(" " );
+    let argument = fields.collect::<Vec<_>>().join(" ");
     let argument = argument.trim();
     Ok(match command {
         "/model" if !argument.is_empty() => Action::Model(argument.into()),
@@ -45,11 +52,15 @@ pub fn slash_command(input: &str) -> anyhow::Result<Action> {
         "/verify" => Action::Verify,
         "/tools" => Action::Tools,
         "/cache" => Action::Cache,
+        "/clear" => Action::Clear,
+        "/cost" => Action::Cost,
+        "/resume" if !argument.is_empty() => Action::Resume(argument.into()),
         "/help" => Action::Help,
-        "/exit" => Action::Exit,
+        "/exit" | "/quit" => Action::Exit,
         "/model" => anyhow::bail!("usage: /model <profile-or-model>"),
         "/export" => anyhow::bail!("usage: /export <atropos|openhands|markdown>"),
         "/memory" => anyhow::bail!("usage: /memory <query>"),
+        "/resume" => anyhow::bail!("usage: /resume <session_id>"),
         "/gear" => anyhow::bail!("usage: /gear <low|medium|high|xhigh|max> [flex|standard|fast|ultrafast]"),
         _ => anyhow::bail!("unknown command; use /help"),
     })
@@ -59,6 +70,8 @@ pub struct TuiState {
     pub session_id: String, pub transcript: Vec<Segment>, pub composer: String,
     pub pending_approvals: VecDeque<ApprovalRequest>, pub input_tokens: u64, pub output_tokens: u64,
     pub cached_tokens: u64, pub cost_usd: f64, pub thinking_visible: bool, pub scroll: u16,
+    /// Last rendered maximum transcript scroll offset so PageUp never overshoots.
+    pub max_scroll: Cell<Option<u16>>,
     pub dirty: bool, pub busy: bool, pub last_turn_id: Option<String>,
     pub checkpoint: Option<String>, pub verification_status: String, pub active_tool: Option<String>,
     pub checkpoints: Vec<String>,
@@ -67,7 +80,14 @@ pub struct TuiState {
 }
 impl TuiState {
     pub fn new(target: ModelTarget, cwd: PathBuf, worktree: Option<PathBuf>, session_id: String) -> Self {
-        Self { target, cwd, worktree, session_id, transcript: Vec::new(), composer: String::new(), pending_approvals: VecDeque::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, cost_usd: 0.0, thinking_visible: false, scroll: 0, dirty: true, busy: false, last_turn_id: None, checkpoint: None, checkpoints: Vec::new(), verification_status: "ready".into(), active_tool: None, estimated_savings_usd: 0.0, inspector_visible: false, events_reduced: 0, frames_drawn: 0 }
+        Self {
+            target, cwd, worktree, session_id, transcript: Vec::new(), composer: String::new(),
+            pending_approvals: VecDeque::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0,
+            cost_usd: 0.0, thinking_visible: false, scroll: 0, max_scroll: Cell::new(None),
+            dirty: true, busy: false, last_turn_id: None, checkpoint: None, checkpoints: Vec::new(),
+            verification_status: "ready".into(), active_tool: None, estimated_savings_usd: 0.0,
+            inspector_visible: false, events_reduced: 0, frames_drawn: 0,
+        }
     }
     pub fn cache_hit_percent(&self) -> f64 { if self.input_tokens == 0 { 0.0 } else { (self.cached_tokens as f64 / self.input_tokens as f64 * 100.0).clamp(0.0, 100.0) } }
     pub fn push(&mut self, kind: SegmentKind, text: impl AsRef<str>) {
@@ -120,13 +140,21 @@ impl TuiState {
         self.dirty = true;
         if key.code == KeyCode::Esc { return Some(Action::Interrupt); }
         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) { return Some(Action::Inspector); }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return Some(Action::Exit); }
-        if key.modifiers.is_empty() {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Some(if self.busy { Action::Interrupt } else { Action::Exit });
+        }
+        // Bare y/p/n only fire when the composer is empty so normal typing
+        // never silently approves or denies a pending tool call; Alt+y/p/n
+        // always work even mid-draft.
+        let bare_approval = key.modifiers.is_empty() && self.composer.is_empty();
+        let alt_approval = key.modifiers == KeyModifiers::ALT;
+        if bare_approval || alt_approval {
             if let Some(request) = self.pending_approvals.front() {
                 let decision = match key.code {
                     KeyCode::Char('y') => Some(ApprovalDecision::AllowOnce),
                     KeyCode::Char('p') => request.prefix_rule_candidate.clone().map(|prefix| ApprovalDecision::AllowPrefix { prefix }),
-                    KeyCode::Char('n') => Some(ApprovalDecision::Deny { feedback: None }), _ => None,
+                    KeyCode::Char('n') => Some(ApprovalDecision::Deny { feedback: None }),
+                    _ => None,
                 };
                 if let Some(decision) = decision { return Some(Action::Approve(request.id.clone(), decision)); }
                 if key.code == KeyCode::Char('p') { self.push(SegmentKind::Notice, "This approval has no reusable prefix. Use y or n.\n"); return None; }
@@ -135,6 +163,25 @@ impl TuiState {
         match key.code {
             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => self.composer.push('\n'),
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => self.composer.push('\n'),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(pos) = self.composer.rfind('\n') {
+                    self.composer.truncate(pos + 1);
+                } else {
+                    self.composer.clear();
+                }
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                while self.composer.ends_with(|c: char| c.is_whitespace() && c != '\n') {
+                    self.composer.pop();
+                }
+                if self.composer.ends_with('\n') {
+                    self.composer.pop();
+                } else {
+                    while self.composer.ends_with(|c: char| !c.is_whitespace()) {
+                        self.composer.pop();
+                    }
+                }
+            }
             KeyCode::Enter => {
                 let input = self.composer.trim().to_owned();
                 if input.is_empty() { return None; }
@@ -143,10 +190,16 @@ impl TuiState {
                 } else if !self.busy { self.composer.clear(); return Some(Action::Submit(input)); }
                 else { self.push(SegmentKind::Notice, "A turn is running. Esc interrupts it.\n"); }
             }
-            KeyCode::Backspace => { self.composer.pop(); }
+            KeyCode::Backspace | KeyCode::Delete => { self.composer.pop(); }
             KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => self.composer.push(c),
             KeyCode::Tab => self.thinking_visible = !self.thinking_visible,
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(10),
+            KeyCode::PageUp => {
+                let next = self.scroll.saturating_add(10);
+                self.scroll = match self.max_scroll.get() {
+                    Some(max) => next.min(max),
+                    None => next,
+                };
+            }
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::End => self.scroll = 0,
             _ => {}

@@ -56,7 +56,7 @@ async fn native_named_hooks_camel_case_roundtrip_and_env() {
     assert_eq!(payload["toolCall"]["toolName"],"edit");
     assert!(payload.get("conversation_id").is_none());
     let env:Value = serde_json::from_slice(&std::fs::read(temp.path().join("env.json")).unwrap()).unwrap();
-    assert_eq!(Path::new(env["root"].as_str().unwrap()),std::fs::canonicalize(temp.path()).unwrap());
+    assert_eq!(Path::new(env["root"].as_str().unwrap()),athena_protocols::paths::normalize_canonical_path(temp.path()).unwrap());
     assert!(env["data"].as_str().unwrap().contains(temp.path().file_name().unwrap().to_str().unwrap()));
 }
 

@@ -14,6 +14,8 @@ use tokio::{
     process::Command,
 };
 
+use crate::paths::normalize_canonical_path;
+
 const EVENTS: &[&str] = &[
     "SessionStart",
     "PreToolUse",
@@ -30,6 +32,7 @@ struct Hook {
     matcher: Option<Regex>,
     command: String,
     timeout: Duration,
+    hook_dir: PathBuf,
     plugin_root: PathBuf,
     plugin_data: PathBuf,
 }
@@ -70,11 +73,12 @@ fn config_error(message: impl Into<String>) -> AthenaError {
 /// Validate a root hooks.json document without executing any handlers.
 pub fn validate_config(value: &Value) -> Result<(), AthenaError> {
     let mut hooks = Vec::new();
-    parse_document(value, Path::new("."), Path::new("."), &mut hooks)
+    parse_document(value, Path::new("."), Path::new("."), Path::new("."), &mut hooks)
 }
 
 fn parse_document(
     value: &Value,
+    hook_dir: &Path,
     root: &Path,
     data: &Path,
     hooks: &mut Vec<Hook>,
@@ -90,9 +94,9 @@ fn parse_document(
             continue;
         }
         if EVENTS.contains(&key.as_str()) {
-            parse_event(key, value, root, data, hooks)?;
+            parse_event(key, value, hook_dir, root, data, hooks)?;
         } else if value.is_object() {
-            parse_document(value, root, data, hooks)?;
+            parse_document(value, hook_dir, root, data, hooks)?;
         } else {
             return Err(config_error(format!(
                 "unknown hooks.json event or definition: {key}"
@@ -105,6 +109,7 @@ fn parse_document(
 fn parse_event(
     event: &str,
     entries: &Value,
+    hook_dir: &Path,
     root: &Path,
     data: &Path,
     hooks: &mut Vec<Hook>,
@@ -117,7 +122,7 @@ fn parse_event(
             continue;
         }
         let matcher = match entry.get("matcher").and_then(Value::as_str) {
-            None | Some("*") => None,
+            None | Some("") | Some("*") => None,
             Some(pattern) => Some(
                 Regex::new(&format!("^(?:{pattern})$"))
                     .map_err(|e| config_error(format!("invalid {event} matcher: {e}")))?,
@@ -128,10 +133,10 @@ fn parse_event(
                 .as_array()
                 .ok_or_else(|| config_error("hooks must be an array"))?
             {
-                parse_handler(event, handler, matcher.clone(), root, data, hooks)?;
+                parse_handler(event, handler, matcher.clone(), hook_dir, root, data, hooks)?;
             }
         } else {
-            parse_handler(event, entry, matcher, root, data, hooks)?;
+            parse_handler(event, entry, matcher, hook_dir, root, data, hooks)?;
         }
     }
     Ok(())
@@ -141,6 +146,7 @@ fn parse_handler(
     event: &str,
     value: &Value,
     matcher: Option<Regex>,
+    hook_dir: &Path,
     root: &Path,
     data: &Path,
     hooks: &mut Vec<Hook>,
@@ -148,8 +154,11 @@ fn parse_handler(
     if value.get("enabled").and_then(Value::as_bool) == Some(false) {
         return Ok(());
     }
-    if value.get("type").and_then(Value::as_str) != Some("command") {
-        return Err(config_error("hook type must be command"));
+    // Antigravity hooks.md treats an omitted `type` as `"command"`.
+    if let Some(kind) = value.get("type") {
+        if kind.as_str() != Some("command") {
+            return Err(config_error("hook type must be command"));
+        }
     }
     let command = value
         .get("command")
@@ -168,6 +177,7 @@ fn parse_handler(
         matcher,
         command: command.into(),
         timeout: Duration::from_secs(timeout),
+        hook_dir: hook_dir.into(),
         plugin_root: root.into(),
         plugin_data: data.into(),
     });
@@ -183,22 +193,27 @@ impl HookRunner {
             if !path.exists() {
                 continue;
             }
-            let path = std::fs::canonicalize(path)?;
+            let path = normalize_canonical_path(path)?;
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let root = std::fs::canonicalize(plugin_root)?;
+            let hook_dir = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let root = normalize_canonical_path(plugin_root)?;
             let data = dirs::data_local_dir()
                 .unwrap_or_else(|| root.join(".data"))
                 .join("athena-harness/plugins")
                 .join(root.file_name().unwrap_or_default());
-            let document: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-            parse_document(&document, &root, &data, &mut runner.hooks)?;
+            let document: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            parse_document(&document, &hook_dir, &root, &data, &mut runner.hooks)?;
         }
         Ok(runner)
     }
 
     pub fn discover(cwd: &Path) -> Result<Self, AthenaError> {
+        let cwd = normalize_canonical_path(cwd)?;
         let mut paths = Vec::new();
         for dir in cwd.ancestors() {
             paths.push((dir.join(".agents/hooks.json"), dir.to_owned()));
@@ -206,7 +221,7 @@ impl HookRunner {
                 break;
             }
         }
-        for root in crate::customizations::plugin_roots(cwd)? {
+        for root in crate::customizations::plugin_roots(&cwd)? {
             paths.push((root.join("hooks.json"), root));
         }
         Self::from_paths(&paths)
@@ -260,11 +275,11 @@ impl HookRunner {
             }
             let output = execute(hook, &payload, hook.timeout.min(self.timeout_limit)).await?;
             if let Some(decision) = &output.decision {
+                // Antigravity allows any string on Stop (`!= "continue"` stops).
                 let valid = match event {
                     "PreToolUse" => {
                         ["allow", "deny", "ask", "force_ask"].contains(&decision.as_str())
                     }
-                    "Stop" => ["continue", "stop"].contains(&decision.as_str()),
                     _ => true,
                 };
                 if !valid {
@@ -281,6 +296,76 @@ impl HookRunner {
 
 pub fn tool_payload(call_id: &str, name: &str, args: &Value, step: usize) -> Value {
     json!({"toolCall":{"id":call_id,"toolName":name,"name":name,"args":args},"stepIdx":step})
+}
+
+fn expand_tilde(input: &str) -> String {
+    if let Some(rest) = input.strip_prefix("~/").or_else(|| input.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    input.to_owned()
+}
+
+/// Split trailing command-line tokens respecting single and double quotes.
+#[cfg(any(windows, test))]
+fn split_shell_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {
+                current.push(ch);
+                in_token = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    args.push(expand_tilde(&std::mem::take(&mut current)));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        args.push(expand_tilde(&current));
+    }
+    args
+}
+
+/// Extract `(script_path, trailing_args)` after a PowerShell `-File ` marker.
+#[cfg(any(windows, test))]
+fn parse_powershell_file_rest(rest: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (raw_script, trailing) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        (&after_quote[..end], after_quote[end + 1..].trim())
+    } else if let Some(after_quote) = trimmed.strip_prefix('\'') {
+        let end = after_quote.find('\'')?;
+        (&after_quote[..end], after_quote[end + 1..].trim())
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+            None => (trimmed, ""),
+        }
+    };
+    if raw_script.is_empty() {
+        return None;
+    }
+    Some((expand_tilde(raw_script), split_shell_args(trailing)))
 }
 
 async fn read_bounded(reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
@@ -300,25 +385,18 @@ async fn execute(
     payload: &Value,
     deadline: Duration,
 ) -> Result<HookOutput, AthenaError> {
+    let expanded_command = expand_tilde(&hook.command);
     #[cfg(windows)]
-    // Avoid legacy quote stripping: it passes a quoted PowerShell -File path
-    // with literal quote characters on Windows. Normal /d /c quoting handles
-    // paths containing spaces correctly.
     let mut command = {
-        // Antigravity examples commonly quote the PowerShell `-File` path.
-        // Calling PowerShell directly avoids cmd.exe preserving those quotes as
-        // literal path characters (which fails for every temporary path).
-        if let Some(start) = hook.command.find(" -File ") {
-            let prefix = &hook.command[..start];
-            let rest = hook.command[start + 7..].trim();
-            let path = rest
-                .strip_prefix('\"')
-                .and_then(|value| value.strip_suffix('\"'))
-                .unwrap_or(rest);
-            if !path.is_empty() {
+        // Antigravity examples commonly quote the PowerShell `-File` path and
+        // may append script arguments after it. Calling PowerShell directly
+        // avoids cmd.exe passing literal quote characters to `-File`.
+        if let Some(start) = expanded_command.find(" -File ") {
+            let prefix = &expanded_command[..start];
+            let rest = &expanded_command[start + 7..];
+            if let Some((script, trailing)) = parse_powershell_file_rest(rest) {
                 let mut c = Command::new(
                     prefix
-                        .trim()
                         .split_whitespace()
                         .next()
                         .unwrap_or("powershell"),
@@ -329,19 +407,20 @@ async fn execute(
                     "-ExecutionPolicy",
                     "Bypass",
                     "-File",
-                    path,
+                    &script,
                 ]);
+                c.args(trailing);
                 c.creation_flags(0x08000000);
                 c
             } else {
                 let mut c = Command::new("cmd");
-                c.args(["/d", "/s", "/c", &hook.command]);
+                c.raw_arg(format!("/d /s /c \"{expanded_command}\""));
                 c.creation_flags(0x08000000);
                 c
             }
         } else {
             let mut c = Command::new("cmd");
-            c.args(["/d", "/s", "/c", &hook.command]);
+            c.raw_arg(format!("/d /s /c \"{expanded_command}\""));
             c.creation_flags(0x08000000);
             c
         }
@@ -349,12 +428,14 @@ async fn execute(
     #[cfg(not(windows))]
     let mut command = {
         let mut c = Command::new("sh");
-        c.args(["-c", &hook.command]);
+        c.args(["-c", &expanded_command]);
         c
     };
     std::fs::create_dir_all(&hook.plugin_data)?;
+    // Antigravity hooks.md specifies that hooks run with CWD set to the
+    // directory containing hooks.json (not payload["cwd"]).
     let mut child = command
-        .current_dir(payload.get("cwd").and_then(Value::as_str).unwrap_or("."))
+        .current_dir(&hook.hook_dir)
         .env("PLUGIN_ROOT", &hook.plugin_root)
         .env("PLUGIN_DATA", &hook.plugin_data)
         .stdin(Stdio::piped())
@@ -438,4 +519,20 @@ async fn execute(
 
 pub fn invocation_payload(request: Value, step_idx: usize) -> Value {
     json!({"invocation":request,"stepIdx":step_idx})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_powershell_file_script_and_trailing_args() {
+        let (script, args) = parse_powershell_file_rest(r#""C:\my scripts\hook.ps1" --flag "hello world" plain"#).unwrap();
+        assert_eq!(script, r"C:\my scripts\hook.ps1");
+        assert_eq!(args, vec!["--flag", "hello world", "plain"]);
+
+        let (script, args) = parse_powershell_file_rest("hook.ps1 arg1 arg2").unwrap();
+        assert_eq!(script, "hook.ps1");
+        assert_eq!(args, vec!["arg1", "arg2"]);
+    }
 }

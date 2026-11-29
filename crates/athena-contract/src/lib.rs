@@ -6,8 +6,12 @@
 //! concurrently without cross-crate compilation breakage.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -600,6 +604,163 @@ pub struct StopHookOutcome {
     pub reason: Option<String>,
 }
 
+/// Cooperative, cloneable cancellation token using only `std` primitives so
+/// `athena-contract` stays dependency-minimal across all workspace crates.
+#[derive(Clone, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+    wakers: Arc<Mutex<Vec<Waker>>>,
+}
+
+impl std::fmt::Debug for CancellationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancellationToken")
+            .field("is_cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
+            let wakers = {
+                let mut guard = self
+                    .wakers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancelled(&self) -> CancelledFuture<'_> {
+        CancelledFuture { token: self }
+    }
+}
+
+pub struct CancelledFuture<'a> {
+    token: &'a CancellationToken,
+}
+
+impl Future for CancelledFuture<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.token.is_cancelled() {
+            return Poll::Ready(());
+        }
+        let mut guard = self
+            .token
+            .wakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.token.is_cancelled() {
+            return Poll::Ready(());
+        }
+        guard.push(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// Unattended or interactive permission policy for a session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Emit `ApprovalQueued` and wait for `resolve_approval`.
+    #[default]
+    Interactive,
+    /// Auto-approve queued tool and verifier requests (isolated sandboxes / `--yolo`).
+    AutoAllow,
+    /// Deny queued requests immediately instead of blocking unattended callers.
+    DenyAll,
+}
+
+/// Extensible session creation configuration preserving `create_session(cwd, target)`.
+#[derive(Clone)]
+pub struct SessionConfig {
+    pub cwd: PathBuf,
+    pub target: ModelTarget,
+    pub sandbox_mode: SandboxMode,
+    pub approval_policy: ApprovalPolicy,
+    pub verification_enabled: bool,
+    pub read_only: bool,
+    pub worktree_path: Option<PathBuf>,
+    pub max_steps: Option<usize>,
+    pub extra_tools: Vec<Arc<dyn Tool>>,
+}
+
+impl SessionConfig {
+    pub fn new(cwd: PathBuf, target: ModelTarget) -> Self {
+        Self {
+            cwd,
+            target,
+            sandbox_mode: SandboxMode::Restricted,
+            approval_policy: ApprovalPolicy::Interactive,
+            verification_enabled: true,
+            read_only: false,
+            worktree_path: None,
+            max_steps: None,
+            extra_tools: Vec::new(),
+        }
+    }
+
+    pub fn headless_eval(cwd: PathBuf, target: ModelTarget) -> Self {
+        Self {
+            sandbox_mode: SandboxMode::Restricted,
+            approval_policy: ApprovalPolicy::AutoAllow,
+            verification_enabled: false,
+            ..Self::new(cwd, target)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptHookOutcome {
+    #[serde(default)]
+    pub block: bool,
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub additional_context: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalSuiteOptions {
+    pub k: usize,
+    /// Total trials `n >= k` per task; defaults to `k` when `None`.
+    #[serde(default)]
+    pub trials: Option<usize>,
+    pub max_concurrency: usize,
+    #[serde(default = "default_eval_approval_policy")]
+    pub approval_policy: ApprovalPolicy,
+}
+
+fn default_eval_approval_policy() -> ApprovalPolicy {
+    ApprovalPolicy::AutoAllow
+}
+
+impl Default for EvalSuiteOptions {
+    fn default() -> Self {
+        Self {
+            k: 1,
+            trials: None,
+            max_concurrency: 4,
+            approval_policy: ApprovalPolicy::AutoAllow,
+        }
+    }
+}
+
 #[async_trait]
 pub trait ProviderAdapter: Send + Sync {
     fn wire_protocol(&self) -> WireProtocol;
@@ -647,6 +808,7 @@ pub trait ContextEngine: Send + Sync {
         retry_count: u32,
     ) -> ModelTarget;
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble_request(
         &self,
         session_id: &str,
@@ -697,6 +859,22 @@ pub trait ContextEngine: Send + Sync {
     fn cache_telemetry(&self, _session_id: &str) -> Option<CacheTelemetrySnapshot> {
         None
     }
+
+    fn check_budget(&self, _session_id: &str) -> Result<(), AthenaError> {
+        Ok(())
+    }
+
+    fn compaction_due(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    fn apply_compaction(
+        &self,
+        _session_id: &str,
+        _result: CompactionResult,
+    ) -> Result<Option<ConversationTurn>, AthenaError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -742,12 +920,42 @@ pub trait LifecycleHookBridge: Send + Sync {
         continuation_active: bool,
         fully_idle: bool,
     ) -> Result<StopHookOutcome, AthenaError>;
+    async fn on_user_prompt_submit(
+        &self,
+        _common: &HookInputCommon,
+        _prompt: &str,
+    ) -> Result<PromptHookOutcome, AthenaError> {
+        Ok(PromptHookOutcome::default())
+    }
+    async fn on_pre_invocation(
+        &self,
+        _common: &HookInputCommon,
+        _invocation: Value,
+        _step_idx: usize,
+    ) -> Result<Vec<String>, AthenaError> {
+        Ok(Vec::new())
+    }
+    async fn on_post_invocation(
+        &self,
+        _common: &HookInputCommon,
+        _invocation: Value,
+        _step_idx: usize,
+    ) -> Result<(), AthenaError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
 pub trait CustomizationProvider: Send + Sync {
     async fn load_customizations(&self, cwd: &Path) -> Result<CustomizationBundle, AthenaError>;
     fn skill_tools(&self, bundle: &CustomizationBundle) -> Vec<Arc<dyn Tool>>;
+    async fn discover_mcp_tools(
+        &self,
+        _bundle: &CustomizationBundle,
+        _cwd: &Path,
+    ) -> Result<Vec<Arc<dyn Tool>>, AthenaError> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -767,6 +975,9 @@ pub trait HarnessSession: Send + Sync {
         decision: ApprovalDecision,
     ) -> Result<(), AthenaError>;
     async fn switch_model(&self, target: ModelTarget) -> Result<(), AthenaError>;
+    async fn cancel(&self) -> Result<(), AthenaError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -780,6 +991,20 @@ pub trait MemoryEngine: Send + Sync {
         max_bytes: usize,
     ) -> Result<String, AthenaError>;
     fn memory_tools(&self) -> Vec<Arc<dyn Tool>>;
+    async fn import_markdown(&self, _cwd: &Path) -> Result<(), AthenaError> {
+        Ok(())
+    }
+    async fn export_markdown(&self, _cwd: &Path) -> Result<(), AthenaError> {
+        Ok(())
+    }
+    async fn curate_from_turns(
+        &self,
+        _workspace: Option<&Path>,
+        _session_id: &str,
+        _turns: &[ConversationTurn],
+    ) -> Result<Vec<String>, AthenaError> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -791,6 +1016,15 @@ pub trait EvalEngine: Send + Sync {
         k: usize,
         max_concurrency: usize,
     ) -> Result<EvalSuiteReport, AthenaError>;
+    async fn run_suite_with_options(
+        &self,
+        kernel: Arc<dyn HarnessKernel>,
+        tasks: Vec<EvalTaskSpec>,
+        options: EvalSuiteOptions,
+    ) -> Result<EvalSuiteReport, AthenaError> {
+        self.run_suite(kernel, tasks, options.k, options.max_concurrency)
+            .await
+    }
 }
 
 #[async_trait]
@@ -800,6 +1034,12 @@ pub trait HarnessKernel: Send + Sync {
         cwd: PathBuf,
         target: ModelTarget,
     ) -> Result<Arc<dyn HarnessSession>, AthenaError>;
+    async fn create_session_with_config(
+        &self,
+        config: SessionConfig,
+    ) -> Result<Arc<dyn HarnessSession>, AthenaError> {
+        self.create_session(config.cwd, config.target).await
+    }
     async fn resume_session(
         &self,
         session_id: &str,
@@ -858,5 +1098,14 @@ mod tests {
         assert_eq!(target.wire_protocol, WireProtocol::OpenaiResponses);
         assert_eq!(target.reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(target.preferred_edit_strategy, EditStrategy::ApplyPatch);
+    }
+
+    #[test]
+    fn cancellation_token_wakes_and_completes() {
+        let token = CancellationToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+        futures::executor::block_on(token.cancelled());
     }
 }

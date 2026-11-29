@@ -154,7 +154,7 @@ impl TargetHealth {
         self.last_error = Some(message.to_owned());
         if self.consecutive_failures >= policy.trip_threshold.max(1) {
             self.circuit = CircuitState::Open {
-                reopen_at: now + chrono::Duration::milliseconds(policy.open_duration_ms as i64),
+                reopen_at: now + clamp_delta_ms(policy.open_duration_ms),
             };
         }
         self.push_outcome(policy, false);
@@ -219,6 +219,60 @@ fn average(samples: &VecDeque<f64>) -> Option<f64> {
         None
     } else {
         Some(samples.iter().sum::<f64>() / samples.len() as f64)
+    }
+}
+
+/// Panic-free millisecond delta: absurd policy values clamp to the chrono
+/// bounds instead of arithmetic-overflowing on the `Open` transition.
+fn clamp_delta_ms(milliseconds: u64) -> chrono::TimeDelta {
+    let milliseconds = milliseconds.min(i64::MAX as u64) as i64;
+    chrono::TimeDelta::try_milliseconds(milliseconds)
+        .unwrap_or_else(|| chrono::TimeDelta::try_seconds(86_400 * 365 * 100).expect("century"))
+}
+
+/// RAII ownership of the single HalfOpen probe slot. Arming happens at
+/// admission; every early abort (`prepare`, `vault.acquire`, `cli.stream`,
+/// non-breaker HTTP failures, or cancellation of the caller future) drops the
+/// guard and releases the slot. Exactly one successful adapter handoff calls
+/// [`ProbeGuard::defuse`], after which [`InstrumentedStream`] owns completion.
+pub struct ProbeGuard {
+    matrix: Option<Arc<HealthMatrix>>,
+    key: Option<HealthKey>,
+}
+
+impl ProbeGuard {
+    /// A disarmed guard for non-probe dispatches.
+    pub fn idle() -> Self {
+        Self {
+            matrix: None,
+            key: None,
+        }
+    }
+
+    /// Arm a guard when this dispatch consumed the HalfOpen probe slot.
+    pub fn arm(matrix: &Arc<HealthMatrix>, key: &HealthKey, probe: bool) -> Self {
+        if probe {
+            Self {
+                matrix: Some(matrix.clone()),
+                key: Some(key.clone()),
+            }
+        } else {
+            Self::idle()
+        }
+    }
+
+    /// Transfer responsibility to a live `InstrumentedStream`.
+    pub fn defuse(&mut self) {
+        self.matrix = None;
+        self.key = None;
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let (Some(matrix), Some(key)) = (self.matrix.take(), self.key.take()) {
+            matrix.complete_probe(&key);
+        }
     }
 }
 

@@ -6,21 +6,22 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use athena_contract::{
-    AthenaError, ContentBlock, ConversationTurn, EvalAssertion, EvalEngine, EvalTaskSpec,
-    EventStream, HarnessEvent, HarnessKernel, HarnessSession, ModelTarget, StreamDelta, TaskPhase,
-    TurnRole,
+    ApprovalDecision, ApprovalRequest, AthenaError, ContentBlock, ConversationTurn, EvalAssertion,
+    EvalEngine, EvalTaskSpec, EventStream, HarnessEvent, HarnessKernel, HarnessSession,
+    ModelTarget, StreamDelta, TaskPhase, TurnRole,
 };
 use chrono::Utc;
 use futures::StreamExt;
 
 use athena_eval::{
-    execute_suite, parse_suite_json, pass_hat_k, render_markdown_report, run_single_trial,
-    unbiased_pass_at_k, AthenaEvalRunner, TrialOutcome,
+    execute_suite, execute_suite_with_options, parse_suite_json, pass_hat_k,
+    render_markdown_report, run_single_trial, run_single_trial_with_options, unbiased_pass_at_k,
+    AthenaEvalRunner, EvalRunOptions, TrialOutcome,
 };
 
 // ---------------------------------------------------------------------------
@@ -38,6 +39,10 @@ enum Script {
     /// Same as Respond but delivered as a `TurnAppended` assistant turn with
     /// a Text content block (exercises the transcript fallback capture).
     RespondViaTurn(String),
+    /// Emits `text` BOTH as streamed `TextDelta` tokens AND as a final
+    /// `TurnAppended` assistant turn — exactly what real `AthenaKernel`
+    /// sessions do; transcript capture must record the text exactly once.
+    RespondAndTurn(String),
     /// Never yields an event and never terminates (hangs forever).
     Hung,
     /// `submit_prompt` fails immediately with a provider error.
@@ -184,6 +189,14 @@ impl HarnessSession for ScriptedSession {
                     Ok(end_event()),
                 ])
             }
+            Script::RespondAndTurn(text) => {
+                state.in_flight.fetch_sub(1, Ordering::SeqCst);
+                stream_from_events(vec![
+                    Ok(text_delta_event(text.clone())),
+                    Ok(turn_event("scripted-session", text)),
+                    Ok(end_event()),
+                ])
+            }
             Script::Hung => {
                 // Never yields, never ends: only the harness timeout can
                 // rescue the trial. The in-flight counter stays elevated,
@@ -233,6 +246,236 @@ impl HarnessKernel for ScriptedKernel {
         Ok(Arc::new(ScriptedSession {
             cwd,
             state: Arc::clone(&self.state),
+        }))
+    }
+
+    async fn resume_session(
+        &self,
+        _session_id: &str,
+    ) -> Result<Arc<dyn HarnessSession>, AthenaError> {
+        Err(AthenaError::Cancelled)
+    }
+
+    async fn search_sessions(
+        &self,
+        _query: &str,
+    ) -> Result<Vec<athena_contract::SessionSummary>, AthenaError> {
+        Ok(Vec::new())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Approval-gate kernel: a stand-in that parks on `ApprovalQueued` exactly
+// like a real `AthenaKernel` session, and only continues once the harness
+// resolves the request via `resolve_approval`.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ApprovalGateShared {
+    resolved: Mutex<Vec<String>>,
+    notify: tokio::sync::Notify,
+}
+
+struct ApprovalGateKernel {
+    shared: Arc<ApprovalGateShared>,
+}
+
+struct ApprovalGateSession {
+    shared: Arc<ApprovalGateShared>,
+}
+
+fn approval_queued_event(request_id: &str) -> HarnessEvent {
+    HarnessEvent::ApprovalQueued {
+        request: ApprovalRequest {
+            id: request_id.to_string(),
+            session_id: "approval-gate".to_string(),
+            tool_name: "shell".to_string(),
+            summary: "run compound command".to_string(),
+            command_or_path: "cargo build && cargo test".to_string(),
+            prefix_rule_candidate: None,
+            created_at: Utc::now(),
+        },
+        timestamp: Utc::now(),
+    }
+}
+
+#[async_trait]
+impl HarnessSession for ApprovalGateSession {
+    fn session_id(&self) -> &str {
+        "approval-gate"
+    }
+
+    fn current_target(&self) -> ModelTarget {
+        ModelTarget::gpt_6_1_sol_default()
+    }
+
+    async fn submit_prompt(
+        &self,
+        _prompt: String,
+        _phase: TaskPhase,
+    ) -> Result<EventStream, AthenaError> {
+        let shared = Arc::clone(&self.shared);
+        let stream = futures::stream::unfold(0u8, move |phase| {
+            let shared = Arc::clone(&shared);
+            async move {
+                match phase {
+                    // Queue an approval, then park like a real kernel until
+                    // the harness resolves it.
+                    0 => Some((Ok(approval_queued_event("approval-req-1")), 1u8)),
+                    1 => loop {
+                        let resolved = shared
+                            .resolved
+                            .lock()
+                            .expect("resolved lock")
+                            .iter()
+                            .any(|id| id == "approval-req-1");
+                        if resolved {
+                            break Some((Ok(text_delta_event(
+                                "approval-unblocked".to_string(),
+                            )), 2u8));
+                        }
+                        // Bounded poll loop; only the resolution (or the
+                        // trial timeout dropping this stream) ends it.
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            shared.notify.notified(),
+                        )
+                        .await;
+                    },
+                    _ => None,
+                }
+            }
+        })
+        .boxed();
+        Ok(stream)
+    }
+
+    async fn undo_last_turn(&self) -> Result<String, AthenaError> {
+        Err(AthenaError::Cancelled)
+    }
+
+    async fn fork_session(&self, _from_turn_id: &str) -> Result<String, AthenaError> {
+        Err(AthenaError::Cancelled)
+    }
+
+    async fn resolve_approval(
+        &self,
+        request_id: &str,
+        _decision: ApprovalDecision,
+    ) -> Result<(), AthenaError> {
+        self.shared
+            .resolved
+            .lock()
+            .expect("resolved lock")
+            .push(request_id.to_string());
+        self.shared.notify.notify_one();
+        Ok(())
+    }
+
+    async fn switch_model(&self, _target: ModelTarget) -> Result<(), AthenaError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HarnessKernel for ApprovalGateKernel {
+    async fn create_session(
+        &self,
+        _cwd: PathBuf,
+        _target: ModelTarget,
+    ) -> Result<Arc<dyn HarnessSession>, AthenaError> {
+        Ok(Arc::new(ApprovalGateSession {
+            shared: Arc::clone(&self.shared),
+        }))
+    }
+
+    async fn resume_session(
+        &self,
+        _session_id: &str,
+    ) -> Result<Arc<dyn HarnessSession>, AthenaError> {
+        Err(AthenaError::Cancelled)
+    }
+
+    async fn search_sessions(
+        &self,
+        _query: &str,
+    ) -> Result<Vec<athena_contract::SessionSummary>, AthenaError> {
+        Ok(Vec::new())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counting kernel: the first `budget` sessions answer PASS, every later
+// session answers with a never-matching needle. With `trials` sessions in
+// total the success count is deterministic even under full concurrency.
+// ---------------------------------------------------------------------------
+
+struct CountingKernel {
+    budget: Arc<AtomicUsize>,
+}
+
+struct CountingSession {
+    _cwd: PathBuf,
+    budget: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl HarnessSession for CountingSession {
+    fn session_id(&self) -> &str {
+        "counting"
+    }
+
+    fn current_target(&self) -> ModelTarget {
+        ModelTarget::gpt_6_1_sol_default()
+    }
+
+    async fn submit_prompt(
+        &self,
+        _prompt: String,
+        _phase: TaskPhase,
+    ) -> Result<EventStream, AthenaError> {
+        // CAS decrement: exactly `budget` sessions pass and the counter
+        // never wraps (a plain fetch_sub would underflow past zero and let
+        // every later session "pass" again).
+        let pass = self
+            .budget
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |b| b.checked_sub(1))
+            .is_ok();
+        let reply = if pass { "PASS-OK" } else { "NOPE-NEVER" };
+        Ok(futures::stream::iter(vec![Ok(text_delta_event(reply.to_string()))]).boxed())
+    }
+
+    async fn undo_last_turn(&self) -> Result<String, AthenaError> {
+        Err(AthenaError::Cancelled)
+    }
+
+    async fn fork_session(&self, _from_turn_id: &str) -> Result<String, AthenaError> {
+        Err(AthenaError::Cancelled)
+    }
+
+    async fn resolve_approval(
+        &self,
+        _request_id: &str,
+        _decision: ApprovalDecision,
+    ) -> Result<(), AthenaError> {
+        Ok(())
+    }
+
+    async fn switch_model(&self, _target: ModelTarget) -> Result<(), AthenaError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HarnessKernel for CountingKernel {
+    async fn create_session(
+        &self,
+        cwd: PathBuf,
+        _target: ModelTarget,
+    ) -> Result<Arc<dyn HarnessSession>, AthenaError> {
+        Ok(Arc::new(CountingSession {
+            _cwd: cwd,
+            budget: Arc::clone(&self.budget),
         }))
     }
 
@@ -593,8 +836,12 @@ async fn concurrency_cap_is_enforced_and_parallelism_happens() {
         kernel.max_in_flight()
     );
 
-    // Generous cap: overlapping trials must actually happen.
-    let kernel = Arc::new(ScriptedKernel::with_work_ms(Script::Agent, 150));
+    // Generous cap: overlapping trials must actually happen. The work slice
+    // (600ms) must dominate sandbox startup jitter (sequential `git init`
+    // spawns can stagger trial entry by >150ms under heavy host CPU load),
+    // otherwise the overlap phase degenerates to sequential execution and
+    // `max_in_flight` stays 1 — a pure timing flake.
+    let kernel = Arc::new(ScriptedKernel::with_work_ms(Script::Agent, 600));
     let suite_kernel: Arc<dyn HarnessKernel> = kernel.clone();
     let tasks = vec![agent_task("wide", 60)];
     let report = execute_suite(suite_kernel, tasks, 4, 32).await.expect("suite");
@@ -663,6 +910,7 @@ async fn eval_engine_trait_entry_point_produces_report() {
     assert!((report.mean_pass_hat_k - 1.0).abs() < 1e-12);
 
     // Default constructible too (used by athena-app wiring).
+    #[allow(clippy::default_constructed_unit_structs)]
     let runner = AthenaEvalRunner::default();
     let kernel = Arc::new(ScriptedKernel::new(Script::Agent));
     let report = runner
@@ -892,4 +1140,201 @@ async fn sandbox_root_is_used_as_the_session_cwd() {
     };
     let outcome: TrialOutcome = run_single_trial(kernel, Arc::new(task), 0).await;
     assert!(outcome.passed, "reason: {:?}", outcome.failure_reason);
+}
+
+#[tokio::test]
+async fn approvals_are_auto_resolved_inside_the_trial_sandbox() {
+    // A real kernel parks the session on `ApprovalQueued` until resolution.
+    // The trial must auto-allow the request (default `AutoAllow` policy) so
+    // compound shell commands / file edits never hang until `timeout_secs`.
+    let shared = Arc::new(ApprovalGateShared::default());
+    let kernel: Arc<dyn HarnessKernel> = Arc::new(ApprovalGateKernel {
+        shared: Arc::clone(&shared),
+    });
+    let task = EvalTaskSpec {
+        id: "approval-gate".to_string(),
+        prompt: "compound shell work needs an approval".to_string(),
+        seed_files: BTreeMap::new(),
+        target: None,
+        assertions: vec![EvalAssertion::ResponseContains {
+            needle: "approval-unblocked".to_string(),
+        }],
+        // Without auto-resolution this budget expires and the trial fails.
+        timeout_secs: 5,
+    };
+    let outcome = run_single_trial(kernel, Arc::new(task), 0).await;
+    assert!(
+        outcome.passed,
+        "auto-approval must unblock the trial: {:?}",
+        outcome.failure_reason
+    );
+    // The trial completing at all (well inside the 5s budget that a parked
+    // approval would exhaust) is the timing signal; under a fully loaded
+    // host the wall clock itself is not reliable enough to assert tighter.
+    // The harness resolved the queued request through `resolve_approval`.
+    let resolved = shared.resolved.lock().expect("resolved lock");
+    assert_eq!(
+        resolved.as_slice(),
+        &["approval-req-1".to_string()][..],
+        "the queued approval must be resolved exactly once"
+    );
+}
+
+#[tokio::test]
+async fn auto_approve_false_leaves_approvals_pending_until_timeout() {
+    let shared = Arc::new(ApprovalGateShared::default());
+    let kernel: Arc<dyn HarnessKernel> = Arc::new(ApprovalGateKernel {
+        shared: Arc::clone(&shared),
+    });
+    let task = EvalTaskSpec {
+        id: "approval-pending".to_string(),
+        prompt: "needs an approval nobody will give".to_string(),
+        seed_files: BTreeMap::new(),
+        target: None,
+        assertions: vec![EvalAssertion::ResponseContains {
+            needle: "approval-unblocked".to_string(),
+        }],
+        timeout_secs: 2,
+    };
+    let outcome = run_single_trial_with_options(kernel, Arc::new(task), 0, false).await;
+    assert!(!outcome.passed, "unresolved approval must fail the trial");
+    let reason = outcome.failure_reason.expect("reason");
+    assert!(
+        reason.contains("timed out"),
+        "the trial must be rescued by its timeout: {reason}"
+    );
+    assert!(
+        shared.resolved.lock().expect("resolved lock").is_empty(),
+        "auto_approve=false must not resolve any request"
+    );
+}
+
+#[tokio::test]
+async fn transcript_capture_dedupes_real_double_emitting_kernel() {
+    // Script::RespondAndTurn mimics a real kernel: the same text arrives as
+    // streamed deltas AND as the final `TurnAppended` turn. The captured
+    // transcript must contain the text exactly once.
+    let kernel = Arc::new(ScriptedKernel::new(Script::RespondAndTurn(
+        "DONE".to_string(),
+    )));
+
+    // Positive: the single text is present.
+    let suite_kernel: Arc<dyn HarnessKernel> = kernel.clone();
+    let pass_task = EvalTaskSpec {
+        id: "dedupe-positive".to_string(),
+        prompt: "p".to_string(),
+        seed_files: BTreeMap::new(),
+        target: None,
+        assertions: vec![EvalAssertion::ResponseContains {
+            needle: "DONE".to_string(),
+        }],
+        timeout_secs: 20,
+    };
+    let outcome = run_single_trial(suite_kernel, Arc::new(pass_task), 0).await;
+    assert!(outcome.passed, "reason: {:?}", outcome.failure_reason);
+
+    // Negative tripwire: a doubled transcript would contain "DONEDONE".
+    let tripwire_task = EvalTaskSpec {
+        id: "dedupe-tripwire".to_string(),
+        prompt: "p".to_string(),
+        seed_files: BTreeMap::new(),
+        target: None,
+        assertions: vec![EvalAssertion::ResponseContains {
+            needle: "DONEDONE".to_string(),
+        }],
+        timeout_secs: 20,
+    };
+    let outcome = run_single_trial(kernel, Arc::new(tripwire_task), 0).await;
+    assert!(
+        !outcome.passed,
+        "double-appended transcript regression: DONEDONE appeared"
+    );
+}
+
+#[tokio::test]
+async fn execute_suite_with_options_runs_more_trials_than_k() {
+    // `trials = 8, k = 3`: true low-variance unbiased pass@k with n > k.
+    // Exactly 4 of the 8 trials pass (budget kernel), so every metric is
+    // deterministic regardless of scheduling order.
+    let kernel: Arc<dyn HarnessKernel> = Arc::new(CountingKernel {
+        budget: Arc::new(AtomicUsize::new(4)),
+    });
+    let task = EvalTaskSpec {
+        id: "n-over-k".to_string(),
+        prompt: "p".to_string(),
+        seed_files: BTreeMap::new(),
+        target: None,
+        assertions: vec![EvalAssertion::ResponseContains {
+            needle: "PASS-OK".to_string(),
+        }],
+        timeout_secs: 30,
+    };
+    let options = EvalRunOptions {
+        k: 3,
+        trials: 8,
+        max_concurrency: 8,
+        auto_approve: true,
+    };
+    let report = execute_suite_with_options(kernel, vec![task], options)
+        .await
+        .expect("suite");
+    assert_eq!(report.k, 3);
+    let case = &report.cases[0];
+    assert_eq!(case.trials, 8);
+    assert_eq!(case.successes, 4);
+    assert!((case.pass_at_1 - 0.5).abs() < 1e-12);
+    // 1 - C(4,3)/C(8,3) = 1 - 4/56.
+    assert!((case.pass_at_k - (1.0 - 4.0 / 56.0)).abs() < 1e-9);
+    // (4/8)^3.
+    assert!((case.pass_hat_k - 0.125).abs() < 1e-12);
+
+    // `trials < k` is clamped up to `k` so the estimator keeps full rank.
+    let kernel: Arc<dyn HarnessKernel> = Arc::new(ScriptedKernel::new(Script::Respond(
+        "ALL-GREEN".to_string(),
+    )));
+    let task = EvalTaskSpec {
+        id: "clamped".to_string(),
+        prompt: "p".to_string(),
+        seed_files: BTreeMap::new(),
+        target: None,
+        assertions: vec![EvalAssertion::ResponseContains {
+            needle: "ALL-GREEN".to_string(),
+        }],
+        timeout_secs: 20,
+    };
+    let options = EvalRunOptions {
+        k: 5,
+        trials: 2,
+        max_concurrency: 4,
+        auto_approve: true,
+    };
+    let report = execute_suite_with_options(kernel, vec![task], options)
+        .await
+        .expect("suite");
+    assert_eq!(report.k, 5);
+    assert_eq!(report.cases[0].trials, 5);
+    assert!((report.cases[0].pass_at_k - 1.0).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn runner_method_and_default_options_wire_through() {
+    // `AthenaEvalRunner::execute_suite_with_options` mirrors the free
+    // function, and `EvalRunOptions::default()` auto-approves.
+    let runner = AthenaEvalRunner::new();
+    let kernel: Arc<dyn HarnessKernel> = Arc::new(ScriptedKernel::new(Script::Agent));
+    let report = runner
+        .execute_suite_with_options(
+            kernel,
+            vec![agent_task("options-method", 30)],
+            EvalRunOptions::default(),
+        )
+        .await
+        .expect("suite");
+    assert_eq!(report.k, 1);
+    assert_eq!(report.cases[0].trials, 1);
+    assert_eq!(report.cases[0].successes, 1);
+    let options = EvalRunOptions::default();
+    assert!(options.auto_approve);
+    assert_eq!(options.k, 1);
+    assert_eq!(options.trials, 1);
 }

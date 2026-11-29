@@ -2,12 +2,12 @@
 //! capture, metric aggregation, and report/serialization utilities.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use athena_contract::{
-    AthenaError, ContentBlock, EvalCaseReport, EvalSuiteReport, EvalTaskSpec, HarnessEvent,
-    HarnessKernel, ModelTarget, StreamDelta, TaskPhase, TurnRole,
+    ApprovalDecision, AthenaError, ContentBlock, EvalCaseReport, EvalSuiteReport, EvalTaskSpec,
+    HarnessEvent, HarnessKernel, HarnessSession, ModelTarget, StreamDelta, TaskPhase, TurnRole,
 };
 use chrono::{SecondsFormat, Utc};
 use futures::StreamExt;
@@ -19,11 +19,38 @@ use crate::metrics::{mean, pass_hat_k, unbiased_pass_at_k};
 use crate::sandbox::TrialSandbox;
 
 /// Hard ceiling for suite parallelism (protects against absurd configurations
-/// and OS process storms).
-pub const MAX_CONCURRENCY_CAP: usize = 32;
+/// and OS process storms). Matches the CLI / Gateway / MCP concurrency caps.
+pub const MAX_CONCURRENCY_CAP: usize = 64;
 
 /// Maximum distinct failure reasons retained per `EvalCaseReport`.
 pub const MAX_FAILURE_REASONS: usize = 10;
+
+/// Tunables for [`execute_suite_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalRunOptions {
+    /// `k` in the `pass@k` / `pass^k` estimators recorded per case.
+    pub k: usize,
+    /// Independent trials executed per task. Clamped up to `k` so the
+    /// unbiased `pass@k` estimator always has full rank; run `trials >= k`
+    /// (e.g. `trials = 10, k = 3`) for a true low-variance estimate.
+    pub trials: usize,
+    /// Semaphore bound on concurrent trials (`1..=[`MAX_CONCURRENCY_CAP`]).
+    pub max_concurrency: usize,
+    /// When `true` (the default `AutoAllow` policy), `ApprovalQueued` events
+    /// raised by real kernels inside the isolated disposable trial sandbox
+    /// are resolved immediately with `ApprovalDecision::AllowOnce`, so
+    /// compound shell commands or file edits never hang a trial until its
+    /// timeout waiting for a human approval that will never come.
+    pub auto_approve: bool,
+}
+
+impl Default for EvalRunOptions {
+    /// `k = 1`, `trials = 1`, `max_concurrency = 4`, `auto_approve = true`
+    /// (the `AutoAllow` policy).
+    fn default() -> Self {
+        Self { k: 1, trials: 1, max_concurrency: 4, auto_approve: true }
+    }
+}
 
 /// Outcome of a single `(task, trial_idx)` run.
 #[derive(Debug, Clone)]
@@ -39,11 +66,26 @@ impl TrialOutcome {
     }
 }
 
-/// Captures the final assistant transcript from a session event stream:
-/// streamed `TextDelta` events plus any assistant `TurnAppended` text blocks.
+/// Captures the final assistant transcript from a session event stream.
+///
+/// Real `AthenaKernel` sessions emit the same assistant text through two
+/// channels: streamed `StreamDelta::TextDelta` tokens **and** a final
+/// `HarnessEvent::TurnAppended` carrying the identical
+/// `ContentBlock::Text` blocks. Both are tracked separately so the text is
+/// recorded exactly once:
+///
+/// * streamed deltas accumulate into an internal buffer;
+/// * a completed assistant turn with non-empty text is the authoritative
+///   copy — it is appended to the turn list and retires the buffer;
+/// * delta-only kernels (`Respond`) and turn-only kernels
+///   (`RespondViaTurn`) each degrade to exactly their own channel.
+///
+/// [`TranscriptCapture::transcript`] renders completed turns joined by
+/// newlines plus any trailing streamed deltas that no turn consumed.
 #[derive(Default)]
 pub struct TranscriptCapture {
-    text: String,
+    streaming_buffer: String,
+    completed_turns: Vec<String>,
 }
 
 impl TranscriptCapture {
@@ -52,20 +94,47 @@ impl TranscriptCapture {
             HarnessEvent::StreamDelta {
                 delta: StreamDelta::TextDelta { delta },
                 ..
-            } => self.text.push_str(delta),
+            } => self.streaming_buffer.push_str(delta),
             HarnessEvent::TurnAppended { turn, .. } if turn.role == TurnRole::Assistant => {
+                let mut turn_text = String::new();
                 for block in &turn.blocks {
                     if let ContentBlock::Text { text, .. } = block {
-                        self.text.push_str(text);
+                        turn_text.push_str(text);
                     }
+                }
+                // Only a turn that actually said something retires the
+                // streaming buffer; tool-call-only turns must not truncate
+                // text captured mid-stream.
+                if !turn_text.is_empty() {
+                    self.completed_turns.push(turn_text);
+                    self.streaming_buffer.clear();
                 }
             }
             _ => {}
         }
     }
 
-    pub fn transcript(&self) -> &str {
-        &self.text
+    /// Render the deduplicated transcript: completed assistant turns joined
+    /// by newlines, plus any trailing streamed deltas that no turn consumed.
+    pub fn transcript(&self) -> String {
+        let mut full = self.completed_turns.join("\n");
+        if !self.streaming_buffer.is_empty() {
+            if !full.is_empty() {
+                full.push('\n');
+            }
+            full.push_str(&self.streaming_buffer);
+        }
+        full
+    }
+
+    /// Consume the capture, returning the rendered transcript.
+    pub fn into_transcript(self) -> String {
+        self.transcript()
+    }
+
+    /// `true` when nothing was captured at all.
+    pub fn is_empty(&self) -> bool {
+        self.completed_turns.is_empty() && self.streaming_buffer.is_empty()
     }
 }
 
@@ -83,13 +152,27 @@ fn outcome(started: Instant, failure: Option<String>) -> TrialOutcome {
 /// 2. validate + materialize `seed_files`,
 /// 3. best-effort local git baseline,
 /// 4. `kernel.create_session(..)` + `submit_prompt(..)` under a hard
-///    `tokio::time::timeout` of `task.timeout_secs.max(1)` seconds,
+///    `tokio::time::timeout` of `task.timeout_secs.max(1)` seconds, with
+///    `ApprovalQueued` requests auto-resolved (`AllowOnce`) so real-kernel
+///    trials never deadlock on an approval no human will ever give,
 /// 5. grade every [`athena_contract::EvalAssertion`] against **real** sandbox
 ///    state and the captured assistant transcript.
 pub async fn run_single_trial(
     kernel: Arc<dyn HarnessKernel>,
     task: Arc<EvalTaskSpec>,
     trial_idx: usize,
+) -> TrialOutcome {
+    run_single_trial_with_options(kernel, task, trial_idx, true).await
+}
+
+/// [`run_single_trial`] with an explicit approval policy: `auto_approve ==
+/// false` leaves `ApprovalQueued` requests pending, so real kernels park on
+/// them until the trial timeout rescues the run.
+pub async fn run_single_trial_with_options(
+    kernel: Arc<dyn HarnessKernel>,
+    task: Arc<EvalTaskSpec>,
+    trial_idx: usize,
+    auto_approve: bool,
 ) -> TrialOutcome {
     let started = Instant::now();
     let trial_id = format!("{}::trial-{trial_idx}-{}", task.id, uuid::Uuid::new_v4().simple());
@@ -112,34 +195,70 @@ pub async fn run_single_trial(
         .unwrap_or_else(ModelTarget::gpt_6_1_sol_default);
     let timeout = Duration::from_secs(task.timeout_secs.max(1));
 
+    // The session handle is retained OUTSIDE the timed future through this
+    // slot: when the timeout fires, the dropped future closes the stream (the
+    // `EventStream` ends immediately), and only then is the session released —
+    // strictly before the sandbox `TempDir` disappears underneath it.
+    let session_slot: Arc<Mutex<Option<Arc<dyn HarnessSession>>>> = Arc::new(Mutex::new(None));
+
     let run = {
+        let kernel = Arc::clone(&kernel);
         let sandbox_root = sandbox.root().to_path_buf();
         let prompt = task.prompt.clone();
-        let kernel = Arc::clone(&kernel);
+        let session_slot = Arc::clone(&session_slot);
         async move {
             let session = kernel.create_session(sandbox_root, target).await?;
+            *session_slot.lock().expect("session slot mutex poisoned") =
+                Some(Arc::clone(&session));
             let mut stream = session.submit_prompt(prompt, TaskPhase::Implement).await?;
             let mut capture = TranscriptCapture::default();
             while let Some(event) = stream.next().await {
                 match event {
-                    Ok(event) => capture.record(&event),
+                    Ok(event) => {
+                        if let HarnessEvent::ApprovalQueued { request, .. } = &event {
+                            if auto_approve {
+                                // Trials run in a disposable sandbox: allow
+                                // once and keep going instead of deadlocking
+                                // until `timeout_secs` on a queued approval.
+                                let _ = session
+                                    .resolve_approval(
+                                        &request.id,
+                                        ApprovalDecision::AllowOnce,
+                                    )
+                                    .await;
+                            }
+                        }
+                        capture.record(&event);
+                    }
                     Err(err) => return Err(err),
                 }
             }
-            Ok(std::mem::take(&mut capture.text))
+            // Clean, explicit close: the `EventStream` is finished before the
+            // session handle and the sandbox are released.
+            drop(stream);
+            Ok(capture.into_transcript())
         }
+    };
+
+    let release_session = |slot: &Arc<Mutex<Option<Arc<dyn HarnessSession>>>>| {
+        *slot.lock().expect("session slot mutex poisoned") = None;
     };
 
     let transcript = match tokio::time::timeout(timeout, run).await {
         Err(_elapsed) => {
+            release_session(&session_slot);
             return outcome(
                 started,
                 Some(format!("trial timed out after {}s", timeout.as_secs())),
             );
         }
-        Ok(Err(err)) => return outcome(started, Some(format!("session error: {err}"))),
+        Ok(Err(err)) => {
+            release_session(&session_slot);
+            return outcome(started, Some(format!("session error: {err}")));
+        }
         Ok(Ok(transcript)) => transcript,
     };
+    release_session(&session_slot);
 
     // A task that budgets T seconds overall cannot afford a 30s verification
     // command: bound grader commands by the tighter of the default grader
@@ -189,7 +308,10 @@ fn aggregate_case(task_id: &str, outcomes: &[TrialOutcome], k: usize) -> EvalCas
         avg_duration_ms: if trials == 0 {
             0
         } else {
-            outcomes.iter().map(|o| o.duration_ms).sum::<u64>() / trials as u64
+            // u128 intermediate: saturated u64 durations must never overflow
+            // the sum before the division.
+            let total_ms: u128 = outcomes.iter().map(|o| o.duration_ms as u128).sum();
+            u64::try_from(total_ms / trials as u128).unwrap_or(u64::MAX)
         },
         failure_reasons,
     }
@@ -198,24 +320,46 @@ fn aggregate_case(task_id: &str, outcomes: &[TrialOutcome], k: usize) -> EvalCas
 /// Execute the full suite: every `(task, trial)` pair runs in its own fresh
 /// sandbox, throttled by a [`Semaphore`] capped at
 /// `max_concurrency.clamp(1, MAX_CONCURRENCY_CAP)`, and results are
-/// aggregated into an [`EvalSuiteReport`].
+/// aggregated into an [`EvalSuiteReport`]. Exactly `k` trials run per task,
+/// with approvals auto-resolved.
 pub async fn execute_suite(
     kernel: Arc<dyn HarnessKernel>,
     tasks: Vec<EvalTaskSpec>,
     k: usize,
     max_concurrency: usize,
 ) -> Result<EvalSuiteReport, AthenaError> {
-    let k = k.max(1);
-    let max_concurrency = max_concurrency.clamp(1, MAX_CONCURRENCY_CAP);
+    execute_suite_with_options(
+        kernel,
+        tasks,
+        EvalRunOptions { k, trials: k, max_concurrency, auto_approve: true },
+    )
+    .await
+}
+
+/// Execute the full suite with explicit [`EvalRunOptions`]: every task runs
+/// `trials` independent trials (clamped to at least `k`), throttled by a
+/// [`Semaphore`] capped at `max_concurrency.clamp(1, MAX_CONCURRENCY_CAP)`.
+/// Running `trials > k` (e.g. `trials = 10, k = 3`) yields a true
+/// low-variance unbiased `pass@k` estimate instead of the degenerate
+/// `n == k` draw.
+pub async fn execute_suite_with_options(
+    kernel: Arc<dyn HarnessKernel>,
+    tasks: Vec<EvalTaskSpec>,
+    options: EvalRunOptions,
+) -> Result<EvalSuiteReport, AthenaError> {
+    let k = options.k.max(1);
+    let trials = options.trials.max(k);
+    let auto_approve = options.auto_approve;
+    let max_concurrency = options.max_concurrency.clamp(1, MAX_CONCURRENCY_CAP);
     let semaphore = Arc::new(Semaphore::new(max_concurrency));
 
     let task_ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
     let task_count = tasks.len();
 
-    let mut handles = Vec::with_capacity(task_count * k);
+    let mut handles = Vec::with_capacity(task_count * trials);
     for task in tasks {
         let task = Arc::new(task);
-        for trial_idx in 0..k {
+        for trial_idx in 0..trials {
             let kernel = Arc::clone(&kernel);
             let semaphore = Arc::clone(&semaphore);
             let task = Arc::clone(&task);
@@ -225,14 +369,14 @@ pub async fn execute_suite(
                     Err(err) => return TrialOutcome::failed(format!("limiter closed: {err}"), 0),
                 };
                 let _permit = permit;
-                run_single_trial(kernel, task, trial_idx).await
+                run_single_trial_with_options(kernel, task, trial_idx, auto_approve).await
             }));
         }
     }
 
     let mut per_task: Vec<Vec<TrialOutcome>> = (0..task_count).map(|_| Vec::new()).collect();
     for (idx, handle) in handles.into_iter().enumerate() {
-        let task_idx = idx / k;
+        let task_idx = idx / trials;
         let outcome = match handle.await {
             Ok(outcome) => outcome,
             Err(join_err) => TrialOutcome::failed(format!("trial worker failed: {join_err}"), 0),
@@ -339,21 +483,51 @@ pub fn render_markdown_report(report: &EvalSuiteReport) -> String {
 }
 
 /// Load a suite definition from JSON. Accepts either a bare array of
-/// [`EvalTaskSpec`]s or an object `{"tasks": [...]}`. Assertion tags follow
-/// the contract's serde `type` tags: `exit_code_zero`, `file_contains`,
-/// `file_exists`, `response_contains`.
+/// [`EvalTaskSpec`]s or an object `{"tasks": [...]}`; empty suites are
+/// rejected. Per task:
+///
+/// * `id` is optional and defaults to `task-{idx+1}` (1-based position);
+/// * `timeout_secs` is optional and defaults to `300`;
+/// * `prompt` and the assertion shape stay strictly required.
+///
+/// Assertion tags follow the contract's serde `type` tags: `exit_code_zero`,
+/// `file_contains`, `file_exists`, `response_contains`.
 pub fn parse_suite_json(raw: &str) -> Result<Vec<EvalTaskSpec>, AthenaError> {
-    let value: Value = serde_json::from_str(raw)?;
-    let tasks_value = match value {
-        Value::Array(_) => value,
-        Value::Object(ref map) if map.contains_key("tasks") => value["tasks"].clone(),
+    let mut value: Value = serde_json::from_str(raw)?;
+    let task_items = match value {
+        Value::Array(items) => items,
+        Value::Object(ref map) if map.contains_key("tasks") => match value["tasks"].take() {
+            Value::Array(items) => items,
+            other => {
+                return Err(AthenaError::Config(format!(
+                    "`tasks` must be an array, got: {other}"
+                )));
+            }
+        },
         _ => {
             return Err(AthenaError::Config(
                 "suite JSON must be a task array or an object with a `tasks` field".to_string(),
             ));
         }
     };
-    Ok(serde_json::from_value::<Vec<EvalTaskSpec>>(tasks_value)?)
+    if task_items.is_empty() {
+        return Err(AthenaError::Config("suite JSON contains no tasks".to_string()));
+    }
+    let mut tasks = Vec::with_capacity(task_items.len());
+    for (idx, item) in task_items.into_iter().enumerate() {
+        let Value::Object(mut map) = item else {
+            return Err(AthenaError::Config(format!(
+                "task at index {idx} must be a JSON object"
+            )));
+        };
+        map.entry("id".to_string())
+            .or_insert_with(|| Value::String(format!("task-{}", idx + 1)));
+        map.entry("timeout_secs".to_string())
+            .or_insert(Value::from(300u64));
+        let task: EvalTaskSpec = serde_json::from_value(Value::Object(map))?;
+        tasks.push(task);
+    }
+    Ok(tasks)
 }
 
 #[cfg(test)]
@@ -399,6 +573,116 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_case_averages_durations_in_u128() {
+        // Saturated durations must not overflow the sum (u64 math would
+        // panic in debug builds here).
+        let outcomes = vec![trial(true, u64::MAX, None), trial(true, 1, None)];
+        let case = aggregate_case("task-overflow", &outcomes, 1);
+        let expected = u64::try_from(
+            (u64::MAX as u128 + 1).div_ceil(2),
+        )
+        .expect("average of two u64s fits u64");
+        assert_eq!(case.avg_duration_ms, expected);
+    }
+
+    fn text_delta(delta: &str) -> HarnessEvent {
+        HarnessEvent::StreamDelta {
+            session_id: "t".to_string(),
+            delta: StreamDelta::TextDelta { delta: delta.to_string() },
+            timestamp: Utc::now(),
+        }
+    }
+
+    fn assistant_turn(text: &str) -> HarnessEvent {
+        HarnessEvent::TurnAppended {
+            session_id: "t".to_string(),
+            turn: athena_contract::ConversationTurn {
+                id: "turn".to_string(),
+                parent_id: None,
+                role: TurnRole::Assistant,
+                blocks: vec![ContentBlock::Text {
+                    text: text.to_string(),
+                    cache_control: None,
+                }],
+                created_at: Utc::now(),
+                pinned: false,
+                folded_into_turn_id: None,
+            },
+            timestamp: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn transcript_capture_keeps_delta_only_streams() {
+        let mut capture = TranscriptCapture::default();
+        capture.record(&text_delta("hel"));
+        capture.record(&text_delta("lo "));
+        capture.record(&text_delta("world"));
+        assert_eq!(capture.transcript(), "hello world");
+    }
+
+    #[test]
+    fn transcript_capture_keeps_turn_only_streams() {
+        let mut capture = TranscriptCapture::default();
+        capture.record(&assistant_turn("turn text"));
+        assert_eq!(capture.transcript(), "turn text");
+    }
+
+    #[test]
+    fn transcript_capture_dedupes_delta_plus_turn_double_emission() {
+        // Real kernels emit the same text as deltas AND a final turn: the
+        // transcript must contain it exactly once (never "DONEDONE").
+        let mut capture = TranscriptCapture::default();
+        capture.record(&text_delta("DONE"));
+        capture.record(&assistant_turn("DONE"));
+        assert_eq!(capture.transcript(), "DONE");
+        assert!(!capture.transcript().contains("DONEDONE"));
+    }
+
+    #[test]
+    fn transcript_capture_joins_multiple_turns_with_newlines() {
+        let mut capture = TranscriptCapture::default();
+        capture.record(&assistant_turn("first"));
+        capture.record(&text_delta("second"));
+        capture.record(&assistant_turn("second"));
+        capture.record(&text_delta(" third (deltas only, no turn)"));
+        assert_eq!(capture.transcript(), "first\nsecond\n third (deltas only, no turn)");
+    }
+
+    #[test]
+    fn transcript_capture_tool_only_turns_do_not_truncate_stream() {
+        // A tool-call-only assistant turn (no text blocks) must not retire
+        // the in-flight streamed buffer.
+        let mut capture = TranscriptCapture::default();
+        capture.record(&text_delta("streaming still"));
+        capture.record(&HarnessEvent::TurnAppended {
+            session_id: "t".to_string(),
+            turn: athena_contract::ConversationTurn {
+                id: "tool-turn".to_string(),
+                parent_id: None,
+                role: TurnRole::Assistant,
+                blocks: vec![ContentBlock::ToolUse {
+                    id: "call-1".to_string(),
+                    name: "shell".to_string(),
+                    args: serde_json::json!({"command": "ls"}),
+                }],
+                created_at: Utc::now(),
+                pinned: false,
+                folded_into_turn_id: None,
+            },
+            timestamp: Utc::now(),
+        });
+        assert_eq!(capture.transcript(), "streaming still");
+    }
+
+    #[test]
+    fn transcript_capture_starts_empty() {
+        let capture = TranscriptCapture::default();
+        assert!(capture.is_empty());
+        assert_eq!(capture.transcript(), "");
+    }
+
+    #[test]
     fn parse_suite_json_accepts_array_and_object_forms() {
         let array_json = r#"[
             {
@@ -436,6 +720,12 @@ mod tests {
     fn parse_suite_json_rejects_malformed_input() {
         assert!(parse_suite_json("not json at all").is_err());
         assert!(parse_suite_json(r#"{"nope": []}"#).is_err());
+        assert!(parse_suite_json(r#"{"tasks": "not-an-array"}"#).is_err());
+        // Empty suites are rejected in both forms.
+        assert!(parse_suite_json("[]").is_err());
+        assert!(parse_suite_json(r#"{"tasks": []}"#).is_err());
+        // Non-object task entries are rejected.
+        assert!(parse_suite_json(r#"["just a string"]"#).is_err());
         // Missing required fields.
         assert!(parse_suite_json(r#"[{"id": "x"}]"#).is_err());
         // Unknown assertion type tag.
@@ -443,6 +733,29 @@ mod tests {
             r#"[{"id": "x", "prompt": "p", "timeout_secs": 1, "assertions": [{"type": "magic"}]}]"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn parse_suite_json_applies_id_and_timeout_defaults() {
+        let raw = r#"[
+            {"prompt": "first"},
+            {"prompt": "second", "id": "named", "timeout_secs": 42}
+        ]"#;
+        let tasks = parse_suite_json(raw).expect("defaults");
+        assert_eq!(tasks.len(), 2);
+        // 1-based positional id defaults.
+        assert_eq!(tasks[0].id, "task-1");
+        assert_eq!(tasks[0].timeout_secs, 300);
+        // Explicit values are preserved; missing timeout defaults.
+        assert_eq!(tasks[1].id, "named");
+        assert_eq!(tasks[1].timeout_secs, 42);
+        assert!(tasks[0].seed_files.is_empty());
+        assert!(tasks[0].assertions.is_empty());
+
+        // Same defaults through the object form.
+        let tasks = parse_suite_json(r#"{"tasks": [{"prompt": "p"}]}"#).expect("object defaults");
+        assert_eq!(tasks[0].id, "task-1");
+        assert_eq!(tasks[0].timeout_secs, 300);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use athena_contract::{
-    AthenaError, MemoryCategory, MemoryEngine, MemoryEntry, MemoryQuery, Tool,
+    AthenaError, ConversationTurn, MemoryCategory, MemoryEngine, MemoryEntry, MemoryQuery, Tool,
     ToolExecutionContext, ToolOutput, ToolSchema,
 };
 use chrono::Utc;
@@ -25,6 +25,7 @@ enum Operation {
     Recall,
     Forget,
     Profile,
+    Curate,
 }
 
 impl Operation {
@@ -34,6 +35,7 @@ impl Operation {
             Self::Recall => "memory_recall",
             Self::Forget => "memory_forget",
             Self::Profile => "memory_profile",
+            Self::Curate => "memory_curate",
         }
     }
 
@@ -53,6 +55,7 @@ pub(crate) fn memory_tools(store: &AthenaMemoryStore) -> Vec<Arc<dyn Tool>> {
         Operation::Recall,
         Operation::Forget,
         Operation::Profile,
+        Operation::Curate,
     ]
     .into_iter()
     .map(|operation| {
@@ -103,6 +106,12 @@ struct ForgetArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurateArgs {
+    turns: Vec<ConversationTurn>,
+}
 
 fn tool_error(name: &str, message: &str) -> AthenaError {
     AthenaError::Tool {
@@ -194,6 +203,15 @@ impl Tool for MemoryTool {
                     "additionalProperties": false
                 }),
             ),
+            Operation::Curate => (
+                "Extract explicit user preferences and verified tool recoveries from supplied conversation turns.",
+                json!({
+                    "type": "object",
+                    "properties": {"turns": {"type": "array", "items": {"type": "object"}}},
+                    "required": ["turns"],
+                    "additionalProperties": false
+                }),
+            ),
         };
         ToolSchema {
             name: self.operation.name().to_owned(),
@@ -282,6 +300,14 @@ impl Tool for MemoryTool {
                 });
                 Ok(output(serde_json::to_value(entries)?))
             }
+            Operation::Curate => {
+                let args: CurateArgs = decode(args, name)?;
+                let ids = self
+                    .store
+                    .curate_from_turns(Some(&ctx.cwd), &ctx.session_id, &args.turns)
+                    .await?;
+                Ok(output(json!({"ids": ids})))
+            }
         }
     }
 }
@@ -290,7 +316,8 @@ impl Tool for MemoryTool {
 mod tests {
     use super::*;
     use athena_contract::{
-        ApprovalDecision, ApprovalGate, ApprovalRequest, EditStrategy, SandboxMode,
+        ApprovalDecision, ApprovalGate, ApprovalRequest, ContentBlock, ConversationTurn,
+        EditStrategy, SandboxMode, TurnRole,
     };
 
     struct UnusedGate;
@@ -406,5 +433,41 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_curate_tool_saves_explicit_user_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = AthenaMemoryStore::open(directory.path().join("curate-tool.sqlite")).unwrap();
+        let ctx = context(directory.path());
+        let curate = memory_tools(&store)
+            .into_iter()
+            .find(|tool| tool.schema().name == "memory_curate")
+            .unwrap();
+        let turn = ConversationTurn {
+            id: "user-turn".into(),
+            parent_id: None,
+            role: TurnRole::User,
+            blocks: vec![ContentBlock::Text {
+                text: "Always use rustfmt".into(),
+                cache_control: None,
+            }],
+            created_at: Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        };
+        let result = curate
+            .execute(json!({"turns": [turn]}), &ctx)
+            .await
+            .unwrap();
+        let response: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(response["ids"].as_array().unwrap().len(), 1);
+        let entries = store.active_entries(directory.path()).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].category, MemoryCategory::UserPreference);
+        assert_eq!(
+            entries[0].provenance_session_id.as_deref(),
+            Some("tool-validation-test")
+        );
     }
 }

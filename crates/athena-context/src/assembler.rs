@@ -109,18 +109,21 @@ pub fn assemble_request_with_cache_ttl(
         .collect();
     let digest = serde_json::to_string(&core_tools).expect("tool schemas serialize to JSON");
     let anthropic = target.wire_protocol == WireProtocol::AnthropicMessages;
-    let mut static_system_blocks = vec![
-        ContentBlock::Text {
+    // An empty instruction payload must never emit an empty `system[0]` text
+    // block: Anthropic rejects blank text content outright.
+    let mut static_system_blocks = Vec::new();
+    if !system_instructions.trim().is_empty() {
+        static_system_blocks.push(ContentBlock::Text {
             text: system_instructions.to_owned(),
             // The digest breakpoint also caches all preceding instructions.
             // Reserve marker slots for tool definitions and a tagged turn.
             cache_control: None,
-        },
-        ContentBlock::Text {
-            text: format!("Core tool digest (deterministic JSON):\n{digest}"),
-            cache_control: anthropic.then_some(static_ttl),
-        },
-    ];
+        });
+    }
+    static_system_blocks.push(ContentBlock::Text {
+        text: format!("Core tool digest (deterministic JSON):\n{digest}"),
+        cache_control: anthropic.then_some(static_ttl),
+    });
     if !repo_map.is_empty() {
         static_system_blocks.push(ContentBlock::Text {
             text: repo_map.to_owned(),

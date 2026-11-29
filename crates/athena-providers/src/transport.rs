@@ -1,5 +1,6 @@
-use athena_contract::{AthenaError, ModelInvocationRequest};
+use athena_contract::{AthenaError, ModelInvocationRequest, WireProtocol};
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use reqwest::{Client, Response};
 use serde_json::Value;
 use std::time::Duration;
@@ -13,6 +14,28 @@ pub fn endpoint(base: &str, path: &str) -> String {
     }
 }
 
+/// Shared client defaults: bounded connect latency and long-lived keepalive
+/// so streaming connections survive proxies without per-request wall clocks.
+pub fn default_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .expect("standard reqwest client configuration")
+}
+
+/// Environment overrides (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`,
+/// `CUSTOM_OPENAI_BASE_URL`) apply only when the target has no explicit base.
+fn env_base_url(protocol: WireProtocol) -> Option<String> {
+    let variable = match protocol {
+        WireProtocol::OpenaiResponses => "OPENAI_BASE_URL",
+        WireProtocol::AnthropicMessages => "ANTHROPIC_BASE_URL",
+        WireProtocol::OpenaiChatCompletions => "CUSTOM_OPENAI_BASE_URL",
+        WireProtocol::CliBridge => return None,
+    };
+    std::env::var(variable).ok().filter(|base| !base.trim().is_empty())
+}
+
 /// Accept both RFC 9110 HTTP dates and integer delay seconds.
 pub fn retry_after(value: &str) -> Option<u64> {
     value.trim().parse().ok().or_else(|| {
@@ -20,6 +43,35 @@ pub fn retry_after(value: &str) -> Option<u64> {
             .ok()
             .map(|date| (date.with_timezone(&Utc) - Utc::now()).num_seconds().max(0) as u64)
     })
+}
+
+fn is_auth_header(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    lowered == "authorization"
+        || lowered == "x-api-key"
+        || lowered == "api-key"
+        || lowered == "proxy-authorization"
+}
+
+/// Read a bounded JSON body through the byte stream so a hostile or broken
+/// gzip payload can never balloon memory past `max_bytes`.
+pub async fn read_json_body(
+    response: Response,
+    max_bytes: usize,
+    what: &str,
+) -> Result<Value, AthenaError> {
+    let mut stream = response.bytes_stream();
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| AthenaError::Protocol(format!("invalid {what} response body")))?;
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(AthenaError::Protocol(format!(
+                "{what} response exceeded the {max_bytes}-byte safety bound"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| AthenaError::Protocol(format!("invalid {what} JSON")))
 }
 
 pub async fn post(
@@ -56,17 +108,25 @@ pub async fn post(
     ) {
         let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| AthenaError::Config("invalid custom header name".into()))?;
-        let value = reqwest::header::HeaderValue::from_str(value)
+        let mut value = reqwest::header::HeaderValue::from_str(value)
             .map_err(|_| AthenaError::Config("invalid custom header value".into()))?;
+        // Credential-bearing custom headers are hidden from trace logs.
+        if is_auth_header(name.as_str()) {
+            value.set_sensitive(true);
+        }
         header_map.insert(name, value);
     }
+    let base = req
+        .target
+        .base_url
+        .clone()
+        .or_else(|| env_base_url(req.target.wire_protocol))
+        .unwrap_or_else(|| default_base.to_owned());
+    // No fixed wall clock: long-running reasoning streams are bounded by the
+    // SSE per-chunk idle timeout instead of a total-request deadline.
     let builder = client
-        .post(endpoint(
-            req.target.base_url.as_deref().unwrap_or(default_base),
-            path,
-        ))
+        .post(endpoint(&base, path))
         .headers(header_map)
-        .timeout(Duration::from_secs(600))
         .json(payload);
     let response = builder.send().await.map_err(|_| AthenaError::Provider {
         provider: req.target.provider_id.clone(),
@@ -104,5 +164,8 @@ mod tests {
         assert_eq!(retry_after("12"), Some(12));
         assert_eq!(retry_after("Sun, 06 Nov 1994 08:49:37 GMT"), Some(0));
         assert_eq!(retry_after("nonsense"), None);
+        assert!(is_auth_header("X-Api-Key"));
+        assert!(is_auth_header("AUTHORIZATION"));
+        assert!(!is_auth_header("x-custom"));
     }
 }
