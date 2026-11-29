@@ -43,7 +43,7 @@ fn request(prefix: Option<&str>) -> ApprovalRequest { ApprovalRequest { id: "app
 fn parses_agy_flags_and_subcommands() {
     let args = CliArgs::try_parse_from(["athena", "--print", "say hi", "--output-format", "stream-json", "--model", "gpt-6.1-sol", "--effort", "max", "--tier", "fast", "--resume", "session"]).unwrap();
     assert_eq!(args.prompt.as_deref(), Some("say hi")); assert_eq!(args.output_format, OutputFormat::StreamJson); assert_eq!(args.effort.as_deref(), Some("max"));
-    for argv in [vec!["athena", "mcp", "serve"], vec!["athena", "acp", "serve"], vec!["athena", "sessions", "search", "rust"], vec!["athena", "doctor", "--output-format", "json"], vec!["athena", "plugin", "validate", "plugin"], vec!["athena", "plugin", "hook", "stop"], vec!["athena", "telemetry"]] { assert!(CliArgs::try_parse_from(argv).is_ok()); }
+    for argv in [vec!["athena", "mcp", "serve"], vec!["athena", "acp", "serve"], vec!["athena", "sessions", "search", "rust"], vec!["athena", "doctor", "--output-format", "json"], vec!["athena", "plugin", "validate", "plugin"], vec!["athena", "plugin", "hook", "stop"], vec!["athena", "telemetry"], vec!["athena", "gateway", "serve", "--bind", "127.0.0.1:7878", "--token-env", "TOKEN"], vec!["athena", "cron", "add", "--name", "daily", "--schedule", "*/15 * * * *", "--prompt", "run checks"], vec!["athena", "models", "list"], vec!["athena", "models", "discover", "--base-url", "http://localhost:8000"], vec!["athena", "export", "s1", "--format", "markdown", "--output", "out.md"], vec!["athena", "export", "s1", "--format", "atropos"], vec!["athena", "export", "s1", "--format", "openhands"], vec!["athena", "swarm", "--spec-file", "tasks.json", "--max-concurrency", "5"]] { assert!(CliArgs::try_parse_from(argv).is_ok()); }
     assert_eq!(CliArgs::try_parse_from(["athena", "-w"]).unwrap().worktree.as_deref(), Some("auto"));
     assert!(CliArgs::try_parse_from(["athena", "--effort", "extreme"]).is_err());
     assert!(CliArgs::try_parse_from(["athena", "--tier", "priority"]).is_err());
@@ -136,8 +136,35 @@ fn tui_renders_status_thinking_diff_and_approval() {
 #[test]
 fn validates_native_plugin_bundle() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../antigravity-plugin");
-    let report = commands::validate_plugin(&root).unwrap(); assert_eq!(report.name, "athena-harness"); assert_eq!(report.components.len(), 6);
+    let report = commands::validate_plugin(&root).unwrap(); assert_eq!(report.name, "athena-harness"); assert_eq!(report.components.len(), 8);
     assert_eq!(commands::hook_output("stop").unwrap()["decision"], "stop"); assert!(commands::hook_output("session-start").unwrap()["injectSteps"].is_array());
+}
+
+#[test]
+fn wave2_doctor_marks_path_probes_as_optional_information() {
+    let temp = TempDir::new().unwrap();
+    let diagnostics = athena_cli::config::doctor(temp.path());
+    assert!(diagnostics.iter().filter(|item| item.name.starts_with("optional:")).all(|item| !item.required && item.ok));
+    assert!(diagnostics.iter().any(|item| item.name == "workspace" && item.required));
+}
+
+#[test]
+fn tui_tracks_checkpoints_and_new_inspector_commands() {
+    let mut state = state();
+    state.reduce(HarnessEvent::CheckpointCreated { session_id: "s".into(), shadow_commit_sha: "0123456789abcdef".into(), turn_id: "turn-1".into(), timestamp: Utc::now() });
+    state.reduce(HarnessEvent::CheckpointCreated { session_id: "s".into(), shadow_commit_sha: "fedcba9876543210".into(), turn_id: "turn-2".into(), timestamp: Utc::now() });
+    assert_eq!(state.checkpoints.len(), 2);
+    assert_eq!(slash_command("/swarm").unwrap(), Action::Swarm);
+    assert_eq!(slash_command("/export markdown").unwrap(), Action::Export("markdown".into()));
+    assert_eq!(slash_command("/models").unwrap(), Action::Models);
+    assert_eq!(slash_command("/cron").unwrap(), Action::Cron);
+    assert_eq!(slash_command("/gateway").unwrap(), Action::Gateway);
+    assert_eq!(slash_command("/compact").unwrap(), Action::Compact);
+    assert_eq!(state.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)), Some(Action::Inspector));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+    state.inspector_visible = true; terminal.draw(|f| tui::render(f, &state)).unwrap();
+    let snapshot: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+    assert!(snapshot.contains("Checkpoints 2")); assert!(snapshot.contains("Swarm & Checkpoints")); assert!(snapshot.contains("01234567"));
 }
 #[tokio::test]
 async fn telemetry_has_bounded_object_json_input() {
@@ -150,7 +177,57 @@ async fn worktree_rejects_traversal_and_uses_isolated_temp_repo() {
     let temp = TempDir::new().unwrap(); let repo = temp.path().join("repo"); std::fs::create_dir(&repo).unwrap();
     assert!(commands::create_worktree(&repo, "../escape").await.is_err());
     for args in [vec!["init"], vec!["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "initial"]] {
-        let out = tokio::process::Command::new("git").args(args).current_dir(&repo).output().await.unwrap(); assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = tokio::process::Command::new("git").args(args).current_dir(&repo).stdin(std::process::Stdio::null()).kill_on_drop(true).output().await.unwrap(); assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
     let worktree = commands::create_worktree(&repo, "test-task").await.unwrap(); assert!(worktree.join(".git").is_file()); assert!(worktree.starts_with(std::fs::canonicalize(temp.path()).unwrap()));
+}
+
+struct Wave2Kernel {
+    session: Arc<Session>,
+    swarms: Mutex<Vec<(Vec<SubagentSpec>, usize)>>,
+    exports: Mutex<Vec<(String, TrajectoryFormat)>>,
+    discoveries: Mutex<Vec<Option<String>>>,
+}
+#[async_trait]
+impl HarnessKernel for Wave2Kernel {
+    async fn create_session(&self, _: PathBuf, _: ModelTarget) -> Result<Arc<dyn HarnessSession>, AthenaError> { Ok(self.session.clone()) }
+    async fn resume_session(&self, _: &str) -> Result<Arc<dyn HarnessSession>, AthenaError> { Ok(self.session.clone()) }
+    async fn search_sessions(&self, _: &str) -> Result<Vec<SessionSummary>, AthenaError> { Ok(Vec::new()) }
+    async fn run_swarm(&self, _: PathBuf, specs: Vec<SubagentSpec>, max_concurrency: usize) -> Result<Vec<SubagentResult>, AthenaError> {
+        self.swarms.lock().unwrap().push((specs.clone(), max_concurrency));
+        Ok(specs.into_iter().map(|spec| SubagentResult { slug: spec.slug, session_id: "child".into(), worktree_path: None, branch: None, final_response: "done".into(), diff_summary: "clean".into(), succeeded: true, error: None }).collect())
+    }
+    async fn export_trajectory(&self, session_id: &str, format: TrajectoryFormat) -> Result<String, AthenaError> {
+        self.exports.lock().unwrap().push((session_id.into(), format)); Ok("trajectory body\n".into())
+    }
+    async fn discover_models(&self, base_url: Option<&str>) -> Result<Vec<DiscoveredModel>, AthenaError> {
+        self.discoveries.lock().unwrap().push(base_url.map(str::to_owned));
+        Ok(vec![DiscoveredModel { provider_id: "mock".into(), model_id: "mock-model".into(), wire_protocol: WireProtocol::OpenaiResponses, context_window: Some(1000), supports_tools: Some(true) }])
+    }
+}
+
+#[tokio::test]
+async fn wave2_commands_execute_swarm_export_discovery_and_cron_due_run() {
+    let temp = TempDir::new().unwrap();
+    let session = Arc::new(Session::new());
+    let kernel = Arc::new(Wave2Kernel { session: session.clone(), swarms: Mutex::new(Vec::new()), exports: Mutex::new(Vec::new()), discoveries: Mutex::new(Vec::new()) });
+    let kernel_dyn: Arc<dyn HarnessKernel> = kernel.clone();
+    let cwd = temp.path();
+    let spec = SubagentSpec { slug: "worker".into(), prompt: "implement task".into(), phase: TaskPhase::Implement, target: None, isolate_worktree: true, read_only: false };
+    let spec_path = cwd.join("specs.json"); std::fs::write(&spec_path, serde_json::to_vec(&vec![spec]).unwrap()).unwrap();
+    commands::run(commands::Command::Swarm { spec_file: spec_path.clone(), max_concurrency: 2 }, kernel_dyn.clone(), cwd, OutputFormat::Json).await.unwrap();
+    assert_eq!(kernel.swarms.lock().unwrap()[0].0[0].slug, "worker"); assert_eq!(kernel.swarms.lock().unwrap()[0].1, 2);
+    let trajectory_path = cwd.join("out.md");
+    commands::run(commands::Command::Export { session_id: "session-9".into(), format: commands::ExportFormat::Markdown, output: Some(trajectory_path.clone()) }, kernel_dyn.clone(), cwd, OutputFormat::Text).await.unwrap();
+    assert_eq!(std::fs::read_to_string(trajectory_path).unwrap(), "trajectory body\n");
+    commands::run(commands::Command::Models { command: commands::ModelsCommand::Discover { base_url: Some("http://mock.local".into()) } }, kernel_dyn.clone(), cwd, OutputFormat::Json).await.unwrap();
+    assert_eq!(kernel.discoveries.lock().unwrap().as_slice(), &[Some("http://mock.local".into())]);
+
+    commands::run(commands::Command::Cron { command: commands::CronCommand::Add { name: "daily checks".into(), schedule: "* * * * *".into(), prompt: "run checks".into(), cwd: PathBuf::from("."), model: None, notify_channel: None } }, kernel_dyn.clone(), cwd, OutputFormat::Json).await.unwrap();
+    let jobs_path = cwd.join(".agents/cron_jobs.json");
+    let mut jobs: serde_json::Value = serde_json::from_slice(&std::fs::read(&jobs_path).unwrap()).unwrap();
+    jobs["jobs"][0]["created_at"] = serde_json::to_value(Utc::now() - chrono::Duration::minutes(2)).unwrap();
+    std::fs::write(&jobs_path, serde_json::to_vec(&jobs).unwrap()).unwrap();
+    commands::run(commands::Command::Cron { command: commands::CronCommand::RunDue }, kernel_dyn, cwd, OutputFormat::Json).await.unwrap();
+    assert_eq!(session.prompts.lock().unwrap().last().unwrap(), "run checks");
 }

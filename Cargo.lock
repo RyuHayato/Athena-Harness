@@ -132,6 +132,8 @@ dependencies = [
  "athena-cli",
  "athena-context",
  "athena-contract",
+ "athena-eval",
+ "athena-memory",
  "athena-protocols",
  "athena-providers",
  "athena-runtime",
@@ -196,6 +198,50 @@ dependencies = [
  "serde_json",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "athena-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "athena-contract",
+ "chrono",
+ "futures",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "athena-memory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "athena-contract",
+ "chrono",
+ "hex",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]

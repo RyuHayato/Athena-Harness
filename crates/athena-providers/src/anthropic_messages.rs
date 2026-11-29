@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use athena_contract::{
-    AthenaError, CacheControl, CompactionResult, ContentBlock, DeltaStream, ModelInvocationRequest,
-    ProviderAdapter, StreamDelta, TurnRole, WireProtocol,
+    AthenaError, CacheControl, CompactionResult, ContentBlock, DeltaStream, DiscoveredModel,
+    ModelInvocationRequest, ProviderAdapter, StreamDelta, TurnRole, WireProtocol,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -103,6 +103,30 @@ impl ProviderAdapter for AnthropicMessagesAdapter {
     async fn compact(&self, req: ModelInvocationRequest) -> Result<CompactionResult, AthenaError> {
         let key = std::env::var("ANTHROPIC_API_KEY").ok();
         self.compact_with_key(req, key.as_deref()).await
+    }
+    async fn discover_models(
+        &self,
+        base_url: Option<&str>,
+    ) -> Result<Vec<DiscoveredModel>, AthenaError> {
+        let mut headers = BTreeMap::from([
+            ("anthropic-version".to_owned(), "2023-06-01".to_owned()),
+            ("anthropic-beta".to_owned(), BETAS.to_owned()),
+        ]);
+        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+            headers.insert("x-api-key".into(), key);
+        }
+        let models = crate::discovery::discover_models(
+            &self.client,
+            Some(base_url.unwrap_or(DEFAULT_BASE)),
+            None,
+            &headers,
+        )
+        .await?;
+        Ok(crate::discovery::into_contract_models(
+            "anthropic",
+            WireProtocol::AnthropicMessages,
+            models,
+        ))
     }
 }
 
@@ -576,7 +600,7 @@ impl AnthropicEventParser {
                         .as_str()
                         .unwrap_or("Anthropic stream error")
                         .to_owned(),
-                })
+                });
             }
             _ => {}
         }
@@ -643,7 +667,10 @@ pub(crate) mod tests {
                 assert!(count > 0);
                 bytes.extend_from_slice(&chunk[..count]);
             }
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
             socket.write_all(response.as_bytes()).await.unwrap();
             for chunk in body.as_bytes().chunks(3) {
                 socket.write_all(chunk).await.unwrap();

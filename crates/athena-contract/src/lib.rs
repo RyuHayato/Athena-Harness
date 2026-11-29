@@ -467,6 +467,79 @@ pub struct CacheTelemetrySnapshot {
     pub prefix_invalidations: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryCategory {
+    ArchitectureFact,
+    UserPreference,
+    BugPostmortem,
+    CommandRecipe,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub workspace: Option<PathBuf>,
+    pub category: MemoryCategory,
+    pub key: String,
+    pub content: String,
+    pub confidence: f32,
+    pub provenance_session_id: Option<String>,
+    pub updated_at: DateTime<Utc>,
+    pub superseded_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryQuery {
+    pub query: String,
+    pub workspace: Option<PathBuf>,
+    pub category: Option<MemoryCategory>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EvalAssertion {
+    ExitCodeZero { command: String },
+    FileContains { path: String, needle: String },
+    FileExists { path: String },
+    ResponseContains { needle: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalTaskSpec {
+    pub id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub seed_files: BTreeMap<String, String>,
+    pub target: Option<ModelTarget>,
+    #[serde(default)]
+    pub assertions: Vec<EvalAssertion>,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalCaseReport {
+    pub task_id: String,
+    pub trials: usize,
+    pub successes: usize,
+    pub pass_at_1: f64,
+    pub pass_at_k: f64,
+    pub pass_hat_k: f64,
+    pub avg_duration_ms: u64,
+    #[serde(default)]
+    pub failure_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSuiteReport {
+    pub k: usize,
+    pub cases: Vec<EvalCaseReport>,
+    pub mean_pass_at_1: f64,
+    pub mean_pass_at_k: f64,
+    pub mean_pass_hat_k: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillSummary {
     pub name: String,
@@ -697,6 +770,30 @@ pub trait HarnessSession: Send + Sync {
 }
 
 #[async_trait]
+pub trait MemoryEngine: Send + Sync {
+    async fn remember(&self, entry: MemoryEntry) -> Result<String, AthenaError>;
+    async fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryEntry>, AthenaError>;
+    async fn forget(&self, id: &str) -> Result<bool, AthenaError>;
+    async fn render_prompt_digest(
+        &self,
+        cwd: &Path,
+        max_bytes: usize,
+    ) -> Result<String, AthenaError>;
+    fn memory_tools(&self) -> Vec<Arc<dyn Tool>>;
+}
+
+#[async_trait]
+pub trait EvalEngine: Send + Sync {
+    async fn run_suite(
+        &self,
+        kernel: Arc<dyn HarnessKernel>,
+        tasks: Vec<EvalTaskSpec>,
+        k: usize,
+        max_concurrency: usize,
+    ) -> Result<EvalSuiteReport, AthenaError>;
+}
+
+#[async_trait]
 pub trait HarnessKernel: Send + Sync {
     async fn create_session(
         &self,
@@ -733,6 +830,20 @@ pub trait HarnessKernel: Send + Sync {
         _base_url: Option<&str>,
     ) -> Result<Vec<DiscoveredModel>, AthenaError> {
         Ok(Vec::new())
+    }
+    fn memory_engine(&self) -> Option<Arc<dyn MemoryEngine>> {
+        None
+    }
+    async fn run_eval_suite(
+        &self,
+        _tasks: Vec<EvalTaskSpec>,
+        _k: usize,
+        _max_concurrency: usize,
+    ) -> Result<EvalSuiteReport, AthenaError> {
+        Err(AthenaError::Tool {
+            tool: "eval".into(),
+            message: "eval engine not configured".into(),
+        })
     }
 }
 

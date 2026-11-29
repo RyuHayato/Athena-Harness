@@ -1,8 +1,10 @@
 //! Prefix-stable prompt assembly, reasoning gears, and session context tools.
 
 pub mod assembler;
+pub mod budget;
 pub mod context_tools;
 pub mod gearbox;
+pub mod telemetry;
 
 use std::sync::Arc;
 
@@ -12,12 +14,14 @@ use athena_contract::{
 };
 
 pub use assembler::prefix_fingerprint;
-pub use context_tools::{ContextStore, SessionContextSnapshot};
+pub use budget::{BudgetEstimate, BudgetPolicy, TurnBudget};
+pub use context_tools::{CacheTelemetry, ContextStore, SessionContextSnapshot, UsageTelemetry};
 
 /// A clone shares per-session context with every tool it has issued.
 #[derive(Clone, Default)]
 pub struct AthenaContextEngine {
     state: ContextStore,
+    budget_policy: BudgetPolicy,
 }
 
 impl AthenaContextEngine {
@@ -26,7 +30,86 @@ impl AthenaContextEngine {
     }
 
     pub fn with_store(state: ContextStore) -> Self {
-        Self { state }
+        Self {
+            state,
+            budget_policy: BudgetPolicy::default(),
+        }
+    }
+
+    pub fn with_budget_policy(mut self, policy: BudgetPolicy) -> Self {
+        self.budget_policy = policy;
+        self
+    }
+
+    pub fn budget_policy(&self) -> BudgetPolicy {
+        self.budget_policy
+    }
+
+    pub fn estimate_budget(&self, request: &ModelInvocationRequest) -> BudgetEstimate {
+        budget::estimate_budget(request, self.budget_policy)
+    }
+
+    pub fn estimate_request_token_pressure(&self, request: &ModelInvocationRequest) -> f32 {
+        self.estimate_budget(request).token_pressure
+    }
+
+    /// Use provider/tokenizer usage as a one-call estimate override.
+    pub fn estimate_token_pressure_with_override(
+        &self,
+        request: &ModelInvocationRequest,
+        estimated_input_tokens: usize,
+    ) -> f32 {
+        budget::pressure_with_input_override(request, self.budget_policy, estimated_input_tokens)
+    }
+
+    pub fn record_request_usage(
+        &self,
+        session_id: &str,
+        request: &ModelInvocationRequest,
+        usage: UsageTelemetry,
+    ) {
+        self.state.record_usage(session_id, request, usage);
+    }
+
+    pub fn target_cache_telemetry(
+        &self,
+        session_id: &str,
+        target: &ModelTarget,
+    ) -> Option<CacheTelemetry> {
+        self.state.cache_telemetry(session_id, target)
+    }
+
+    pub fn estimate_token_pressure(
+        &self,
+        turns: &[ConversationTurn],
+        max_context_tokens: usize,
+    ) -> f32 {
+        <Self as ContextEngine>::estimate_token_pressure(self, turns, max_context_tokens)
+    }
+
+    pub fn record_usage(
+        &self,
+        session_id: &str,
+        input_tokens: u64,
+        cached_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+    ) {
+        <Self as ContextEngine>::record_usage(
+            self,
+            session_id,
+            input_tokens,
+            cached_tokens,
+            output_tokens,
+            cost_usd,
+        );
+    }
+
+    pub fn cache_telemetry(
+        &self,
+        session_id: &str,
+    ) -> Option<athena_contract::CacheTelemetrySnapshot> {
+        <Self as ContextEngine>::cache_telemetry(self, session_id)
     }
 
     pub fn context_store(&self) -> ContextStore {
@@ -76,7 +159,7 @@ impl ContextEngine for AthenaContextEngine {
         previous_response_id: Option<String>,
     ) -> ModelInvocationRequest {
         let turns = self.state.assemble_turns(session_id, target, turns);
-        assembler::assemble_request(
+        let request = assembler::assemble_request(
             session_id,
             target,
             system_instructions,
@@ -84,10 +167,49 @@ impl ContextEngine for AthenaContextEngine {
             tools,
             turns,
             previous_response_id,
-        )
+        );
+        self.state.observe_request(&request, self.budget_policy);
+        request
     }
 
     fn model_context_tools(&self) -> Vec<Arc<dyn Tool>> {
         context_tools::model_context_tools(self.state.clone())
+    }
+
+    fn estimate_token_pressure(
+        &self,
+        turns: &[ConversationTurn],
+        max_context_tokens: usize,
+    ) -> f32 {
+        if max_context_tokens == 0 {
+            return 0.0;
+        }
+        let input_tokens = turns.iter().fold(0usize, |sum, turn| {
+            sum.saturating_add(budget::estimate_turn_tokens(turn))
+        });
+        (input_tokens as f64 / max_context_tokens as f64).clamp(0.0, 1.0) as f32
+    }
+
+    fn record_usage(
+        &self,
+        session_id: &str,
+        input_tokens: u64,
+        cached_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+    ) {
+        self.state.record_usage_current(
+            session_id,
+            UsageTelemetry {
+                input_tokens,
+                cached_input_tokens: cached_tokens,
+                output_tokens,
+                cost_usd,
+            },
+        );
+    }
+
+    fn cache_telemetry(&self, session_id: &str) -> Option<athena_contract::CacheTelemetrySnapshot> {
+        self.state.cache_telemetry_snapshot(session_id)
     }
 }

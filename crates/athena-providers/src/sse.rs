@@ -112,9 +112,12 @@ where
                     Some(Ok(chunk)) => decoder.push(chunk),
                     Some(Err(_)) => {
                         done = true;
-                        Err(AthenaError::Protocol(
-                            "SSE body transport interrupted".into(),
-                        ))
+                        Err(AthenaError::Provider {
+                            provider: "sse-transport".into(),
+                            status: None,
+                            retry_after_secs: None,
+                            message: "SSE body transport interrupted".into(),
+                        })
                     }
                     None => {
                         done = true;

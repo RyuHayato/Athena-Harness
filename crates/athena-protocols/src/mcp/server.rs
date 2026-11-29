@@ -1,6 +1,6 @@
 //! MCP stdio endpoint. Only `rpc::write` writes to the supplied output stream.
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use athena_contract::{ApprovalDecision, AthenaError, HarnessEvent, HarnessKernel, ModelTarget, StreamDelta, TaskPhase};
+use athena_contract::{ApprovalDecision, AthenaError, HarnessEvent, HarnessKernel, ModelTarget, StreamDelta, SubagentSpec, TaskPhase, TrajectoryFormat};
 use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::{io::{AsyncRead, AsyncWrite}, task::JoinSet, time::timeout};
@@ -83,7 +83,13 @@ pub fn tool_definitions() -> Value {
         {"name":"athena_search_sessions","description":"Search saved Athena sessions.","annotations":{"readOnlyHint":true},
          "inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
         {"name":"athena_resolve_approval","description":"Resolve a queued Athena tool permission.",
-         "inputSchema":{"type":"object","properties":{"sessionId":{"type":"string"},"requestId":{"type":"string"},"decision":{"type":"object","description":"ApprovalDecision: action allow_once, allow_prefix with prefix, or deny with optional feedback"}},"required":["sessionId","requestId","decision"]}}
+         "inputSchema":{"type":"object","properties":{"sessionId":{"type":"string"},"requestId":{"type":"string"},"decision":{"type":"object","description":"ApprovalDecision: action allow_once, allow_prefix with prefix, or deny with optional feedback"}},"required":["sessionId","requestId","decision"]}},
+        {"name":"athena_swarm_fanout","description":"Run parallel, isolated Athena subagents from structured task specs.",
+         "inputSchema":{"type":"object","properties":{"cwd":{"type":"string"},"specs":{"type":"array","items":{"type":"object"}},"maxConcurrency":{"type":"integer","minimum":1}},"required":["cwd","specs"]}},
+        {"name":"athena_export_trajectory","description":"Export a completed or active session trajectory.",
+         "inputSchema":{"type":"object","properties":{"sessionId":{"type":"string"},"format":{"type":"string","enum":["atropos_jsonl","openhands_jsonl","markdown"]}},"required":["sessionId","format"]}},
+        {"name":"athena_discover_models","description":"Discover models available from a configured provider endpoint.",
+         "inputSchema":{"type":"object","properties":{"baseUrl":{"type":"string"}}}}
     ])
 }
 
@@ -123,6 +129,29 @@ async fn call_tool(kernel: Arc<dyn HarnessKernel>, params: Value) -> Result<Valu
                 }
             }
             json!({"sessionId":session.session_id(),"text":text,"pendingApprovals":approvals})
+        }
+        "athena_swarm_fanout" => {
+            let cwd = PathBuf::from(required(args, "cwd")?);
+            let specs: Vec<SubagentSpec> = serde_json::from_value(args["specs"].clone())?;
+            if specs.is_empty() || specs.len() > 128 {
+                return Err(AthenaError::Protocol("specs must contain between 1 and 128 subagents".into()));
+            }
+            let max_concurrency = args.get("maxConcurrency").and_then(Value::as_u64).unwrap_or(3).clamp(1, 64) as usize;
+            serde_json::to_value(kernel.run_swarm(cwd, specs, max_concurrency).await?)?
+        }
+        "athena_export_trajectory" => {
+            let session_id = required(args, "sessionId")?;
+            let format = match required(args, "format")? {
+                "atropos_jsonl" => TrajectoryFormat::AtroposJsonl,
+                "openhands_jsonl" => TrajectoryFormat::OpenhandsJsonl,
+                "markdown" => TrajectoryFormat::Markdown,
+                other => return Err(AthenaError::Protocol(format!("Unsupported trajectory format `{other}`"))),
+            };
+            json!({"sessionId":session_id,"format":required(args, "format")?,"trajectory":kernel.export_trajectory(session_id, format).await?})
+        }
+        "athena_discover_models" => {
+            let base_url = args.get("baseUrl").and_then(Value::as_str);
+            serde_json::to_value(kernel.discover_models(base_url).await?)?
         }
         other => return Err(AthenaError::Protocol(format!("Unknown MCP tool {other}"))),
     };

@@ -3,7 +3,7 @@ use std::{collections::VecDeque, path::PathBuf};
 use athena_contract::{ApprovalDecision, ApprovalRequest, ContentBlock, HarnessEvent, ModelTarget, StreamDelta, TurnRole};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-pub const SLASH_COMMANDS: &[&str] = &["/model", "/gear", "/undo", "/fork", "/worktree", "/approvals", "/skills", "/search", "/help", "/exit"];
+pub const SLASH_COMMANDS: &[&str] = &["/model", "/models", "/gear", "/undo", "/fork", "/worktree", "/approvals", "/skills", "/search", "/swarm", "/inspect", "/checkpoint", "/verify", "/tools", "/cache", "/export", "/cron", "/gateway", "/compact", "/help", "/exit"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentKind { Text, Thinking, User, Tool, Notice, Diff }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,7 +11,7 @@ pub struct Segment { pub kind: SegmentKind, pub text: String }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Submit(String), Model(String), Gear(String, Option<String>), Undo, Fork(String), Worktree(String),
-    Approvals, Skills, Search(String), Help, Exit, Interrupt, Approve(String, ApprovalDecision),
+    Approvals, Skills, Search(String), Inspector, Swarm, Models, Export(String), Cron, Gateway, Compact, Checkpoint, Verify, Tools, Cache, Help, Exit, Interrupt, Approve(String, ApprovalDecision),
 }
 pub fn slash_command(input: &str) -> anyhow::Result<Action> {
     let mut fields = input.trim().split_whitespace();
@@ -32,9 +32,21 @@ pub fn slash_command(input: &str) -> anyhow::Result<Action> {
         "/approvals" => Action::Approvals,
         "/skills" => Action::Skills,
         "/search" => Action::Search(argument.into()),
+        "/inspect" => Action::Inspector,
+        "/swarm" => Action::Swarm,
+        "/models" => Action::Models,
+        "/export" if !argument.is_empty() => Action::Export(argument.into()),
+        "/cron" => Action::Cron,
+        "/gateway" => Action::Gateway,
+        "/compact" => Action::Compact,
+        "/checkpoint" => Action::Checkpoint,
+        "/verify" => Action::Verify,
+        "/tools" => Action::Tools,
+        "/cache" => Action::Cache,
         "/help" => Action::Help,
         "/exit" => Action::Exit,
         "/model" => anyhow::bail!("usage: /model <profile-or-model>"),
+        "/export" => anyhow::bail!("usage: /export <atropos|openhands|markdown>"),
         "/gear" => anyhow::bail!("usage: /gear <low|medium|high|xhigh|max> [flex|standard|fast|ultrafast]"),
         _ => anyhow::bail!("unknown command; use /help"),
     })
@@ -45,11 +57,14 @@ pub struct TuiState {
     pub pending_approvals: VecDeque<ApprovalRequest>, pub input_tokens: u64, pub output_tokens: u64,
     pub cached_tokens: u64, pub cost_usd: f64, pub thinking_visible: bool, pub scroll: u16,
     pub dirty: bool, pub busy: bool, pub last_turn_id: Option<String>,
+    pub checkpoint: Option<String>, pub verification_status: String, pub active_tool: Option<String>,
+    pub checkpoints: Vec<String>,
+    pub estimated_savings_usd: f64, pub inspector_visible: bool,
     pub events_reduced: usize, pub frames_drawn: usize,
 }
 impl TuiState {
     pub fn new(target: ModelTarget, cwd: PathBuf, worktree: Option<PathBuf>, session_id: String) -> Self {
-        Self { target, cwd, worktree, session_id, transcript: Vec::new(), composer: String::new(), pending_approvals: VecDeque::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, cost_usd: 0.0, thinking_visible: false, scroll: 0, dirty: true, busy: false, last_turn_id: None, events_reduced: 0, frames_drawn: 0 }
+        Self { target, cwd, worktree, session_id, transcript: Vec::new(), composer: String::new(), pending_approvals: VecDeque::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, cost_usd: 0.0, thinking_visible: false, scroll: 0, dirty: true, busy: false, last_turn_id: None, checkpoint: None, checkpoints: Vec::new(), verification_status: "ready".into(), active_tool: None, estimated_savings_usd: 0.0, inspector_visible: false, events_reduced: 0, frames_drawn: 0 }
     }
     pub fn cache_hit_percent(&self) -> f64 { if self.input_tokens == 0 { 0.0 } else { (self.cached_tokens as f64 / self.input_tokens as f64 * 100.0).clamp(0.0, 100.0) } }
     pub fn push(&mut self, kind: SegmentKind, text: impl AsRef<str>) {
@@ -67,6 +82,7 @@ impl TuiState {
                 StreamDelta::ThinkingDelta { delta, .. } => self.push(SegmentKind::Thinking, delta),
                 StreamDelta::Usage { input_tokens, output_tokens, cached_input_tokens, cost_usd } => {
                     self.input_tokens += input_tokens; self.output_tokens += output_tokens; self.cached_tokens += cached_input_tokens; self.cost_usd += cost_usd;
+                    self.estimated_savings_usd += cached_input_tokens as f64 * 0.000001;
                 }
                 StreamDelta::ToolCall { name, args, .. } => {
                     let kind = if name.contains("patch") || name.contains("edit") { SegmentKind::Diff } else { SegmentKind::Tool };
@@ -85,13 +101,13 @@ impl TuiState {
                     } }
                 }
             }
-            HarnessEvent::ToolStarted { tool_name, .. } => self.push(SegmentKind::Tool, format!("[running {tool_name}]\n")),
-            HarnessEvent::ToolCompleted { tool_name, is_error, duration_ms, .. } => self.push(SegmentKind::Tool, format!("[{} {tool_name} {duration_ms}ms]\n", if is_error { "failed" } else { "done" })),
+            HarnessEvent::ToolStarted { tool_name, .. } => { self.active_tool = Some(tool_name.clone()); self.push(SegmentKind::Tool, format!("[running {tool_name}]\n")); },
+            HarnessEvent::ToolCompleted { tool_name, is_error, duration_ms, .. } => { self.active_tool = None; self.push(SegmentKind::Tool, format!("[{} {tool_name} {duration_ms}ms]\n", if is_error { "failed" } else { "done" })); },
             HarnessEvent::ApprovalQueued { request, .. } => { if !self.pending_approvals.iter().any(|r| r.id == request.id) { self.pending_approvals.push_back(request); } }
             HarnessEvent::ApprovalResolved { request_id, .. } => self.pending_approvals.retain(|r| r.id != request_id),
             HarnessEvent::Notice { message, .. } => self.push(SegmentKind::Notice, format!("{message}\n")),
-            HarnessEvent::VerificationFailed { reason, .. } => self.push(SegmentKind::Notice, format!("Verification blocked: {reason}\n")),
-            HarnessEvent::CheckpointCreated { turn_id, .. } => self.last_turn_id = Some(turn_id),
+            HarnessEvent::VerificationFailed { reason, .. } => { self.verification_status = "failed".into(); self.push(SegmentKind::Notice, format!("Verification blocked: {reason}\n")); },
+            HarnessEvent::CheckpointCreated { turn_id, shadow_commit_sha, .. } => { self.last_turn_id = Some(turn_id); self.checkpoint = Some(shadow_commit_sha.clone()); if self.checkpoints.last() != Some(&shadow_commit_sha) { self.checkpoints.push(shadow_commit_sha); } self.verification_status = "checkpointed".into(); },
         }
         self.dirty = true;
     }
@@ -100,6 +116,7 @@ impl TuiState {
         if key.kind == KeyEventKind::Release { return None; }
         self.dirty = true;
         if key.code == KeyCode::Esc { return Some(Action::Interrupt); }
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) { return Some(Action::Inspector); }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return Some(Action::Exit); }
         if key.modifiers.is_empty() {
             if let Some(request) = self.pending_approvals.front() {

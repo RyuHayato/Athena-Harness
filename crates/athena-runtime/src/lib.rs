@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use athena_contract::{
-    AthenaError, ContextEngine, CustomizationProvider, HarnessKernel, HarnessSession,
-    LifecycleHookBridge, ModelTarget, ProviderAdapter, SessionSummary, ToolsetProvider,
+    AthenaError, ContextEngine, CustomizationProvider, EvalEngine, EvalSuiteReport, EvalTaskSpec,
+    HarnessKernel, HarnessSession, LifecycleHookBridge, MemoryEngine, ModelTarget, ProviderAdapter,
+    SessionSummary, ToolsetProvider,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -29,6 +30,8 @@ pub struct AthenaKernel {
     toolset: Arc<dyn ToolsetProvider>,
     hooks: Arc<dyn LifecycleHookBridge>,
     customizations: Arc<dyn CustomizationProvider>,
+    memory: Option<Arc<dyn MemoryEngine>>,
+    eval: Option<Arc<dyn EvalEngine>>,
 }
 
 impl AthenaKernel {
@@ -47,7 +50,19 @@ impl AthenaKernel {
             toolset,
             hooks,
             customizations,
+            memory: None,
+            eval: None,
         })
+    }
+
+    pub fn with_memory(mut self, memory: Arc<dyn MemoryEngine>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    pub fn with_eval(mut self, eval: Arc<dyn EvalEngine>) -> Self {
+        self.eval = Some(eval);
+        self
     }
 
     fn make_session(&self, id: String, cwd: PathBuf, target: ModelTarget) -> Session {
@@ -103,5 +118,34 @@ impl HarnessKernel for AthenaKernel {
 
     async fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, AthenaError> {
         self.store.search_sessions(query, 100).await
+    }
+
+    fn memory_engine(&self) -> Option<Arc<dyn MemoryEngine>> {
+        self.memory.clone()
+    }
+
+    async fn run_eval_suite(
+        &self,
+        tasks: Vec<EvalTaskSpec>,
+        k: usize,
+        max_concurrency: usize,
+    ) -> Result<EvalSuiteReport, AthenaError> {
+        let Some(eval) = self.eval.clone() else {
+            return Err(AthenaError::Tool {
+                tool: "eval".into(),
+                message: "eval engine not configured".into(),
+            });
+        };
+        let kernel: Arc<dyn HarnessKernel> = Arc::new(Self {
+            store: self.store.clone(),
+            provider: self.provider.clone(),
+            context: self.context.clone(),
+            toolset: self.toolset.clone(),
+            hooks: self.hooks.clone(),
+            customizations: self.customizations.clone(),
+            memory: self.memory.clone(),
+            eval: self.eval.clone(),
+        });
+        eval.run_suite(kernel, tasks, k, max_concurrency).await
     }
 }

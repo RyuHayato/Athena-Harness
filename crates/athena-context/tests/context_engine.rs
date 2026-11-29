@@ -2,7 +2,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use athena_context::{gearbox::select_gear, prefix_fingerprint, AthenaContextEngine};
+use athena_context::{
+    budget::{estimate_text_tokens, estimate_turn_tokens},
+    gearbox::select_gear,
+    prefix_fingerprint, AthenaContextEngine, BudgetPolicy, UsageTelemetry,
+};
 use athena_contract::{
     ApprovalDecision, ApprovalGate, ApprovalRequest, AthenaError, CacheControl, CompactionResult,
     ContentBlock, ContextEngine, ConversationTurn, EditStrategy, ModelInvocationRequest,
@@ -636,4 +640,555 @@ fn rejected_native_compactions_are_atomic_and_cannot_filter_a_missing_boundary()
     }
     let request = assemble(&engine, "s", &target, originals.clone());
     assert_eq!(request.turns, originals);
+}
+
+#[test]
+fn budget_estimator_is_deterministic_and_counts_unicode_structures_and_tool_transactions() {
+    assert_eq!(estimate_text_tokens("abcd"), 1);
+    assert_eq!(estimate_text_tokens("abcde"), 2);
+    assert_eq!(estimate_text_tokens("猫🦀"), 2);
+    assert_eq!(estimate_text_tokens("a\nb"), 3);
+    let mut item = turn("t", "abcd");
+    item.blocks.push(ContentBlock::ToolUse {
+        id: "call-1".into(),
+        name: "search".into(),
+        args: json!({"q":"rust"}),
+    });
+    item.blocks.push(ContentBlock::ToolResult {
+        tool_call_id: "call-1".into(),
+        tool_name: "search".into(),
+        content: "found".into(),
+        is_error: false,
+        cache_control: None,
+    });
+    let first = estimate_turn_tokens(&item);
+    assert!(first > estimate_text_tokens("abcd"));
+    assert_eq!(first, estimate_turn_tokens(&item));
+}
+
+#[test]
+fn budget_estimator_reserves_explicit_image_and_attachment_marker_overhead() {
+    use athena_context::budget::ASSET_MARKER_OVERHEAD_TOKENS;
+    assert_eq!(
+        estimate_text_tokens("[image]"),
+        ASSET_MARKER_OVERHEAD_TOKENS + 4
+    );
+    assert_eq!(
+        estimate_text_tokens("[attachment]"),
+        ASSET_MARKER_OVERHEAD_TOKENS + 5
+    );
+    assert_eq!(
+        estimate_text_tokens("[IMAGE]"),
+        estimate_text_tokens("[image]")
+    );
+    for marker in [
+        "![chart](chart.png)",
+        "<image src='x'/>",
+        "data:image/png;base64,abc",
+        "attachment://report.pdf",
+    ] {
+        assert!(estimate_text_tokens(marker) > ASSET_MARKER_OVERHEAD_TOKENS);
+    }
+    assert!(
+        estimate_text_tokens("ordinary image and attachment words") < ASSET_MARKER_OVERHEAD_TOKENS
+    );
+    assert_eq!(
+        estimate_text_tokens("[image] [attachment]"),
+        ASSET_MARKER_OVERHEAD_TOKENS * 2 + 9
+    );
+}
+
+#[test]
+fn budget_policy_estimates_input_pressure_and_accepts_explicit_usage_override() {
+    let engine = AthenaContextEngine::new().with_budget_policy(BudgetPolicy {
+        output_reserve_tokens: Some(30),
+        safety_margin_tokens: 10,
+        max_session_cost_usd: None,
+        max_session_tokens: None,
+    });
+    let mut target = ModelTarget::gpt_6_1_sol_default();
+    target.max_context_tokens = 100;
+    target.max_output_tokens = 20;
+    let request = engine.assemble_request(
+        "budget-session",
+        &target,
+        "instructions",
+        "repo",
+        vec![tool("lookup")],
+        vec![turn("one", "text")],
+        None,
+    );
+    let estimate = engine.estimate_budget(&request);
+    assert_eq!(estimate.context_window_tokens, 100);
+    assert_eq!(estimate.output_reserve_tokens, 30);
+    assert_eq!(estimate.safety_margin_tokens, 10);
+    assert_eq!(estimate.available_input_tokens, 60);
+    assert_eq!(
+        estimate.estimated_input_tokens,
+        athena_context::budget::estimate_request_tokens(&request)
+    );
+    let mut deferred_request = request.clone();
+    deferred_request.target.supports_deferred_tools = true;
+    deferred_request.tools[0].defer_loading = true;
+    let deferred_estimate = engine.estimate_budget(&deferred_request);
+    assert!(deferred_estimate.estimated_input_tokens < estimate.estimated_input_tokens);
+    assert_eq!(
+        estimate.remaining_input_tokens + estimate.overflow_input_tokens,
+        estimate
+            .estimated_input_tokens
+            .abs_diff(estimate.available_input_tokens)
+    );
+    assert!(
+        (engine.estimate_request_token_pressure(&request) - estimate.token_pressure).abs()
+            < 0.00001
+    );
+    assert_eq!(
+        engine.estimate_token_pressure_with_override(&request, 30),
+        0.5
+    );
+    assert_eq!(
+        engine.estimate_token_pressure_with_override(&request, 90),
+        1.0
+    );
+    assert!(engine.estimate_request_token_pressure(&request) > 0.0);
+    let zero_capacity = engine.with_budget_policy(BudgetPolicy {
+        output_reserve_tokens: Some(100),
+        safety_margin_tokens: 1,
+        max_session_cost_usd: None,
+        max_session_tokens: None,
+    });
+    assert_eq!(zero_capacity.estimate_request_token_pressure(&request), 1.0);
+}
+
+#[tokio::test]
+async fn usage_cache_telemetry_and_prefix_invalidations_are_scoped_by_session_target() {
+    let engine = AthenaContextEngine::new();
+    let target = ModelTarget::gpt_6_1_sol_default();
+    let first = assemble(&engine, "one", &target, vec![turn("a", "text")]);
+    let _same_prefix = assemble(
+        &engine,
+        "one",
+        &target,
+        vec![turn("a", "text"), turn("b", "later")],
+    );
+    let initial = engine.target_cache_telemetry("one", &target).unwrap();
+    assert_eq!(initial.prefix_invalidations, 0);
+    let altered = engine.assemble_request(
+        "one",
+        &target,
+        "changed instructions",
+        "src/main.rs",
+        vec![tool("read"), tool("edit")],
+        vec![turn("a", "text")],
+        None,
+    );
+    engine.record_request_usage(
+        "one",
+        &altered,
+        UsageTelemetry {
+            input_tokens: 100,
+            cached_input_tokens: 25,
+            output_tokens: 20,
+            cost_usd: 0.125,
+        },
+    );
+    engine.record_request_usage(
+        "one",
+        &altered,
+        UsageTelemetry {
+            input_tokens: 100,
+            cached_input_tokens: 50,
+            output_tokens: 10,
+            cost_usd: 0.25,
+        },
+    );
+    let telemetry = engine.target_cache_telemetry("one", &target).unwrap();
+    assert_eq!(telemetry.prefix_invalidations, 1);
+    assert_eq!(telemetry.request_count, 2);
+    assert_eq!(telemetry.input_tokens, 200);
+    assert_eq!(telemetry.cached_input_tokens, 75);
+    assert_eq!(telemetry.output_tokens, 30);
+    assert_eq!(telemetry.cost_usd, 0.375);
+    assert_eq!(telemetry.cached_input_fraction, 0.375);
+    assert_eq!(telemetry.last_cached_input_tokens, 50);
+    assert_eq!(
+        engine
+            .session_snapshot("one")
+            .unwrap()
+            .budget_estimate
+            .unwrap()
+            .estimated_input_tokens,
+        100
+    );
+    let altered_fingerprint = prefix_fingerprint(&altered);
+    assert_eq!(
+        telemetry.latest_prefix_fingerprint.as_deref(),
+        Some(altered_fingerprint.as_str())
+    );
+    assert!(engine.target_cache_telemetry("two", &target).is_none());
+    let mut other_model = target.clone();
+    other_model.model_id = "other-model".into();
+    let other = assemble(&engine, "one", &other_model, vec![turn("a", "text")]);
+    assert_ne!(prefix_fingerprint(&first), prefix_fingerprint(&altered));
+    // The digest tracks literal cached prefix bytes while telemetry state is
+    // separated by target identity even when two targets share that prefix.
+    assert_eq!(prefix_fingerprint(&other), prefix_fingerprint(&first));
+    let other_telemetry = engine.target_cache_telemetry("one", &other_model).unwrap();
+    assert_eq!(other_telemetry.prefix_invalidations, 0);
+    assert_eq!(other_telemetry.request_count, 0);
+    let inspect: Value = serde_json::from_str(
+        &context_tool(&engine, "context_inspect")
+            .execute(json!({}), &execution_context("one"))
+            .await
+            .unwrap()
+            .output,
+    )
+    .unwrap();
+    assert!(inspect["budget_estimate"]["estimated_input_tokens"]
+        .as_u64()
+        .is_some());
+    assert!(inspect["telemetry_by_target"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|value| value["cached_input_fraction"] == 0.375));
+    assert_eq!(inspect["cache_health"]["cache_hit_percent"], 37.5);
+    assert_eq!(inspect["cache_health"]["prefix_invalidations"], 1);
+    assert!(
+        (inspect["cache_health"]["estimated_savings_usd"]
+            .as_f64()
+            .unwrap()
+            - 75.0 * 1.90 / 1_000_000.0)
+            .abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn current_usage_bridge_attributes_latest_target_and_returns_session_snapshot() {
+    let engine = AthenaContextEngine::new();
+    let mut target = ModelTarget::gpt_6_1_sol_default();
+    target.service_tier = Some(ServiceTier::Flex);
+    let store = engine.context_store();
+    store.record_usage_current("missing", UsageTelemetry::default());
+    assert!(store.cache_telemetry_snapshot("missing").is_none());
+    let first = assemble(&engine, "bridge", &target, vec![turn("one", "first")]);
+    store.record_usage_current(
+        "bridge",
+        UsageTelemetry {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 500_000,
+            output_tokens: 100,
+            cost_usd: 1.0,
+        },
+    );
+    let snapshot = store.cache_telemetry_snapshot("bridge").unwrap();
+    assert_eq!(snapshot.total_input_tokens, 1_000_000);
+    assert_eq!(snapshot.total_cached_tokens, 500_000);
+    assert_eq!(snapshot.total_output_tokens, 100);
+    assert_eq!(snapshot.total_cost_usd, 1.0);
+    assert!((snapshot.estimated_savings_usd - 0.475).abs() < 1e-12);
+    assert_eq!(snapshot.prefix_invalidations, 0);
+    assert_eq!(
+        store
+            .cache_telemetry("bridge", &target)
+            .unwrap()
+            .latest_prefix_fingerprint,
+        Some(prefix_fingerprint(&first))
+    );
+    // Tier changes share target totals, while savings use each call's tier.
+    target.service_tier = Some(ServiceTier::Fast);
+    assemble(&engine, "bridge", &target, vec![turn("one", "first")]);
+    store.record_usage_current(
+        "bridge",
+        UsageTelemetry {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 1_000_000,
+            ..UsageTelemetry::default()
+        },
+    );
+    let gpt = store.cache_telemetry("bridge", &target).unwrap();
+    assert!((gpt.estimated_savings_usd - 4.275).abs() < 1e-12);
+    assert!(gpt.estimated_savings_basis.contains("$1.90"));
+    let mut anthropic = target.clone();
+    anthropic.provider_id = "anthropic".into();
+    anthropic.model_id = "claude-sonnet".into();
+    anthropic.wire_protocol = WireProtocol::AnthropicMessages;
+    assemble(&engine, "bridge", &anthropic, vec![turn("one", "first")]);
+    store.record_usage_current(
+        "bridge",
+        UsageTelemetry {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 1_000_000,
+            output_tokens: 50,
+            cost_usd: 0.5,
+        },
+    );
+    let aggregate = store.cache_telemetry_snapshot("bridge").unwrap();
+    assert_eq!(aggregate.total_input_tokens, 3_000_000);
+    assert_eq!(aggregate.total_cached_tokens, 2_500_000);
+    assert_eq!(aggregate.total_output_tokens, 150);
+    assert_eq!(aggregate.total_cost_usd, 1.5);
+    assert!((aggregate.estimated_savings_usd - 6.975).abs() < 1e-12);
+    let claude = store.cache_telemetry("bridge", &anthropic).unwrap();
+    assert!(claude.estimated_savings_basis.contains("$3.00"));
+    assert_eq!(store.cache_telemetry("bridge", &target).unwrap(), gpt);
+    assert!(store
+        .cache_telemetry_snapshot("different-session")
+        .is_none());
+}
+
+#[tokio::test]
+async fn inspect_session_guardrails_use_cumulative_usage_across_targets() {
+    let engine = AthenaContextEngine::new().with_budget_policy(BudgetPolicy {
+        max_session_cost_usd: Some(1.0),
+        max_session_tokens: Some(100),
+        ..BudgetPolicy::default()
+    });
+    let target = ModelTarget::gpt_6_1_sol_default();
+    assemble(&engine, "guardrails", &target, vec![turn("one", "first")]);
+    let store = engine.context_store();
+    store.record_usage_current(
+        "guardrails",
+        UsageTelemetry {
+            input_tokens: 60,
+            cached_input_tokens: 20,
+            output_tokens: 40,
+            cost_usd: 1.0,
+        },
+    );
+    let tool = context_tool(&engine, "context_inspect");
+    let at_limit: Value = serde_json::from_str(
+        &tool
+            .execute(json!({}), &execution_context("guardrails"))
+            .await
+            .unwrap()
+            .output,
+    )
+    .unwrap();
+    assert_eq!(
+        at_limit["session_guardrails"]["max_session_cost_exceeded"],
+        false
+    );
+    assert_eq!(
+        at_limit["session_guardrails"]["max_session_tokens_exceeded"],
+        false
+    );
+    let mut other = target.clone();
+    other.model_id = "other-model".into();
+    assemble(&engine, "guardrails", &other, vec![turn("two", "second")]);
+    store.record_usage_current(
+        "guardrails",
+        UsageTelemetry {
+            input_tokens: 1,
+            cost_usd: 0.25,
+            ..UsageTelemetry::default()
+        },
+    );
+    let exceeded: Value = serde_json::from_str(
+        &tool
+            .execute(json!({}), &execution_context("guardrails"))
+            .await
+            .unwrap()
+            .output,
+    )
+    .unwrap();
+    let guards = &exceeded["session_guardrails"];
+    assert_eq!(guards["cumulative_session_tokens"], 101);
+    assert_eq!(guards["cumulative_session_cost_usd"], 1.25);
+    assert_eq!(guards["max_session_cost_exceeded"], true);
+    assert_eq!(guards["max_session_tokens_exceeded"], true);
+    assert_eq!(
+        exceeded["telemetry_by_target"].as_object().unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn telemetry_saturates_and_ignores_nonfinite_costs_without_invalid_json() {
+    let engine = AthenaContextEngine::new().with_budget_policy(BudgetPolicy {
+        max_session_cost_usd: Some(f64::NAN),
+        max_session_tokens: Some(u64::MAX),
+        ..BudgetPolicy::default()
+    });
+    let target = ModelTarget::gpt_6_1_sol_default();
+    assemble(&engine, "extreme", &target, vec![turn("one", "first")]);
+    let store = engine.context_store();
+    for cost in [f64::NAN, f64::INFINITY, -1.0, f64::MAX, f64::MAX] {
+        store.record_usage_current(
+            "extreme",
+            UsageTelemetry {
+                input_tokens: u64::MAX,
+                cached_input_tokens: u64::MAX,
+                output_tokens: u64::MAX,
+                cost_usd: cost,
+            },
+        );
+    }
+    let snapshot = store.cache_telemetry_snapshot("extreme").unwrap();
+    assert_eq!(snapshot.total_input_tokens, u64::MAX);
+    assert_eq!(snapshot.total_cached_tokens, u64::MAX);
+    assert_eq!(snapshot.total_output_tokens, u64::MAX);
+    assert_eq!(snapshot.total_cost_usd, f64::MAX);
+    assert!(snapshot.estimated_savings_usd.is_finite());
+    let output = context_tool(&engine, "context_inspect")
+        .execute(json!({}), &execution_context("extreme"))
+        .await
+        .unwrap();
+    let inspect: Value = serde_json::from_str(&output.output).unwrap();
+    assert!(inspect["session_guardrails"]["max_session_cost_usd"].is_null());
+    assert_eq!(
+        inspect["session_guardrails"]["max_session_cost_exceeded"],
+        false
+    );
+    assert_eq!(
+        inspect["session_guardrails"]["cumulative_session_tokens"],
+        u64::MAX
+    );
+    assert_eq!(
+        inspect["session_guardrails"]["max_session_tokens_exceeded"],
+        true
+    );
+    assert_eq!(
+        inspect["session_guardrails"]["cumulative_session_tokens_saturated"],
+        true
+    );
+}
+
+#[test]
+fn pure_telemetry_helpers_cover_service_tiers_cache_health_and_unknown_models() {
+    use athena_context::telemetry::{
+        cached_input_fraction, estimated_cached_savings, session_snapshot, snapshot,
+    };
+    let mut telemetry = athena_context::CacheTelemetry {
+        provider_id: "openai".into(),
+        model_id: "gpt-6.1-sol".into(),
+        ..athena_context::CacheTelemetry::default()
+    };
+    for (tier, expected) in [
+        (None, 1.9),
+        (Some(ServiceTier::Flex), 0.95),
+        (Some(ServiceTier::Standard), 1.9),
+        (Some(ServiceTier::Fast), 3.8),
+        (Some(ServiceTier::Ultrafast), 11.4),
+    ] {
+        telemetry.service_tier = tier;
+        assert!((estimated_cached_savings(&telemetry, 1_000_000) - expected).abs() < 1e-12);
+    }
+    assert_eq!(cached_input_fraction(0, 10), 0.0);
+    assert_eq!(cached_input_fraction(100, 25), 0.25);
+    assert_eq!(cached_input_fraction(100, 200), 1.0);
+    telemetry.model_id = "unknown".into();
+    assert_eq!(estimated_cached_savings(&telemetry, u64::MAX), 0.0);
+    telemetry.cost_usd = f64::NAN;
+    telemetry.estimated_savings_usd = f64::INFINITY;
+    let sanitized = snapshot("sanitized", &telemetry);
+    assert_eq!(sanitized.total_cost_usd, 0.0);
+    assert_eq!(sanitized.estimated_savings_usd, f64::MAX);
+    assert!(serde_json::to_string(&sanitized).is_ok());
+    telemetry.input_tokens = u64::MAX;
+    telemetry.cached_input_tokens = u64::MAX;
+    telemetry.output_tokens = u64::MAX;
+    telemetry.prefix_invalidations = u64::MAX;
+    telemetry.cost_usd = f64::MAX;
+    telemetry.estimated_savings_usd = f64::MAX;
+    let total = session_snapshot("saturated", [&telemetry, &telemetry]);
+    assert_eq!(total.total_input_tokens, u64::MAX);
+    assert_eq!(total.total_cached_tokens, u64::MAX);
+    assert_eq!(total.total_output_tokens, u64::MAX);
+    assert_eq!(total.prefix_invalidations, u64::MAX);
+    assert_eq!(total.total_cost_usd, f64::MAX);
+    assert_eq!(total.estimated_savings_usd, f64::MAX);
+}
+
+#[tokio::test]
+async fn context_engine_trait_aggregates_session_models_and_reports_unlimited_defaults() {
+    let engine = AthenaContextEngine::new();
+    let policy = engine.budget_policy();
+    assert_eq!(policy.max_session_cost_usd, None);
+    assert_eq!(policy.max_session_tokens, None);
+    let history = vec![turn(
+        "one",
+        "a conversation large enough to exceed one token",
+    )];
+    assert_eq!(
+        ContextEngine::estimate_token_pressure(&engine, &history, 1),
+        1.0
+    );
+    assert_eq!(
+        ContextEngine::estimate_token_pressure(&engine, &[], 100),
+        0.0
+    );
+    assert_eq!(
+        ContextEngine::estimate_token_pressure(&engine, &history, 0),
+        0.0
+    );
+    assert!(ContextEngine::cache_telemetry(&engine, "unobserved").is_none());
+
+    let mut openai = ModelTarget::gpt_6_1_sol_default();
+    openai.service_tier = Some(ServiceTier::Standard);
+    for instructions in ["initial prefix", "changed prefix"] {
+        ContextEngine::assemble_request(
+            &engine,
+            "trait-session",
+            &openai,
+            instructions,
+            "repo",
+            vec![],
+            history.clone(),
+            None,
+        );
+    }
+    ContextEngine::record_usage(&engine, "trait-session", 100, 40, 10, 0.1);
+    let mut anthropic = openai.clone();
+    anthropic.provider_id = "anthropic".into();
+    anthropic.model_id = "claude-sonnet".into();
+    anthropic.wire_protocol = WireProtocol::AnthropicMessages;
+    for instructions in ["initial prefix", "changed prefix"] {
+        ContextEngine::assemble_request(
+            &engine,
+            "trait-session",
+            &anthropic,
+            instructions,
+            "repo",
+            vec![],
+            history.clone(),
+            None,
+        );
+    }
+    ContextEngine::record_usage(&engine, "trait-session", 200, 100, 20, 0.3);
+    let cumulative = ContextEngine::cache_telemetry(&engine, "trait-session").unwrap();
+    assert_eq!(cumulative.total_input_tokens, 300);
+    assert_eq!(cumulative.total_cached_tokens, 140);
+    assert_eq!(cumulative.total_output_tokens, 30);
+    assert!((cumulative.total_cost_usd - 0.4).abs() < 1e-12);
+    assert!((cumulative.estimated_savings_usd - 0.000346).abs() < 1e-12);
+    assert_eq!(cumulative.prefix_invalidations, 2);
+    assert_eq!(
+        engine
+            .target_cache_telemetry("trait-session", &openai)
+            .unwrap()
+            .input_tokens,
+        100
+    );
+    assert_eq!(
+        engine
+            .target_cache_telemetry("trait-session", &anthropic)
+            .unwrap()
+            .input_tokens,
+        200
+    );
+
+    let output = context_tool(&engine, "context_inspect")
+        .execute(json!({}), &execution_context("trait-session"))
+        .await
+        .unwrap();
+    let inspect: Value = serde_json::from_str(&output.output).unwrap();
+    let guards = &inspect["session_guardrails"];
+    assert!(guards["max_session_cost_usd"].is_null());
+    assert!(guards["max_session_tokens"].is_null());
+    assert_eq!(guards["max_session_cost_configuration_valid"], true);
+    assert_eq!(guards["max_session_cost_exceeded"], false);
+    assert_eq!(guards["max_session_tokens_exceeded"], false);
+    assert_eq!(guards["cumulative_session_tokens"], 330);
 }

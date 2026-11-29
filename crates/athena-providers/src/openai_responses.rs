@@ -1,8 +1,8 @@
 use crate::{sse, transport, vault::TokenPricing};
 use async_trait::async_trait;
 use athena_contract::{
-    AthenaError, CompactionResult, ContentBlock, DeltaStream, ModelInvocationRequest,
-    ProviderAdapter, StreamDelta, TurnRole, WireProtocol,
+    AthenaError, CompactionResult, ContentBlock, DeltaStream, DiscoveredModel,
+    ModelInvocationRequest, ProviderAdapter, StreamDelta, TurnRole, WireProtocol,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -422,7 +422,7 @@ impl ResponsesParser {
                         "stream terminated: {}",
                         value["type"].as_str().unwrap_or("error")
                     ),
-                })
+                });
             }
             _ => {}
         }
@@ -470,6 +470,24 @@ impl ProviderAdapter for OpenaiResponsesAdapter {
     async fn compact(&self, req: ModelInvocationRequest) -> Result<CompactionResult, AthenaError> {
         self.compact_with_key(req, std::env::var("OPENAI_API_KEY").ok().as_deref())
             .await
+    }
+    async fn discover_models(
+        &self,
+        base_url: Option<&str>,
+    ) -> Result<Vec<DiscoveredModel>, AthenaError> {
+        let key = std::env::var("OPENAI_API_KEY").ok();
+        let models = crate::discovery::discover_models(
+            &self.client,
+            base_url,
+            key.as_deref(),
+            &Default::default(),
+        )
+        .await?;
+        Ok(crate::discovery::into_contract_models(
+            "openai",
+            WireProtocol::OpenaiResponses,
+            models,
+        ))
     }
 }
 

@@ -46,7 +46,7 @@ pub async fn run(mut session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKe
     loop {
         tokio::select! {
             _ = ticks.tick() => {
-                if state.dirty { terminal.draw(|frame| render(frame, &state))?; state.frame_rendered(); }
+                if state.dirty || state.active_tool.is_some() { terminal.draw(|frame| render(frame, &state))?; state.frame_rendered(); }
             }
             Some((id, message)) = rx.recv() => {
                 if id == generation { match message {
@@ -97,6 +97,7 @@ pub async fn run(mut session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKe
     active.cancel(); terminal.show_cursor()?; Ok(())
 }
 async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn HarnessSession>, kernel: &Arc<dyn HarnessKernel>, protocols: &Arc<AthenaProtocolHub>) -> anyhow::Result<()> {
+    let wave2_help = matches!(&action, Action::Help);
     match action {
         Action::Approve(id, decision) => { session.resolve_approval(&id, decision).await?; state.pending_approvals.retain(|request| request.id != id); }
         Action::Model(model) => {
@@ -139,9 +140,59 @@ async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn Ha
             let text = results.into_iter().map(|s| format!("{} {} ({})\n", s.session_id, s.title, s.cwd.display())).collect::<String>();
             state.push(SegmentKind::Notice, if text.is_empty() { "No matching sessions.\n".into() } else { text });
         }
-        Action::Help => state.push(SegmentKind::Notice, "/model <profile|model> · /gear <effort> [tier] · /undo · /fork [turn] · /worktree [name] · /approvals · /skills · /search <query> · /help · /exit\nEsc interrupt · y allow once · p allow prefix · n deny · Alt+Enter/Ctrl+J newline · Tab toggle thinking\n"),
+        Action::Inspector => {
+            state.inspector_visible = !state.inspector_visible;
+            state.push(SegmentKind::Notice, if state.inspector_visible { "Inspector opened.\n" } else { "Inspector closed.\n" });
+        }
+        Action::Swarm => {
+            state.inspector_visible = true;
+            state.push(SegmentKind::Notice, "Swarm inspector opened. Use `athena swarm --spec-file <JSON>` for structured fan-out.\n");
+        }
+        Action::Models => {
+            let config = crate::config::AthenaConfig::load(&state.cwd)?;
+            let details = config.profiles.iter().map(|(name, profile)| format!("{name}: {} / {} ({:?})\n", profile.provider, profile.model, profile.protocol)).collect::<String>();
+            state.push(SegmentKind::Notice, if details.is_empty() { "No configured profiles.\n".into() } else { details });
+        }
+        Action::Export(format) => {
+            let (format, extension) = match format.as_str() {
+                "atropos" | "atropos_jsonl" => (athena_contract::TrajectoryFormat::AtroposJsonl, "jsonl"),
+                "openhands" | "openhands_jsonl" => (athena_contract::TrajectoryFormat::OpenhandsJsonl, "jsonl"),
+                "markdown" => (athena_contract::TrajectoryFormat::Markdown, "md"),
+                _ => anyhow::bail!("format must be atropos, openhands, or markdown"),
+            };
+            let trajectory = kernel.export_trajectory(&state.session_id, format).await?;
+            let directory = state.cwd.join(".agents/exports");
+            std::fs::create_dir_all(&directory)?;
+            let file_id: String = state.session_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect();
+            let path = directory.join(format!("{}.{}", file_id, extension));
+            std::fs::write(&path, trajectory.as_bytes())?;
+            state.push(SegmentKind::Notice, format!("Exported {} bytes to {}.\n", trajectory.len(), path.display()));
+        }
+        Action::Cron => {
+            let store = athena_protocols::cron::CronStore::at_workspace(&state.cwd);
+            let jobs = store.list().await?;
+            let listing = jobs.iter().map(|job| format!("{} {} [{}] {}\n", job.id, job.name, job.cron, if job.enabled { "enabled" } else { "disabled" })).collect::<String>();
+            state.push(SegmentKind::Notice, if listing.is_empty() { "No scheduled jobs. Use `athena cron add` to create one.\n".into() } else { listing });
+        }
+        Action::Gateway => state.push(SegmentKind::Notice, "Gateway control plane: `athena gateway serve --bind 127.0.0.1:7878`; set ATHENA_GATEWAY_TOKEN for bearer authentication.\n"),
+        Action::Compact => state.push(SegmentKind::Notice, "Compaction is managed by the active model context engine when context pressure requires it.\n"),
+        Action::Checkpoint => {
+            state.push(SegmentKind::Notice, state.checkpoint.as_deref().map_or("No checkpoint has been created yet.\n".into(), |sha| format!("Checkpoint {sha}\n")));
+        }
+        Action::Verify => {
+            state.verification_status = "requested".into();
+            state.push(SegmentKind::Notice, "Verification requested; the active session will report its gate result.\n");
+        }
+        Action::Tools => {
+            state.push(SegmentKind::Notice, state.active_tool.as_deref().map_or("No active tool call.\n".into(), |tool| format!("Active tool: {tool}\n")));
+        }
+        Action::Cache => {
+            state.push(SegmentKind::Notice, format!("Cache hit {:.1}% · estimated savings ${:.5}\n", state.cache_hit_percent(), state.estimated_savings_usd));
+        }
+        Action::Help => state.push(SegmentKind::Notice, "/model <profile|model> · /gear <effort> [tier] · /undo · /fork [turn] · /worktree [name] · /approvals · /skills · /search <query> · /inspect · /checkpoint · /verify · /tools · /cache · /help · /exit\nEsc interrupt · y allow once · p allow prefix · n deny · Alt+Enter/Ctrl+J newline · Tab toggle thinking\n"),
         _ => {}
     }
+    if wave2_help { state.push(SegmentKind::Notice, "/models Â· /swarm Â· /export <atropos|openhands|markdown> Â· /cron Â· /gateway Â· /compact hint\n"); }
     state.dirty = true; Ok(())
 }
 fn clean(text: &str) -> String { text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect() }
@@ -150,10 +201,16 @@ pub fn render(frame: &mut Frame<'_>, state: &TuiState) {
     let areas = Layout::vertical([Constraint::Length(4), Constraint::Min(1), Constraint::Length(if state.pending_approvals.is_empty() { 1 } else { 4 }), Constraint::Length(composer_height)]).split(frame.area());
     let effort = state.target.reasoning_effort.map(|v| v.as_api_str()).unwrap_or("default");
     let tier = state.target.service_tier.map(|v| v.as_api_str()).unwrap_or("default");
-    let status = format!("{} | effort {effort} | tier {tier} | {}\nIn {} · Out {} · Cached {} ({:.1}%) · ${:.5} · Approvals {}\n{}{}",
-        state.target.model_id, if state.busy { "running" } else { "ready" }, state.input_tokens, state.output_tokens, state.cached_tokens, state.cache_hit_percent(), state.cost_usd, state.pending_approvals.len(),
-        clean(&state.cwd.display().to_string()), if state.worktree.is_some() { " [worktree]" } else { "" });
-    frame.render_widget(Paragraph::new(status).style(Style::default().fg(Color::Cyan)), areas[0]);
+    let status = format!("{} | effort {effort} | tier {tier} | {} | verify {}\nIn {} · Out {} · Cached {} ({:.1}%) · ${:.5} saved ${:.5} · Approvals {}\n{}{}{}",
+        state.target.model_id, if state.busy { "running" } else { "ready" }, state.verification_status,
+        state.input_tokens, state.output_tokens, state.cached_tokens, state.cache_hit_percent(), state.cost_usd, state.estimated_savings_usd, state.pending_approvals.len(),
+        clean(&state.cwd.display().to_string()), if state.worktree.is_some() { " [worktree]" } else { "" }, if state.inspector_visible { " [inspector]" } else { "" });
+    let active_tool = state.active_tool.as_deref().unwrap_or("idle");
+    let spinner = ["◐", "◓", "◑", "◒"][state.frames_drawn % 4];
+    let checkpoint = state.checkpoints.last().map(|sha| sha.chars().take(8).collect::<String>()).unwrap_or_else(|| "none".into());
+    let status = format!("{status} | tool {}{active_tool} | Checkpoints {} | latest {checkpoint}", if state.active_tool.is_some() { spinner } else { "" }, state.checkpoints.len());
+    let status_color = if state.verification_status == "failed" { Color::Red } else { Color::Cyan };
+    frame.render_widget(Paragraph::new(status).style(Style::default().fg(status_color)), areas[0]);
     let mut lines = Vec::new();
     for segment in &state.transcript {
         if segment.kind == SegmentKind::Thinking && !state.thinking_visible { lines.push(Line::styled("[thinking summary collapsed · Tab to expand]", Style::default().fg(Color::DarkGray))); continue; }
@@ -179,4 +236,14 @@ pub fn render(frame: &mut Frame<'_>, state: &TuiState) {
         frame.render_widget(Paragraph::new(palette).style(Style::default().fg(Color::DarkGray)), areas[2]);
     }
     frame.render_widget(Paragraph::new(clean(&state.composer)).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title("Message")), areas[3]);
+    if state.inspector_visible {
+        use ratatui::widgets::Clear;
+        let area = frame.area();
+        let popup = ratatui::layout::Rect { x: area.x + area.width / 6, y: area.y + area.height / 6, width: area.width * 2 / 3, height: area.height * 2 / 3 };
+        let checkpoints = state.checkpoints.iter().rev().take(8).map(|sha| format!("- {sha}\n")).collect::<String>();
+        let checkpoints = if checkpoints.is_empty() { "(none)\n" } else { &checkpoints };
+        let text = format!("Swarm & Checkpoints\nSession: {}\nModel: {}\nVerification: {}\nPending approvals: {}\nRecent checkpoints:\n{}", state.session_id, state.target.model_id, state.verification_status, state.pending_approvals.len(), checkpoints);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("Inspector · Ctrl+S / /swarm")).wrap(Wrap { trim: false }), popup);
+    }
 }

@@ -20,10 +20,154 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReade
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
+/// Keep the JSON argument below common Windows command-line and Unix per-argument limits.
+const DEFAULT_SDK_REQUEST_LIMIT: usize = 20 * 1024;
+
+#[cfg(any(windows, test))]
+const WINDOWS_COMMAND_LINE_LIMIT: usize = 32_767;
+
+/// Count UTF-16 units after the quoting used for ordinary Windows process args.
+/// Runs of backslashes are doubled before a quote and before a closing quote.
+#[cfg(any(windows, test))]
+fn windows_quoted_arg_units(value: impl IntoIterator<Item = u16>, force_quotes: bool) -> usize {
+    let units: Vec<_> = value.into_iter().collect();
+    let quoted =
+        force_quotes || units.is_empty() || units.iter().any(|&unit| matches!(unit, 9 | 32));
+    let mut count = if quoted { 2usize } else { 0usize };
+    let mut backslashes = 0usize;
+    for unit in units {
+        if unit == 92 {
+            backslashes = backslashes.saturating_add(1);
+            continue;
+        }
+        let escaped = if unit == 34 {
+            backslashes.saturating_mul(2).saturating_add(2)
+        } else {
+            backslashes.saturating_add(1)
+        };
+        count = count.saturating_add(escaped);
+        backslashes = 0;
+    }
+    count.saturating_add(if quoted {
+        backslashes.saturating_mul(2)
+    } else {
+        backslashes
+    })
+}
+
+#[cfg(any(windows, test))]
+fn windows_command_line_units(
+    executable: impl IntoIterator<Item = u16>,
+    arguments: &[String],
+) -> usize {
+    // The executable is always quoted; include every separator and the NUL.
+    arguments.iter().fold(
+        windows_quoted_arg_units(executable, true).saturating_add(1),
+        |count, argument| {
+            count
+                .saturating_add(1)
+                .saturating_add(windows_quoted_arg_units(argument.encode_utf16(), false))
+        },
+    )
+}
+
+#[cfg(windows)]
+fn validate_windows_command_line(
+    executable: &std::ffi::OsStr,
+    arguments: &[String],
+) -> Result<(), AthenaError> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let count = windows_command_line_units(executable.encode_wide(), arguments);
+    if count > WINDOWS_COMMAND_LINE_LIMIT {
+        return Err(AthenaError::Config(format!(
+            "quoted Antigravity SDK Windows command line requires {count} UTF-16 units, exceeding the {WINDOWS_COMMAND_LINE_LIMIT}-unit limit including its terminating NUL"
+        )));
+    }
+    Ok(())
+}
+
+/// Embedded bridge for the optional google.antigravity Python SDK.
+const ANTIGRAVITY_SDK_SCRIPT: &str = r#"
+import asyncio, json, sys
+from collections.abc import Mapping
+
+def emit(value):
+    sys.stdout.write(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str) + "\n")
+    sys.stdout.flush()
+
+def text_of(block):
+    if block.get("type", "") == "text": return block.get("text", "")
+    # Foreign signed/opaque blocks cannot be natively resumed by this SDK.
+    # Preserve the complete block, including signatures and tool linkage.
+    return json.dumps(block, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+def value_of(obj, *names, default=None):
+    for name in names:
+        value = obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
+        if value is not None: return value
+    return default
+
+async def main():
+    try:
+        from google.antigravity import Agent, LocalAgentConfig
+    except Exception as exc:
+        emit({"type":"error", "code":"antigravity_sdk_unavailable", "message":"Could not load google.antigravity Agent and LocalAgentConfig", "exception_type":type(exc).__name__})
+        return 2
+    try:
+        request = json.loads(sys.argv[1])
+        target = request.get("target", {})
+        system_parts = [text_of(block) for block in request.get("static_system_blocks", [])]
+        tools = request.get("tools", [])
+        if tools:
+            system_parts.append("Harness tool schemas (report matching calls through the SDK tool-call stream):\n" + json.dumps(tools, ensure_ascii=False))
+        system = "\n\n".join(part for part in system_parts if part)
+        lines = []
+        for turn in request.get("turns", []):
+            role = turn.get("role", "unknown")
+            body = "\n".join(text for text in (text_of(block) for block in turn.get("blocks", [])) if text)
+            if body:
+                lines.append("[" + role + "]\n" + body)
+        prompt = "\n\n".join(lines)
+        if not prompt:
+            prompt = "Continue the session using the supplied instructions."
+        config = LocalAgentConfig(model=target.get("model_id"), system_instructions=system)
+        async with Agent(config=config) as agent:
+            response = await agent.chat(prompt)
+            async def text_stream():
+                async for chunk in response:
+                    text = chunk if isinstance(chunk, str) else value_of(chunk, "text", "content", default="")
+                    if text: emit({"type":"text_delta", "delta":str(text)})
+            async def thinking_stream():
+                async for thought in response.thoughts:
+                    text = thought if isinstance(thought, str) else value_of(thought, "text", "content", default=str(thought))
+                    signature = value_of(thought, "signature")
+                    emit({"type":"thinking_delta", "delta":str(text or ""), "signature":signature})
+            async def tool_stream():
+                index = 0
+                async for call in response.tool_calls:
+                    name = value_of(call, "name", "tool_name", default="unknown")
+                    args = value_of(call, "args", "arguments", "input", default={})
+                    if isinstance(args, Mapping): args = dict(args)
+                    elif hasattr(args, "model_dump"): args = args.model_dump(mode="json")
+                    elif hasattr(args, "to_dict"): args = args.to_dict()
+                    call_id = value_of(call, "id", "call_id", default="antigravity-tool-" + str(index))
+                    emit({"type":"tool_call", "id":str(call_id), "name":str(name), "args":args})
+                    index += 1
+            await asyncio.gather(text_stream(), thinking_stream(), tool_stream())
+        return 0
+    except Exception as exc:
+        emit({"type":"error", "code":"antigravity_sdk_request_failed", "message":"Antigravity SDK request failed", "exception_type":type(exc).__name__})
+        return 1
+
+raise SystemExit(asyncio.run(main()))
+"#;
+
 /// Supported authenticated CLI command dialects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CliKind {
     Antigravity,
+    AntigravitySdk,
     Claude,
     Codex,
 }
@@ -36,6 +180,7 @@ impl CliKind {
             .as_str()
         {
             "agy" | "antigravity" | "google-antigravity" => Some(Self::Antigravity),
+            "agy-sdk" | "antigravity-sdk" | "google-antigravity-sdk" => Some(Self::AntigravitySdk),
             "claude" | "anthropic" | "claude-cli" => Some(Self::Claude),
             "codex" | "openai" | "codex-cli" => Some(Self::Codex),
             _ => None,
@@ -45,6 +190,7 @@ impl CliKind {
     fn executable(self) -> &'static str {
         match self {
             Self::Antigravity => "agy",
+            Self::AntigravitySdk => "python",
             Self::Claude => "claude",
             Self::Codex => "codex",
         }
@@ -59,6 +205,12 @@ impl CliKind {
                 "stream-json".into(),
             ],
             Self::Codex => vec!["exec".into(), "--json".into(), prompt],
+            Self::AntigravitySdk => vec![
+                "-u".into(),
+                "-c".into(),
+                ANTIGRAVITY_SDK_SCRIPT.into(),
+                prompt,
+            ],
         }
     }
 }
@@ -71,6 +223,10 @@ pub struct CliBridge {
     post_eof_timeout: Duration,
     stderr_limit: usize,
     max_line_bytes: usize,
+    python_interpreter: Option<PathBuf>,
+    python_path: Option<PathBuf>,
+    sdk_request_limit: usize,
+    sdk_script_override: Option<String>,
 }
 
 impl Default for CliBridge {
@@ -81,6 +237,10 @@ impl Default for CliBridge {
             post_eof_timeout: Duration::from_secs(2),
             stderr_limit: 64 * 1024,
             max_line_bytes: 16 * 1024 * 1024,
+            python_interpreter: None,
+            python_path: None,
+            sdk_request_limit: DEFAULT_SDK_REQUEST_LIMIT,
+            sdk_script_override: None,
         }
     }
 }
@@ -120,6 +280,24 @@ impl CliBridge {
         self
     }
 
+    /// Override the Python interpreter used only by the Antigravity SDK dialect.
+    pub fn with_python_interpreter(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.python_interpreter = Some(executable.into());
+        self
+    }
+
+    /// Add an optional import search path for the child Python interpreter.
+    pub fn with_python_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.python_path = Some(path.into());
+        self
+    }
+
+    /// Set the serialized request cap, clamped to a portable process-argument limit.
+    pub fn with_sdk_request_limit(mut self, bytes: usize) -> Self {
+        self.sdk_request_limit = bytes.clamp(1, DEFAULT_SDK_REQUEST_LIMIT);
+        self
+    }
+
     fn command(&self, req: &ModelInvocationRequest) -> Result<Command, AthenaError> {
         let kind = self
             .kind
@@ -132,22 +310,59 @@ impl CliBridge {
                 ))
             })?;
         // Preserve every block, including opaque reasoning and signed thinking.
-        let prompt = serde_json::to_string(&json!({
-            "system": req.static_system_blocks,
-            "tools": req.tools,
-            "conversation": req.turns,
-        }))?;
-        let executable = self
-            .executables
-            .get(&kind)
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from(kind.executable()));
+        let (executable, arguments) = if kind == CliKind::AntigravitySdk {
+            let serialized = serde_json::to_vec(req)?;
+            let character_count = String::from_utf8_lossy(&serialized).encode_utf16().count();
+            if character_count > self.sdk_request_limit {
+                return Err(AthenaError::Config(format!(
+                    "serialized Antigravity SDK request exceeds the {}-character process argument limit",
+                    self.sdk_request_limit
+                )));
+            }
+            let serialized = String::from_utf8(serialized).map_err(|error| {
+                AthenaError::Config(format!("request JSON was not UTF-8: {error}"))
+            })?;
+            let script = self
+                .sdk_script_override
+                .as_deref()
+                .unwrap_or(ANTIGRAVITY_SDK_SCRIPT);
+            let executable = self
+                .python_interpreter
+                .clone()
+                .or_else(|| self.executables.get(&kind).cloned())
+                .unwrap_or_else(|| PathBuf::from("python"));
+            (
+                executable,
+                vec!["-u".into(), "-c".into(), script.into(), serialized],
+            )
+        } else {
+            let prompt = serde_json::to_string(&json!({
+                "system": req.static_system_blocks,
+                "tools": req.tools,
+                "conversation": req.turns,
+            }))?;
+            let executable = self
+                .executables
+                .get(&kind)
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(kind.executable()));
+            (executable, kind.arguments(prompt))
+        };
+        #[cfg(windows)]
+        if kind == CliKind::AntigravitySdk {
+            validate_windows_command_line(executable.as_os_str(), &arguments)?;
+        }
         let mut command = Command::new(executable);
-        command.args(kind.arguments(prompt));
+        command.args(arguments);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if kind == CliKind::AntigravitySdk {
+            if let Some(path) = &self.python_path {
+                command.env("PYTHONPATH", path);
+            }
+        }
         command.kill_on_drop(true);
         Ok(command)
     }
@@ -250,7 +465,7 @@ impl CliStreamState {
                     let status = match status {
                         Ok(Ok(status)) => status,
                         Ok(Err(error)) => {
-                            return Some(Err(provider_error(&self.provider, error.to_string())))
+                            return Some(Err(provider_error(&self.provider, error.to_string())));
                         }
                         Err(_) => {
                             let _ = self.child.start_kill();
@@ -817,6 +1032,7 @@ pub fn parse_cli_line(line: &str) -> Result<Vec<StreamDelta>, AthenaError> {
 mod tests {
     use super::*;
     use athena_contract::ModelTarget;
+    use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
 
     fn request(provider: &str) -> ModelInvocationRequest {
@@ -852,6 +1068,245 @@ mod tests {
             .expect("command");
         assert_eq!(command.as_std().get_program(), "claude");
         assert_eq!(command.as_std().get_args().count(), 4);
+    }
+
+    #[test]
+    fn antigravity_sdk_aliases_use_bounded_serialized_request_argument() {
+        for alias in ["agy-sdk", "antigravity-sdk", "google-antigravity-sdk"] {
+            assert_eq!(CliKind::parse(alias), Some(CliKind::AntigravitySdk));
+        }
+        let bridge = CliBridge::new().with_python_interpreter("python");
+        let command = bridge.command(&request("agy-sdk")).expect("sdk command");
+        assert_eq!(command.as_std().get_program(), "python");
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(args[0], "-u");
+        assert_eq!(args[1], "-c");
+        assert!(args[2].to_string_lossy().contains("google.antigravity"));
+        let serialized: Value = serde_json::from_str(args[3].to_str().expect("json argument"))
+            .expect("serialized request");
+        assert_eq!(serialized["session_id"], "session");
+        let limited = CliBridge::new().with_sdk_request_limit(1);
+        assert!(limited.command(&request("agy-sdk")).is_err());
+    }
+
+    #[test]
+    fn windows_command_line_accounts_for_escaping_and_utf16_boundary() {
+        assert_eq!(windows_quoted_arg_units("".encode_utf16(), false), 2);
+        assert_eq!(windows_quoted_arg_units(r#"a\"b"#.encode_utf16(), false), 6);
+        assert_eq!(windows_quoted_arg_units("a b\\".encode_utf16(), false), 7);
+        let mut argument = format!("{}é", "😀".repeat(16_380));
+        assert_eq!(
+            windows_command_line_units("py".encode_utf16(), &[argument.clone()]),
+            WINDOWS_COMMAND_LINE_LIMIT
+        );
+        argument.push('界');
+        assert_eq!(
+            windows_command_line_units("py".encode_utf16(), &[argument]),
+            WINDOWS_COMMAND_LINE_LIMIT + 1
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sdk_quote_heavy_argument_is_rejected_before_process_spawn() {
+        let mut req = request("agy-sdk");
+        req.turns.push(athena_contract::ConversationTurn {
+            id: "escaped-turn".into(),
+            parent_id: None,
+            role: athena_contract::TurnRole::User,
+            blocks: vec![athena_contract::ContentBlock::Text {
+                text: r#"\""#.repeat(4_300),
+                cache_control: None,
+            }],
+            created_at: chrono::Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        });
+        assert!(
+            serde_json::to_string(&req).unwrap().encode_utf16().count() < DEFAULT_SDK_REQUEST_LIMIT
+        );
+        match CliBridge::new().command(&req) {
+            Err(AthenaError::Config(message)) => {
+                assert!(message.contains("Windows command line"), "{message}");
+            }
+            _ => panic!("quote-heavy SDK request must fail before spawning Python"),
+        }
+    }
+
+    fn find_python() -> Option<PathBuf> {
+        let configured = std::env::var_os("ATHENA_TEST_PYTHON").map(PathBuf::from);
+        let candidates = configured
+            .into_iter()
+            .chain([PathBuf::from("python"), PathBuf::from("python3")]);
+        candidates.into_iter().find(|path| {
+            std::process::Command::new(path)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
+    }
+
+    #[tokio::test]
+    async fn embedded_antigravity_sdk_uses_mock_package_and_normalizes_streams() {
+        let Some(python) = find_python() else {
+            eprintln!("skipping Antigravity SDK process test: Python interpreter unavailable");
+            return;
+        };
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let package = temp.path().join("google").join("antigravity");
+        std::fs::create_dir_all(&package).expect("fake package directory");
+        std::fs::write(temp.path().join("google").join("__init__.py"), "").expect("package init");
+        std::fs::write(
+            package.join("__init__.py"),
+            r#"
+import json
+from collections import UserDict
+from types import SimpleNamespace
+
+class LocalAgentConfig:
+    def __init__(self, model, system_instructions):
+        self.model = model
+        self.system_instructions = system_instructions
+
+class Response:
+    def __init__(self):
+        self.values = iter(["sdk answer", {"text":"dict answer"}, UserDict({"content":"mapping answer"})])
+    def __aiter__(self): return self
+    async def __anext__(self):
+        try: return next(self.values)
+        except StopIteration: raise StopAsyncIteration
+    @property
+    def thoughts(self):
+        async def values():
+            yield SimpleNamespace(text="sdk reasoning", signature="signed-thought")
+            yield {"content":"dict reasoning", "signature":"dict-signature"}
+            yield UserDict({"text":"mapping reasoning", "signature":"mapping-signature"})
+        return values()
+    @property
+    def tool_calls(self):
+        async def values():
+            yield SimpleNamespace(id="sdk-call-1", name="lookup", args={"q": "rust"})
+            yield {"call_id":"dict-call", "tool_name":"dict_lookup", "arguments":{"q":"python"}}
+            yield UserDict({"id":"mapping-call", "name":"mapping_lookup", "input":UserDict({"q":"mapping"})})
+        return values()
+
+class Agent:
+    def __init__(self, config): self.config = config
+    async def __aenter__(self): return self
+    async def __aexit__(self, *args): return False
+    async def chat(self, prompt):
+        assert self.config.model == "gpt-6.1-sol"
+        assert "[user]" in prompt and "preserved turn" in prompt
+        assert json.loads(self.config.system_instructions) == {
+            "type":"thinking", "text":"system thought", "signature":"system-signature"
+        }
+        blocks = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
+        assert blocks == [
+            {"type":"thinking", "text":"prior thought\nretained", "signature":"thinking-signature"},
+            {"type":"encrypted_reasoning", "encrypted_content":"opaque+/=payload"},
+            {"type":"compaction", "payload":"signed compact payload", "signature":"compaction-signature"},
+            {"type":"tool_use", "id":"prior-call", "name":"lookup", "args":{"q":"history"}},
+            {"type":"tool_result", "tool_call_id":"prior-call", "tool_name":"lookup",
+             "content":"lookup failed\nretained", "is_error":True, "cache_control":"ephemeral1h"},
+        ]
+        for line in prompt.splitlines():
+            if line.startswith("{"):
+                assert line == json.dumps(json.loads(line), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return Response()
+"#,
+        )
+        .expect("fake SDK fixture");
+
+        let mut req = request("google-antigravity-sdk");
+        req.static_system_blocks
+            .push(athena_contract::ContentBlock::Thinking {
+                text: "system thought".into(),
+                signature: Some("system-signature".into()),
+            });
+        req.turns.push(athena_contract::ConversationTurn {
+            id: "turn-1".into(),
+            parent_id: None,
+            role: athena_contract::TurnRole::User,
+            blocks: vec![
+                athena_contract::ContentBlock::Text {
+                    text: "preserved turn".into(),
+                    cache_control: None,
+                },
+                athena_contract::ContentBlock::Thinking {
+                    text: "prior thought\nretained".into(),
+                    signature: Some("thinking-signature".into()),
+                },
+                athena_contract::ContentBlock::EncryptedReasoning {
+                    encrypted_content: "opaque+/=payload".into(),
+                },
+                athena_contract::ContentBlock::Compaction {
+                    payload: "signed compact payload".into(),
+                    signature: Some("compaction-signature".into()),
+                },
+                athena_contract::ContentBlock::ToolUse {
+                    id: "prior-call".into(),
+                    name: "lookup".into(),
+                    args: json!({"q":"history"}),
+                },
+                athena_contract::ContentBlock::ToolResult {
+                    tool_call_id: "prior-call".into(),
+                    tool_name: "lookup".into(),
+                    content: "lookup failed\nretained".into(),
+                    is_error: true,
+                    cache_control: Some(athena_contract::CacheControl::Ephemeral1h),
+                },
+            ],
+            created_at: chrono::Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        });
+        let bridge = CliBridge::new()
+            .with_python_interpreter(python)
+            .with_python_path(temp.path());
+        let mut stream = bridge.stream(req).await.expect("spawn SDK bridge");
+        let mut deltas = Vec::new();
+        while let Some(delta) = stream.next().await {
+            deltas.push(delta.expect("SDK NDJSON event"));
+        }
+        assert!(deltas.contains(&StreamDelta::TextDelta {
+            delta: "sdk answer".into()
+        }));
+        assert!(deltas.contains(&StreamDelta::ThinkingDelta {
+            delta: "sdk reasoning".into(),
+            signature: Some("signed-thought".into())
+        }));
+        assert!(deltas.contains(&StreamDelta::ToolCall {
+            id: "sdk-call-1".into(),
+            name: "lookup".into(),
+            args: json!({"q": "rust"})
+        }));
+        for text in ["dict answer", "mapping answer"] {
+            assert!(deltas.contains(&StreamDelta::TextDelta { delta: text.into() }));
+        }
+        for (text, signature) in [
+            ("dict reasoning", "dict-signature"),
+            ("mapping reasoning", "mapping-signature"),
+        ] {
+            assert!(deltas.contains(&StreamDelta::ThinkingDelta {
+                delta: text.into(),
+                signature: Some(signature.into()),
+            }));
+        }
+        for (id, name, query) in [
+            ("dict-call", "dict_lookup", "python"),
+            ("mapping-call", "mapping_lookup", "mapping"),
+        ] {
+            assert!(deltas.contains(&StreamDelta::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                args: json!({"q":query}),
+            }));
+        }
+        assert!(matches!(
+            deltas.last(),
+            Some(StreamDelta::ResponseMeta { .. })
+        ));
     }
 
     #[test]

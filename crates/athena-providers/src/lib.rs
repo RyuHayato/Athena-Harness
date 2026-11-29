@@ -1,6 +1,8 @@
 ﻿//! Streaming provider adapters, authenticated CLI bridges and pooled routing.
 pub mod anthropic_messages;
+pub mod cascade;
 pub mod cli_bridge;
+pub mod discovery;
 pub mod openai_compat;
 pub mod openai_responses;
 pub mod router;

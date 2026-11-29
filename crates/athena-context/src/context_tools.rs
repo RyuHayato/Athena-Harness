@@ -3,17 +3,54 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
+use crate::assembler::prefix_fingerprint;
+use crate::budget::{estimate_budget, BudgetEstimate, BudgetPolicy, TurnBudget};
+use crate::telemetry::{
+    cached_input_fraction, estimated_cached_savings, finite_saturating_add, savings_basis,
+};
 use async_trait::async_trait;
 use athena_contract::{
-    AthenaError, CompactionResult, ContentBlock, ConversationTurn, ModelTarget, Tool,
-    ToolExecutionContext, ToolOutput, ToolSchema, TurnRole, WireProtocol,
+    AthenaError, CacheTelemetrySnapshot, CompactionResult, ContentBlock, ConversationTurn,
+    ModelInvocationRequest, ModelTarget, ServiceTier, Tool, ToolExecutionContext, ToolOutput,
+    ToolSchema, TurnRole, WireProtocol,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const DEFAULT_COMPACTION_INTERVAL: usize = 60;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CacheTelemetry {
+    pub target_key: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub wire_protocol: Option<WireProtocol>,
+    pub service_tier: Option<ServiceTier>,
+    pub estimated_savings_basis: String,
+    pub latest_prefix_fingerprint: Option<String>,
+    pub prefix_invalidations: u64,
+    pub request_count: u64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub estimated_savings_usd: f64,
+    pub cached_input_fraction: f64,
+    pub last_input_tokens: u64,
+    pub last_cached_input_tokens: u64,
+    pub last_output_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageTelemetry {
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionContextSnapshot {
@@ -22,6 +59,8 @@ pub struct SessionContextSnapshot {
     pub max_context_tokens: usize,
     pub turns_since_compaction: usize,
     pub compaction_due: bool,
+    pub budget_estimate: Option<BudgetEstimate>,
+    pub telemetry_by_target: BTreeMap<String, CacheTelemetry>,
 }
 
 #[derive(Clone)]
@@ -41,6 +80,13 @@ struct SessionState {
     last_compaction_count: usize,
     max_context_tokens: usize,
     wire_protocol: Option<WireProtocol>,
+    budget_estimate: Option<BudgetEstimate>,
+    budget_policy: BudgetPolicy,
+    budget_target_key: Option<String>,
+    last_assembled_target: Option<ModelTarget>,
+    last_assembled_target_key: Option<String>,
+    last_assembled_prefix_fingerprint: Option<String>,
+    telemetry_by_target: BTreeMap<String, CacheTelemetry>,
 }
 
 impl SessionState {
@@ -57,6 +103,8 @@ impl SessionState {
             max_context_tokens: self.max_context_tokens,
             turns_since_compaction,
             compaction_due: turns_since_compaction >= DEFAULT_COMPACTION_INTERVAL,
+            budget_estimate: self.budget_estimate,
+            telemetry_by_target: self.telemetry_by_target.clone(),
         }
     }
 
@@ -130,6 +178,99 @@ impl ContextStore {
             .unwrap_or_else(|poison| poison.into_inner())
             .get(session_id)
             .is_some_and(|state| state.turns_since_compaction() >= DEFAULT_COMPACTION_INTERVAL)
+    }
+
+    pub(crate) fn observe_request(&self, req: &ModelInvocationRequest, policy: BudgetPolicy) {
+        let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        let state = sessions.entry(req.session_id.clone()).or_default();
+        state.max_context_tokens = req.target.max_context_tokens;
+        state.wire_protocol = Some(req.target.wire_protocol);
+        state.budget_estimate = Some(estimate_budget(req, policy));
+        state.budget_policy = policy;
+        let key = target_key(&req.target);
+        let fingerprint = prefix_fingerprint(req);
+        state.budget_target_key = Some(key.clone());
+        state.last_assembled_target = Some(req.target.clone());
+        state.last_assembled_target_key = Some(key);
+        state.last_assembled_prefix_fingerprint = Some(fingerprint);
+        observe_prefix(state, req);
+    }
+
+    /// Record provider-reported usage against this exact session and model target.
+    pub fn record_usage(
+        &self,
+        session_id: &str,
+        req: &ModelInvocationRequest,
+        usage: UsageTelemetry,
+    ) {
+        let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        let state = sessions.entry(session_id.to_owned()).or_default();
+        let key = target_key(&req.target);
+        let fingerprint = prefix_fingerprint(req);
+        if state.last_assembled_target_key.as_deref() == Some(key.as_str())
+            && state.last_assembled_prefix_fingerprint.as_deref() == Some(fingerprint.as_str())
+        {
+            state.max_context_tokens = req.target.max_context_tokens;
+            state.wire_protocol = Some(req.target.wire_protocol);
+            update_budget_with_actual_input(&mut state.budget_estimate, usage.input_tokens);
+        }
+        let telemetry = state
+            .telemetry_by_target
+            .entry(key.clone())
+            .or_insert_with(|| telemetry_for_target(&req.target, key));
+        update_target_metadata(telemetry, &req.target);
+        aggregate_usage(telemetry, fingerprint, usage);
+    }
+
+    /// Record usage against the most recently assembled session target.
+    /// The target and prefix identity are captured during request assembly.
+    pub fn record_usage_current(&self, session_id: &str, usage: UsageTelemetry) {
+        let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = sessions.get_mut(session_id) else {
+            return;
+        };
+        let (Some(key), Some(fingerprint)) = (
+            state.last_assembled_target_key.clone(),
+            state.last_assembled_prefix_fingerprint.clone(),
+        ) else {
+            return;
+        };
+        let Some(target) = state.last_assembled_target.clone() else {
+            return;
+        };
+        if state.budget_target_key.as_deref() == Some(key.as_str()) {
+            update_budget_with_actual_input(&mut state.budget_estimate, usage.input_tokens);
+        }
+        let telemetry = state
+            .telemetry_by_target
+            .entry(key.clone())
+            .or_insert_with(|| telemetry_for_target(&target, key));
+        update_target_metadata(telemetry, &target);
+        aggregate_usage(telemetry, fingerprint, usage);
+    }
+
+    /// Return telemetry isolated to the given session and full target identity.
+    pub fn cache_telemetry(
+        &self,
+        session_id: &str,
+        target: &ModelTarget,
+    ) -> Option<CacheTelemetry> {
+        self.sessions
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_id)
+            .and_then(|state| state.telemetry_by_target.get(&target_key(target)))
+            .cloned()
+    }
+
+    /// Cumulative cache and usage telemetry across every target in this session.
+    pub fn cache_telemetry_snapshot(&self, session_id: &str) -> Option<CacheTelemetrySnapshot> {
+        let sessions = self.sessions.read().unwrap_or_else(|p| p.into_inner());
+        let state = sessions.get(session_id)?;
+        Some(crate::telemetry::session_snapshot(
+            session_id,
+            state.telemetry_by_target.values(),
+        ))
     }
 
     pub(crate) fn assemble_turns(
@@ -219,6 +360,108 @@ fn summary_turn(state: &SessionState, kind: &str, blocks: Vec<ContentBlock>) -> 
         pinned: false,
         folded_into_turn_id: None,
     }
+}
+
+fn target_key(target: &ModelTarget) -> String {
+    let endpoint_material = serde_json::to_vec(&(
+        target.base_url.as_deref().unwrap_or(""),
+        &target.custom_headers,
+    ))
+    .expect("target endpoint settings serialize");
+    let endpoint_fingerprint = hex::encode(Sha256::digest(endpoint_material));
+    format!(
+        "{}|{}|{}|{}",
+        target.provider_id,
+        target.model_id,
+        serde_json::to_string(&target.wire_protocol).expect("wire protocol serializes"),
+        endpoint_fingerprint
+    )
+}
+
+fn observe_prefix(state: &mut SessionState, req: &ModelInvocationRequest) {
+    let fingerprint = prefix_fingerprint(req);
+    let key = target_key(&req.target);
+    let telemetry = state
+        .telemetry_by_target
+        .entry(key.clone())
+        .or_insert_with(|| telemetry_for_target(&req.target, key));
+    update_target_metadata(telemetry, &req.target);
+    if telemetry
+        .latest_prefix_fingerprint
+        .as_deref()
+        .is_some_and(|previous| previous != fingerprint)
+    {
+        telemetry.prefix_invalidations = telemetry.prefix_invalidations.saturating_add(1);
+    }
+    telemetry.latest_prefix_fingerprint = Some(fingerprint);
+}
+
+fn telemetry_for_target(target: &ModelTarget, key: String) -> CacheTelemetry {
+    let mut telemetry = CacheTelemetry {
+        target_key: key,
+        provider_id: target.provider_id.clone(),
+        model_id: target.model_id.clone(),
+        wire_protocol: Some(target.wire_protocol),
+        service_tier: target.service_tier,
+        ..CacheTelemetry::default()
+    };
+    update_savings_basis(&mut telemetry);
+    telemetry
+}
+
+fn update_target_metadata(telemetry: &mut CacheTelemetry, target: &ModelTarget) {
+    telemetry.provider_id.clone_from(&target.provider_id);
+    telemetry.model_id.clone_from(&target.model_id);
+    telemetry.wire_protocol = Some(target.wire_protocol);
+    telemetry.service_tier = target.service_tier;
+    update_savings_basis(telemetry);
+}
+
+fn update_savings_basis(telemetry: &mut CacheTelemetry) {
+    telemetry.estimated_savings_basis = savings_basis(telemetry).into();
+}
+
+fn aggregate_usage(telemetry: &mut CacheTelemetry, fingerprint: String, usage: UsageTelemetry) {
+    if telemetry.latest_prefix_fingerprint.is_none() {
+        telemetry.latest_prefix_fingerprint = Some(fingerprint);
+    }
+    telemetry.request_count = telemetry.request_count.saturating_add(1);
+    telemetry.input_tokens = telemetry.input_tokens.saturating_add(usage.input_tokens);
+    telemetry.cached_input_tokens = telemetry
+        .cached_input_tokens
+        .saturating_add(usage.cached_input_tokens.min(usage.input_tokens));
+    telemetry.output_tokens = telemetry.output_tokens.saturating_add(usage.output_tokens);
+    if usage.cost_usd.is_finite() && usage.cost_usd >= 0.0 {
+        telemetry.cost_usd = finite_saturating_add(telemetry.cost_usd, usage.cost_usd);
+    }
+    telemetry.last_input_tokens = usage.input_tokens;
+    telemetry.last_cached_input_tokens = usage.cached_input_tokens.min(usage.input_tokens);
+    telemetry.last_output_tokens = usage.output_tokens;
+    telemetry.cached_input_fraction =
+        cached_input_fraction(telemetry.input_tokens, telemetry.cached_input_tokens);
+    telemetry.estimated_savings_usd = finite_saturating_add(
+        telemetry.estimated_savings_usd,
+        estimated_cached_savings(telemetry, usage.cached_input_tokens.min(usage.input_tokens)),
+    );
+}
+
+fn update_budget_with_actual_input(estimate: &mut Option<BudgetEstimate>, input_tokens: u64) {
+    let Some(estimate) = estimate else {
+        return;
+    };
+    let actual_input = usize::try_from(input_tokens).unwrap_or(usize::MAX);
+    estimate.estimated_input_tokens = actual_input;
+    estimate.remaining_input_tokens = estimate.available_input_tokens.saturating_sub(actual_input);
+    estimate.overflow_input_tokens = actual_input.saturating_sub(estimate.available_input_tokens);
+    estimate.token_pressure = if estimate.available_input_tokens == 0 {
+        if actual_input > 0 {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        (actual_input as f64 / estimate.available_input_tokens as f64).min(1.0) as f32
+    };
 }
 
 fn tool_error(tool: &str, message: impl Into<String>) -> AthenaError {
@@ -423,41 +666,86 @@ impl Tool for ContextTool {
     }
 }
 
-fn estimated_tokens(turn: &ConversationTurn) -> usize {
-    // Deliberately labelled an estimate: tokenizer libraries are model-specific.
-    let bytes = serde_json::to_vec(&turn.blocks)
-        .expect("contract content blocks serialize to JSON")
-        .len();
-    bytes.saturating_add(3) / 4
-}
-
 fn inspect(state: &SessionState) -> Value {
+    let policy = state.budget_policy;
+    let cache = crate::telemetry::session_snapshot("", state.telemetry_by_target.values());
+    let cache_hit_fraction =
+        cached_input_fraction(cache.total_input_tokens, cache.total_cached_tokens);
     let projected = state.projected_turns();
-    let total: usize = projected.iter().map(estimated_tokens).sum();
+    let total = projected.iter().fold(0usize, |sum, turn| {
+        sum.saturating_add(crate::budget::estimate_turn_tokens(turn))
+    });
     let projected_ids: BTreeSet<_> = projected.iter().map(|turn| &turn.id).collect();
     let turns: Vec<_> = state
         .turns
         .iter()
-        .map(|turn| {
-            json!({
-                "id":turn.id,
-                "role":turn.role,
-                "estimated_tokens":estimated_tokens(turn),
-                "pinned":turn.pinned,
-                "folded_into_turn_id":turn.folded_into_turn_id,
-                "included_in_request":projected_ids.contains(&turn.id),
-            })
+        .map(|turn| TurnBudget {
+            turn_id: turn.id.clone(),
+            role: turn.role,
+            estimated_tokens: crate::budget::estimate_turn_tokens(turn),
+            pinned: turn.pinned,
+            folded_into_turn_id: turn.folded_into_turn_id.clone(),
         })
         .collect();
     let turns_since_compaction = state.turns_since_compaction();
+    let (session_tokens, session_cost) =
+        state
+            .telemetry_by_target
+            .values()
+            .fold((0u128, 0.0f64), |(tokens, cost), telemetry| {
+                let tokens = tokens
+                    .saturating_add(u128::from(telemetry.input_tokens))
+                    .saturating_add(u128::from(telemetry.output_tokens));
+                let cost = finite_saturating_add(cost, telemetry.cost_usd);
+                (tokens, cost)
+            });
+    let max_cost = policy
+        .max_session_cost_usd
+        .filter(|limit| limit.is_finite() && *limit >= 0.0);
+    let cost_exceeded = max_cost.is_some_and(|limit| session_cost > limit);
+    let tokens_exceeded = policy
+        .max_session_tokens
+        .is_some_and(|limit| session_tokens > u128::from(limit));
+    let displayed_session_tokens = u64::try_from(session_tokens).unwrap_or(u64::MAX);
     json!({
-        "token_estimate_method":"serialized_content_bytes_divided_by_four",
+        "token_estimate_method":"ascii_alphanumeric_runs_of_four_plus_unicode_scalar_units_and_asset_marker_overhead",
         "max_context_tokens":state.max_context_tokens,
         "estimated_history_tokens":total,
         "estimated_remaining_history_budget":state.max_context_tokens.saturating_sub(total),
+        "budget_estimate":state.budget_estimate,
+        "estimated_remaining_input_budget":state.budget_estimate.map(|estimate| estimate.remaining_input_tokens),
+        "token_pressure":state.budget_estimate.map(|estimate| estimate.token_pressure),
         "turns_since_compaction":turns_since_compaction,
         "compaction_interval_turns":DEFAULT_COMPACTION_INTERVAL,
         "compaction_due":turns_since_compaction >= DEFAULT_COMPACTION_INTERVAL,
-        "turns":turns,
+        "cache_health":{
+            "cache_hit_percent":cache_hit_fraction * 100.0,
+            "cached_input_fraction":cache_hit_fraction,
+            "input_tokens":cache.total_input_tokens,
+            "cached_tokens":cache.total_cached_tokens,
+            "output_tokens":cache.total_output_tokens,
+            "total_cost_usd":cache.total_cost_usd,
+            "estimated_savings_usd":cache.estimated_savings_usd,
+            "prefix_invalidations":cache.prefix_invalidations,
+        },
+        "session_guardrails":{
+            "max_session_cost_usd":max_cost,
+            "max_session_cost_configuration_valid":policy.max_session_cost_usd.is_none() || max_cost.is_some(),
+            "cumulative_session_cost_usd":session_cost,
+            "max_session_cost_exceeded":cost_exceeded,
+            "max_session_tokens":policy.max_session_tokens,
+            "cumulative_session_tokens":displayed_session_tokens,
+            "cumulative_session_tokens_saturated":session_tokens > u128::from(u64::MAX),
+            "max_session_tokens_exceeded":tokens_exceeded,
+        },
+        "turns":turns.iter().map(|turn| json!({
+            "id":turn.turn_id,
+            "role":turn.role,
+            "estimated_tokens":turn.estimated_tokens,
+            "pinned":turn.pinned,
+            "folded_into_turn_id":turn.folded_into_turn_id,
+            "included_in_request":projected_ids.contains(&turn.turn_id),
+        })).collect::<Vec<_>>(),
+        "telemetry_by_target":state.telemetry_by_target,
     })
 }

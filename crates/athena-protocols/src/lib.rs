@@ -1,6 +1,8 @@
 //! Antigravity customization, lifecycle hooks, MCP/ACP, and verified skills.
 pub mod acp;
+pub mod cron;
 pub mod customizations;
+pub mod gateway;
 pub mod hooks;
 pub mod mcp;
 pub mod skill_synth;

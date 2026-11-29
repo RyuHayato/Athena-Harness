@@ -76,19 +76,32 @@ fn merge(base: &mut toml::Value, overlay: toml::Value) {
 pub fn parse_effort(s: &str) -> anyhow::Result<ReasoningEffort> { Ok(match s { "low" => ReasoningEffort::Low, "medium" => ReasoningEffort::Medium, "high" => ReasoningEffort::High, "xhigh" => ReasoningEffort::Xhigh, "max" => ReasoningEffort::Max, _ => anyhow::bail!("effort must be low|medium|high|xhigh|max") }) }
 pub fn parse_tier(s: &str) -> anyhow::Result<ServiceTier> { Ok(match s { "flex" => ServiceTier::Flex, "standard" => ServiceTier::Standard, "fast" => ServiceTier::Fast, "ultrafast" => ServiceTier::Ultrafast, _ => anyhow::bail!("tier must be flex|standard|fast|ultrafast") }) }
 #[derive(Debug, Clone, Serialize)]
-pub struct Diagnostic { pub name: String, pub ok: bool, pub detail: String }
+pub struct Diagnostic { pub name: String, pub ok: bool, pub required: bool, pub detail: String }
 pub fn doctor(cwd: &Path) -> Vec<Diagnostic> {
-    let mut out = vec![Diagnostic { name: "workspace".into(), ok: cwd.is_dir(), detail: cwd.display().to_string() }];
+    let mut out = vec![Diagnostic { name: "workspace".into(), ok: cwd.is_dir(), required: true, detail: cwd.display().to_string() }];
     match AthenaConfig::load(cwd) {
         Ok(config) => {
-            out.push(Diagnostic { name: "config".into(), ok: true, detail: format!("model={} effort={} tier={} sandbox={:?} verification={}", config.model, config.effort.as_api_str(), config.tier.as_api_str(), config.sandbox, config.verification) });
+            out.push(Diagnostic { name: "config".into(), ok: true, required: true, detail: format!("model={} effort={} tier={} sandbox={:?} verification={}", config.model, config.effort.as_api_str(), config.tier.as_api_str(), config.sandbox, config.verification) });
             if let Ok(target) = config.target(None) {
                 let key = match target.provider_id.as_str() { "anthropic" => "ANTHROPIC_API_KEY", "custom" => "CUSTOM_OPENAI_API_KEY", _ => "OPENAI_API_KEY" };
-                out.push(Diagnostic { name: "credentials".into(), ok: std::env::var_os(key).is_some(), detail: format!("{key} {}", if std::env::var_os(key).is_some() { "is set" } else { "is not set" }) });
+                out.push(Diagnostic { name: "credentials".into(), ok: std::env::var_os(key).is_some(), required: true, detail: format!("{key} {}", if std::env::var_os(key).is_some() { "is set" } else { "is not set" }) });
             }
         }
-        Err(error) => out.push(Diagnostic { name: "config".into(), ok: false, detail: error.to_string() }),
+        Err(error) => out.push(Diagnostic { name: "config".into(), ok: false, required: true, detail: error.to_string() }),
     }
     let user_path: PathBuf = dirs::config_dir().unwrap_or_default().join("athena/athena.toml");
-    out.push(Diagnostic { name: "user_config".into(), ok: true, detail: user_path.display().to_string() }); out
+    out.push(Diagnostic { name: "user_config".into(), ok: true, required: false, detail: user_path.display().to_string() });
+    for program in ["git", "agy", "claude", "codex"] {
+        let found = command_on_path(program);
+        out.push(Diagnostic { name: format!("optional:{program}"), ok: true, required: false, detail: if found { "available on PATH".into() } else { "not found on PATH (optional)".into() } });
+    }
+    out
+}
+fn command_on_path(program: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false; };
+    std::env::split_paths(&path).any(|directory| {
+        let base = directory.join(program);
+        if base.is_file() { return true; }
+        cfg!(windows) && [".exe", ".cmd", ".bat"].iter().any(|suffix| directory.join(format!("{program}{suffix}")).is_file())
+    })
 }

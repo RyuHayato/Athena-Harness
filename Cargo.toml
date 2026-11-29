@@ -6,6 +6,8 @@ members = [
     "crates/athena-context",
     "crates/athena-tools",
     "crates/athena-runtime",
+    "crates/athena-memory",
+    "crates/athena-eval",
     "crates/athena-protocols",
     "crates/athena-cli",
     "crates/athena-app",
@@ -25,6 +27,8 @@ athena-providers = { path = "crates/athena-providers" }
 athena-context = { path = "crates/athena-context" }
 athena-tools = { path = "crates/athena-tools" }
 athena-runtime = { path = "crates/athena-runtime" }
+athena-memory = { path = "crates/athena-memory" }
+athena-eval = { path = "crates/athena-eval" }
 athena-protocols = { path = "crates/athena-protocols" }
 athena-cli = { path = "crates/athena-cli" }
 
