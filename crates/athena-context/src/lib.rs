@@ -1,22 +1,56 @@
-//! Per-model KV-cache-preserving context engine & `gpt-6.1-sol` Gearbox (`athena-context`).
-//!
-//! Exclusive write lease: **Agent 1**.
-//! Keep `AthenaContextEngine` and `AthenaContextEngine::new()` intact so
-//! `athena-app` links cleanly after parallel execution.
+//! Prefix-stable prompt assembly, reasoning gears, and session context tools.
+
+pub mod assembler;
+pub mod context_tools;
+pub mod gearbox;
 
 use std::sync::Arc;
 
 use athena_contract::{
-    ContentBlock, ContextEngine, ConversationTurn, ModelInvocationRequest, ModelTarget,
-    ReasoningEffort, ServiceTier, TaskPhase, Tool, ToolSchema,
+    AthenaError, CompactionResult, ContextEngine, ConversationTurn, ModelInvocationRequest,
+    ModelTarget, TaskPhase, Tool, ToolSchema,
 };
 
-#[derive(Default)]
-pub struct AthenaContextEngine;
+pub use assembler::prefix_fingerprint;
+pub use context_tools::{ContextStore, SessionContextSnapshot};
+
+/// A clone shares per-session context with every tool it has issued.
+#[derive(Clone, Default)]
+pub struct AthenaContextEngine {
+    state: ContextStore,
+}
 
 impl AthenaContextEngine {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_store(state: ContextStore) -> Self {
+        Self { state }
+    }
+
+    pub fn context_store(&self) -> ContextStore {
+        self.state.clone()
+    }
+
+    pub fn session_snapshot(&self, session_id: &str) -> Option<SessionContextSnapshot> {
+        self.state.session_snapshot(session_id)
+    }
+
+    /// True after 60 newly observed conversation turns since native compaction.
+    /// Synthetic summaries and repeated assembly of the same turn do not count.
+    pub fn compaction_due(&self, session_id: &str) -> bool {
+        self.state.compaction_due(session_id)
+    }
+
+    /// Register a successful native compaction, never a speculative local fold.
+    /// The original turns remain in the store for inspection and pin recovery.
+    pub fn apply_compaction(
+        &self,
+        session_id: &str,
+        result: CompactionResult,
+    ) -> Result<ConversationTurn, AthenaError> {
+        self.state.apply_compaction(session_id, result)
     }
 }
 
@@ -25,20 +59,10 @@ impl ContextEngine for AthenaContextEngine {
         &self,
         base_target: &ModelTarget,
         phase: TaskPhase,
-        _token_pressure: f32,
+        token_pressure: f32,
         retry_count: u32,
     ) -> ModelTarget {
-        let mut target = base_target.clone();
-        let (effort, tier) = match phase {
-            TaskPhase::Index => (ReasoningEffort::Low, ServiceTier::Flex),
-            TaskPhase::Plan => (ReasoningEffort::Xhigh, ServiceTier::Standard),
-            TaskPhase::Implement => (ReasoningEffort::High, ServiceTier::Standard),
-            TaskPhase::InteractiveEdit => (ReasoningEffort::Medium, ServiceTier::Ultrafast),
-            TaskPhase::Verify => (ReasoningEffort::High, ServiceTier::Fast),
-        };
-        target.reasoning_effort = Some(if retry_count > 0 { effort.bump() } else { effort });
-        target.service_tier = Some(tier);
-        target
+        gearbox::select_gear(base_target, phase, token_pressure, retry_count)
     }
 
     fn assemble_request(
@@ -51,28 +75,19 @@ impl ContextEngine for AthenaContextEngine {
         turns: Vec<ConversationTurn>,
         previous_response_id: Option<String>,
     ) -> ModelInvocationRequest {
-        let mut static_system_blocks = vec![ContentBlock::Text {
-            text: system_instructions.to_string(),
-            cache_control: None,
-        }];
-        if !repo_map.is_empty() {
-            static_system_blocks.push(ContentBlock::Text {
-                text: repo_map.to_string(),
-                cache_control: None,
-            });
-        }
-        ModelInvocationRequest {
-            session_id: session_id.to_string(),
-            target: target.clone(),
-            static_system_blocks,
+        let turns = self.state.assemble_turns(session_id, target, turns);
+        assembler::assemble_request(
+            session_id,
+            target,
+            system_instructions,
+            repo_map,
             tools,
             turns,
             previous_response_id,
-            store: false,
-        }
+        )
     }
 
     fn model_context_tools(&self) -> Vec<Arc<dyn Tool>> {
-        Vec::new()
+        context_tools::model_context_tools(self.state.clone())
     }
 }

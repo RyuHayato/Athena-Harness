@@ -1,0 +1,928 @@
+//! Configurable Chat Completions adapter for local and hosted compatible servers.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use async_trait::async_trait;
+use athena_contract::{
+    AthenaError, CompactionResult, ContentBlock, DeltaStream, ModelInvocationRequest,
+    ProviderAdapter, StreamDelta, TurnRole, WireProtocol,
+};
+use reqwest::Client;
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompatCapabilities {
+    pub supports_native_tools: bool,
+    pub supports_reasoning_content: bool,
+}
+
+impl Default for CompatCapabilities {
+    fn default() -> Self {
+        Self {
+            supports_native_tools: true,
+            supports_reasoning_content: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct OpenaiCompatAdapter {
+    client: Client,
+    capabilities: CompatCapabilities,
+}
+
+impl OpenaiCompatAdapter {
+    pub fn new(client: Client) -> Self {
+        Self {
+            client,
+            capabilities: CompatCapabilities::default(),
+        }
+    }
+
+    pub fn with_capabilities(mut self, capabilities: CompatCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    pub fn capabilities(&self) -> CompatCapabilities {
+        self.capabilities
+    }
+
+    pub fn payload(&self, req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
+        payload(req, self.capabilities)
+    }
+
+    pub async fn stream_with_key(
+        &self,
+        req: ModelInvocationRequest,
+        key: Option<&str>,
+    ) -> Result<DeltaStream, AthenaError> {
+        let body = self.payload(&req)?;
+        let response = crate::transport::post(
+            &self.client,
+            &req,
+            "/v1/chat/completions",
+            "https://api.openai.com",
+            key,
+            &body,
+            &[],
+        )
+        .await?;
+        let mut parser = CompatEventParser::new(self.capabilities);
+        Ok(crate::sse::json_stream(response, move |value| {
+            parser.parse(value)
+        }))
+    }
+
+    pub async fn compact_with_key(
+        &self,
+        _req: ModelInvocationRequest,
+        _key: Option<&str>,
+    ) -> Result<CompactionResult, AthenaError> {
+        Err(AthenaError::Config(
+            "Chat Completions has no native stateless compaction endpoint".into(),
+        ))
+    }
+}
+
+impl Default for OpenaiCompatAdapter {
+    fn default() -> Self {
+        Self::new(Client::new())
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for OpenaiCompatAdapter {
+    fn wire_protocol(&self) -> WireProtocol {
+        WireProtocol::OpenaiChatCompletions
+    }
+
+    async fn stream(&self, req: ModelInvocationRequest) -> Result<DeltaStream, AthenaError> {
+        let key = std::env::var("CUSTOM_OPENAI_API_KEY").ok();
+        self.stream_with_key(req, key.as_deref()).await
+    }
+
+    async fn compact(&self, req: ModelInvocationRequest) -> Result<CompactionResult, AthenaError> {
+        self.compact_with_key(req, None).await
+    }
+}
+
+fn portable_text(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::Text { text, .. } | ContentBlock::Thinking { text, signature: None } => text.clone(),
+        ContentBlock::Thinking { text, signature: Some(signature) } => json!({"thinking":text,"signature":signature}).to_string(),
+        ContentBlock::EncryptedReasoning { encrypted_content } => json!({"encrypted_content":encrypted_content}).to_string(),
+        ContentBlock::Compaction { payload, signature } => json!({"compaction":payload,"signature":signature}).to_string(),
+        ContentBlock::ToolUse { id, name, args } => format!("<tool_call>{}</tool_call>", json!({"id":id,"name":name,"arguments":args})),
+        ContentBlock::ToolResult { tool_call_id, tool_name, content, is_error, .. } => json!({"tool_call_id":tool_call_id,"tool_name":tool_name,"content":content,"is_error":is_error}).to_string(),
+    }
+}
+
+fn push_message(
+    messages: &mut Vec<Value>,
+    role: &str,
+    text: &mut Vec<String>,
+    calls: &mut Vec<Value>,
+    reasoning: &mut Vec<String>,
+) {
+    if text.is_empty() && calls.is_empty() && reasoning.is_empty() {
+        return;
+    }
+    let mut message = json!({"role":role,"content":text.join("\n")});
+    if !calls.is_empty() {
+        message["tool_calls"] = json!(std::mem::take(calls));
+    }
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = json!(reasoning.join("\n"));
+    }
+    text.clear();
+    reasoning.clear();
+    messages.push(message);
+}
+
+fn normalize_tool_transactions(messages: &mut [Value]) {
+    let mut call_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut result_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for message in messages.iter() {
+        if let Some(calls) = message["tool_calls"].as_array() {
+            for call in calls {
+                *call_counts
+                    .entry(call["id"].as_str().unwrap_or("").to_owned())
+                    .or_default() += 1;
+            }
+        }
+        if message["role"] == "tool" {
+            *result_counts
+                .entry(message["tool_call_id"].as_str().unwrap_or("").to_owned())
+                .or_default() += 1;
+        }
+    }
+    let mut valid = BTreeSet::new();
+    for (index, message) in messages.iter().enumerate() {
+        let Some(calls) = message["tool_calls"].as_array() else {
+            continue;
+        };
+        let results: Vec<_> = messages[index + 1..]
+            .iter()
+            .take_while(|message| message["role"] == "tool")
+            .collect();
+        let all_paired = results.len() == calls.len()
+            && calls.iter().all(|call| {
+                let id = call["id"].as_str().unwrap_or("");
+                !id.is_empty()
+                    && call["function"]["name"]
+                        .as_str()
+                        .is_some_and(|name| !name.is_empty())
+                    && call_counts.get(id) == Some(&1)
+                    && result_counts.get(id) == Some(&1)
+                    && results.iter().any(|message| message["tool_call_id"] == id)
+            });
+        if all_paired {
+            valid.extend(
+                calls
+                    .iter()
+                    .filter_map(|call| call["id"].as_str())
+                    .map(str::to_owned),
+            );
+        }
+    }
+    for message in messages {
+        if message.get("tool_calls").is_some() {
+            let all_valid = message["tool_calls"].as_array().is_some_and(|calls| {
+                calls
+                    .iter()
+                    .all(|call| call["id"].as_str().is_some_and(|id| valid.contains(id)))
+            });
+            if !all_valid {
+                if let Some(calls) = message
+                    .as_object_mut()
+                    .and_then(|object| object.remove("tool_calls"))
+                {
+                    let prefix = message["content"].as_str().unwrap_or("");
+                    message["content"] = json!(format!(
+                        "{prefix}\n<athena_tool_calls>{calls}</athena_tool_calls>"
+                    ));
+                }
+            }
+        }
+        if message["role"] == "tool"
+            && !message["tool_call_id"]
+                .as_str()
+                .is_some_and(|id| valid.contains(id))
+        {
+            let text = message["_athena_portable"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            *message = json!({"role":"user","content":text});
+        } else if let Some(object) = message.as_object_mut() {
+            object.remove("_athena_portable");
+        }
+    }
+}
+
+pub fn payload(
+    req: &ModelInvocationRequest,
+    capabilities: CompatCapabilities,
+) -> Result<Value, AthenaError> {
+    let mut messages = Vec::new();
+    if !req.static_system_blocks.is_empty() {
+        messages.push(json!({"role":"system","content":req.static_system_blocks.iter().map(portable_text).collect::<Vec<_>>().join("\n")}));
+    }
+    if !capabilities.supports_native_tools && !req.tools.is_empty() {
+        let mut schemas = req.tools.clone();
+        schemas.sort_by(|left, right| left.name.cmp(&right.name));
+        messages.push(json!({"role":"system","content":format!(
+            "Available tools: {}\nTo call a tool emit <tool_call>{{\"name\":\"tool_name\",\"arguments\":{{}}}}</tool_call>. Arguments must be a JSON object. Emit one complete block per call.",
+            serde_json::to_string(&schemas)?
+        )}));
+    }
+    for turn in &req.turns {
+        let role = match turn.role {
+            TurnRole::System => "system",
+            TurnRole::Developer => "system",
+            TurnRole::User => "user",
+            TurnRole::Assistant => "assistant",
+            TurnRole::Tool => "user",
+        };
+        let mut text = Vec::new();
+        let mut calls = Vec::new();
+        let mut reasoning = Vec::new();
+        for block in &turn.blocks {
+            match block {
+                ContentBlock::ToolUse { id, name, args }
+                    if capabilities.supports_native_tools && turn.role == TurnRole::Assistant =>
+                {
+                    calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":serde_json::to_string(args)?}}));
+                }
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } if capabilities.supports_native_tools => {
+                    push_message(&mut messages, role, &mut text, &mut calls, &mut reasoning);
+                    messages.push(
+                        json!({"role":"tool","tool_call_id":tool_call_id,"content":content,
+                        "_athena_portable":portable_text(block)}),
+                    );
+                }
+                ContentBlock::Thinking {
+                    text: thinking,
+                    signature: None,
+                } if capabilities.supports_reasoning_content
+                    && turn.role == TurnRole::Assistant =>
+                {
+                    reasoning.push(thinking.clone());
+                }
+                other => text.push(portable_text(other)),
+            }
+        }
+        push_message(&mut messages, role, &mut text, &mut calls, &mut reasoning);
+    }
+    normalize_tool_transactions(&mut messages);
+    let mut body = json!({"model":req.target.model_id,"messages":messages,"stream":true,
+        "max_tokens":req.target.max_output_tokens,"stream_options":{"include_usage":true}});
+    if capabilities.supports_native_tools && !req.tools.is_empty() {
+        body["tools"] = json!(req
+            .tools
+            .iter()
+            .map(|tool| json!({"type":"function","function":{
+                "name":tool.name,"description":tool.description,"parameters":tool.input_schema
+            }}))
+            .collect::<Vec<_>>());
+    }
+    Ok(body)
+}
+
+const OPEN: &str = "<tool_call>";
+const CLOSE: &str = "</tool_call>";
+const MAX_PENDING_TOOL_BYTES: usize = 1024 * 1024;
+
+/// Incremental, deterministic fallback. JSON is parsed before looking for the
+/// closing tag, so a closing tag inside a JSON string cannot terminate a call.
+/// Malformed blocks remain ordinary text and can never invoke a tool.
+#[derive(Default)]
+pub struct ToolCallFallbackParser {
+    buffer: String,
+    next_id: u64,
+    rejected_block: bool,
+    rejected_string: bool,
+    rejected_escape: bool,
+}
+
+impl ToolCallFallbackParser {
+    pub fn push(&mut self, delta: &str) -> Result<Vec<StreamDelta>, AthenaError> {
+        self.buffer.push_str(delta);
+        self.drain(false)
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<StreamDelta>, AthenaError> {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, eof: bool) -> Result<Vec<StreamDelta>, AthenaError> {
+        let mut output = Vec::new();
+        loop {
+            // Once a block exceeds the bound it is ordinary text until its
+            // closing marker. This avoids invoking an inner tag embedded in an
+            // oversized JSON string and limits unresolved state to a tag tail.
+            if self.rejected_block {
+                let mut length = self.buffer.len();
+                let mut closed = false;
+                for (index, character) in self.buffer.char_indices() {
+                    if !self.rejected_string && character == '<' {
+                        let tail = &self.buffer[index..];
+                        if tail.starts_with(CLOSE) {
+                            length = index + CLOSE.len();
+                            closed = true;
+                            break;
+                        }
+                        if !eof && CLOSE.starts_with(tail) {
+                            length = index;
+                            break;
+                        }
+                    }
+                    if self.rejected_escape {
+                        self.rejected_escape = false;
+                    } else if self.rejected_string && character == '\\' {
+                        self.rejected_escape = true;
+                    } else if character == '"' {
+                        self.rejected_string = !self.rejected_string;
+                    }
+                }
+                if length > 0 {
+                    output.push(StreamDelta::TextDelta {
+                        delta: self.buffer.drain(..length).collect(),
+                    });
+                }
+                if closed {
+                    self.rejected_block = false;
+                    self.rejected_string = false;
+                    self.rejected_escape = false;
+                    continue;
+                }
+                break;
+            }
+            let Some(start) = self.buffer.find(OPEN) else {
+                let keep = if eof {
+                    0
+                } else {
+                    (1..OPEN.len())
+                        .rev()
+                        .find(|&length| self.buffer.ends_with(&OPEN[..length]))
+                        .unwrap_or(0)
+                };
+                let length = self.buffer.len() - keep;
+                if length > 0 {
+                    output.push(StreamDelta::TextDelta {
+                        delta: self.buffer.drain(..length).collect(),
+                    });
+                }
+                break;
+            };
+            if start > 0 {
+                output.push(StreamDelta::TextDelta {
+                    delta: self.buffer.drain(..start).collect(),
+                });
+            }
+            if self.buffer.len() > MAX_PENDING_TOOL_BYTES {
+                self.rejected_block = true;
+                continue;
+            }
+            let body = &self.buffer[OPEN.len()..];
+            let mut values = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+            let parsed = values.next();
+            let consumed = values.byte_offset();
+            match parsed {
+                Some(Ok(value)) => {
+                    let remaining = &body[consumed..];
+                    let whitespace = remaining.len() - remaining.trim_start().len();
+                    let closing = &remaining[whitespace..];
+                    if closing.starts_with(CLOSE) {
+                        let length = OPEN.len() + consumed + whitespace + CLOSE.len();
+                        match tool_from_value(&value, self.next_id) {
+                            Some(call) => {
+                                self.next_id += 1;
+                                self.buffer.drain(..length);
+                                output.push(call);
+                            }
+                            None => output.push(StreamDelta::TextDelta {
+                                delta: self.buffer.drain(..length).collect(),
+                            }),
+                        }
+                        continue;
+                    }
+                    if !eof && (closing.is_empty() || CLOSE.starts_with(closing)) {
+                        break;
+                    }
+                }
+                Some(Err(error)) if error.is_eof() && !eof => break,
+                None if !eof => break,
+                _ => {}
+            }
+            // Reuse bounded lexical recovery for malformed JSON too, so a
+            // quoted closing marker cannot expose an embedded executable tag.
+            self.rejected_block = true;
+        }
+        Ok(output)
+    }
+}
+
+fn tool_from_value(value: &Value, next_id: u64) -> Option<StreamDelta> {
+    let function = value.get("function").unwrap_or(value);
+    let name = function["name"].as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut args = function
+        .get("arguments")
+        .or_else(|| function.get("parameters"))
+        .or_else(|| function.get("input"))
+        .or_else(|| function.get("args"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(encoded) = args.as_str() {
+        args = serde_json::from_str(encoded).ok()?;
+    }
+    if !args.is_object() {
+        return None;
+    }
+    Some(StreamDelta::ToolCall {
+        id: value["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("fallback_call_{next_id}")),
+        name: name.to_owned(),
+        args,
+    })
+}
+
+pub fn parse_tool_calls(text: &str) -> Result<Vec<StreamDelta>, AthenaError> {
+    let mut parser = ToolCallFallbackParser::default();
+    let mut output = parser.push(text)?;
+    output.extend(parser.finish()?);
+    Ok(output)
+}
+
+#[derive(Default)]
+struct NativeCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+pub struct CompatEventParser {
+    capabilities: CompatCapabilities,
+    fallback: ToolCallFallbackParser,
+    calls: BTreeMap<u64, NativeCall>,
+    response_id: Option<String>,
+    finished: bool,
+}
+
+impl CompatEventParser {
+    pub fn new(capabilities: CompatCapabilities) -> Self {
+        Self {
+            capabilities,
+            fallback: ToolCallFallbackParser::default(),
+            calls: BTreeMap::new(),
+            response_id: None,
+            finished: false,
+        }
+    }
+
+    pub fn parse(&mut self, value: Value) -> Result<Vec<StreamDelta>, AthenaError> {
+        if let Some(error) = value.get("error") {
+            return Err(AthenaError::Provider {
+                provider: "openai-compatible".into(),
+                status: None,
+                retry_after_secs: None,
+                message: error["message"]
+                    .as_str()
+                    .unwrap_or("Chat Completions stream error")
+                    .to_owned(),
+            });
+        }
+        if let Some(id) = value["id"].as_str() {
+            self.response_id = Some(id.to_owned());
+        }
+        let mut output = Vec::new();
+        if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
+            output.push(StreamDelta::Usage {
+                input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
+                output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
+                cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(0),
+                cost_usd: 0.0,
+            });
+        }
+        let Some(choices) = value["choices"].as_array() else {
+            return Ok(output);
+        };
+        // The contract represents a single assistant response. Requests never
+        // request n > 1, so secondary choices cannot share call state.
+        for choice in choices
+            .iter()
+            .filter(|choice| choice["index"].as_u64().unwrap_or(0) == 0)
+        {
+            let delta = &choice["delta"];
+            if let Some(text) = delta["content"].as_str() {
+                if self.capabilities.supports_native_tools {
+                    if !text.is_empty() {
+                        output.push(StreamDelta::TextDelta {
+                            delta: text.to_owned(),
+                        });
+                    }
+                } else {
+                    output.extend(self.fallback.push(text)?);
+                }
+            }
+            if self.capabilities.supports_reasoning_content {
+                if let Some(thinking) = delta["reasoning_content"].as_str() {
+                    output.push(StreamDelta::ThinkingDelta {
+                        delta: thinking.to_owned(),
+                        signature: None,
+                    });
+                }
+            }
+            if let Some(calls) = delta["tool_calls"].as_array() {
+                for fragment in calls {
+                    let call = self
+                        .calls
+                        .entry(fragment["index"].as_u64().unwrap_or(0))
+                        .or_default();
+                    if let Some(id) = fragment["id"].as_str() {
+                        call.id.push_str(id);
+                    }
+                    if let Some(name) = fragment["function"]["name"].as_str() {
+                        call.name.push_str(name);
+                    }
+                    if let Some(arguments) = fragment["function"]["arguments"].as_str() {
+                        if call.arguments.len().saturating_add(arguments.len()) > 16 * 1024 * 1024 {
+                            return Err(AthenaError::Protocol(
+                                "Chat Completions tool arguments exceeded 16 MiB".into(),
+                            ));
+                        }
+                        call.arguments.push_str(arguments);
+                    }
+                }
+            }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                if !self.finished {
+                    self.finished = true;
+                    output.extend(self.fallback.finish()?);
+                    for (index, call) in std::mem::take(&mut self.calls) {
+                        if call.name.is_empty() {
+                            return Err(AthenaError::Protocol(format!(
+                                "native tool call {index} has no name"
+                            )));
+                        }
+                        output.push(StreamDelta::ToolCall {
+                            id: if call.id.is_empty() {
+                                format!("native_call_{index}")
+                            } else {
+                                call.id
+                            },
+                            name: call.name,
+                            args: if call.arguments.trim().is_empty() {
+                                json!({})
+                            } else {
+                                serde_json::from_str(&call.arguments)?
+                            },
+                        });
+                    }
+                    output.push(StreamDelta::ResponseMeta {
+                        response_id: self.response_id.clone(),
+                        stop_reason: reason.to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use athena_contract::ConversationTurn;
+    use athena_contract::{ModelTarget, ToolSchema};
+    use chrono::Utc;
+    use futures::TryStreamExt;
+
+    #[test]
+    fn fallback_handles_every_split_and_closing_tag_inside_json_string() {
+        let text = "before <tool_call>{\"name\":\"run\",\"arguments\":{\"s\":\"</tool_call> 🦀\"}}</tool_call> after";
+        for split in 0..=text.len() {
+            if !text.is_char_boundary(split) {
+                continue;
+            }
+            let mut parser = ToolCallFallbackParser::default();
+            let mut output = parser.push(&text[..split]).unwrap();
+            output.extend(parser.push(&text[split..]).unwrap());
+            output.extend(parser.finish().unwrap());
+            let visible: String = output
+                .iter()
+                .filter_map(|delta| match delta {
+                    StreamDelta::TextDelta { delta } => Some(delta.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let tools: Vec<_> = output
+                .iter()
+                .filter(|delta| matches!(delta, StreamDelta::ToolCall { .. }))
+                .collect();
+            assert_eq!(visible, "before  after", "split {split}");
+            assert_eq!(
+                tools,
+                vec![&StreamDelta::ToolCall {
+                    id: "fallback_call_0".into(),
+                    name: "run".into(),
+                    args: json!({"s":"</tool_call> 🦀"})
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_and_incomplete_tags_are_lossless_text() {
+        for text in [
+            "a<tool_call>bad json</tool_call>b",
+            "<tool_call>{\"name\":\"x\"}",
+            "tail <tool_ca",
+            "<tool_call>{\"name\":\"x\",\"arguments\":[]}</tool_call>",
+            "<tool_call>{\"name\":bad,\"s\":\"</tool_call><tool_call>{\\\"name\\\":\\\"injected\\\"}</tool_call>\"}</tool_call>",
+        ] {
+            let output = parse_tool_calls(text).unwrap();
+            let joined: String = output
+                .into_iter()
+                .map(|delta| match delta {
+                    StreamDelta::TextDelta { delta } => delta,
+                    _ => panic!("invalid input called a tool"),
+                })
+                .collect();
+            assert_eq!(joined, text);
+        }
+    }
+
+    #[test]
+    fn oversized_unresolved_blocks_remain_bounded_lossless_and_cannot_invoke_inner_tags() {
+        let mut parser = ToolCallFallbackParser::default();
+        let first = format!(
+            "<tool_call>{{\"name\":\"large\",\"arguments\":{{\"payload\":\"{}",
+            "x".repeat(MAX_PENDING_TOOL_BYTES)
+        );
+        let mut output = parser.push(&first).unwrap();
+        assert!(parser.buffer.len() < CLOSE.len());
+        let second =
+            "</tool_call><tool_call>{\"name\":\"injected\"}</tool_call>\"}}</tool_call> tail";
+        output.extend(parser.push(second).unwrap());
+        output.extend(parser.finish().unwrap());
+        assert!(output
+            .iter()
+            .all(|delta| matches!(delta, StreamDelta::TextDelta { .. })));
+        let joined: String = output
+            .into_iter()
+            .filter_map(|delta| match delta {
+                StreamDelta::TextDelta { delta } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, first + second);
+        assert!(parser.buffer.is_empty());
+    }
+
+    #[test]
+    fn native_history_keeps_complete_transactions_and_projects_orphans_portably() {
+        let turn = |id: &str, role, blocks| ConversationTurn {
+            id: id.into(),
+            parent_id: None,
+            role,
+            blocks,
+            created_at: Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        };
+        let turns = vec![
+            turn(
+                "orphan",
+                TurnRole::Tool,
+                vec![ContentBlock::ToolResult {
+                    tool_call_id: "missing".into(),
+                    tool_name: "orphan_tool".into(),
+                    content: "raw failure".into(),
+                    is_error: true,
+                    cache_control: None,
+                }],
+            ),
+            turn(
+                "call",
+                TurnRole::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "pair".into(),
+                    name: "search".into(),
+                    args: json!({"q":"rust"}),
+                }],
+            ),
+            turn(
+                "result",
+                TurnRole::Tool,
+                vec![ContentBlock::ToolResult {
+                    tool_call_id: "pair".into(),
+                    tool_name: "search".into(),
+                    content: "found".into(),
+                    is_error: false,
+                    cache_control: None,
+                }],
+            ),
+            turn(
+                "incomplete",
+                TurnRole::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "incomplete".into(),
+                    name: "future_tool".into(),
+                    args: json!({"n":1}),
+                }],
+            ),
+        ];
+        let req = ModelInvocationRequest {
+            session_id: "normalize".into(),
+            target: ModelTarget::gpt_6_1_sol_default(),
+            static_system_blocks: vec![],
+            tools: vec![],
+            turns,
+            previous_response_id: None,
+            store: false,
+        };
+        let body = payload(&req, CompatCapabilities::default()).unwrap();
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("orphan_tool"));
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "pair");
+        assert_eq!(body["messages"][2]["role"], "tool");
+        assert_eq!(body["messages"][2]["tool_call_id"], "pair");
+        assert!(body["messages"][3].get("tool_calls").is_none());
+        assert!(body["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("future_tool"));
+        assert!(!body.to_string().contains("_athena_portable"));
+    }
+
+    #[test]
+    fn multiple_calls_nested_function_and_encoded_arguments() {
+        let output = parse_tool_calls("<tool_call>{\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"n\\\":1}\"}}</tool_call><tool_call>{\"name\":\"b\",\"parameters\":{}}</tool_call>").unwrap();
+        assert_eq!(
+            output,
+            vec![
+                StreamDelta::ToolCall {
+                    id: "fallback_call_0".into(),
+                    name: "a".into(),
+                    args: json!({"n":1})
+                },
+                StreamDelta::ToolCall {
+                    id: "fallback_call_1".into(),
+                    name: "b".into(),
+                    args: json!({})
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn native_tool_fragments_and_reasoning_are_normalized_once() {
+        let mut parser = CompatEventParser::new(CompatCapabilities {
+            supports_native_tools: true,
+            supports_reasoning_content: true,
+        });
+        let first = parser.parse(json!({"id":"chat1","choices":[{"index":0,"delta":{"reasoning_content":"think","tool_calls":[{"index":0,"id":"c1","function":{"name":"search","arguments":"{\"q\":"}}]}}]})).unwrap();
+        assert_eq!(
+            first,
+            vec![StreamDelta::ThinkingDelta {
+                delta: "think".into(),
+                signature: None
+            }]
+        );
+        parser.parse(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"rust\"}"}}]}}]})).unwrap();
+        let end = parser
+            .parse(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}))
+            .unwrap();
+        assert_eq!(
+            end[0],
+            StreamDelta::ToolCall {
+                id: "c1".into(),
+                name: "search".into(),
+                args: json!({"q":"rust"})
+            }
+        );
+        assert_eq!(end.len(), 2);
+        assert!(parser
+            .parse(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn capability_flags_control_native_schema_and_fallback_instruction() {
+        let req = ModelInvocationRequest {
+            session_id: "test".into(),
+            target: ModelTarget::gpt_6_1_sol_default(),
+            static_system_blocks: vec![],
+            turns: vec![],
+            tools: vec![ToolSchema {
+                name: "search".into(),
+                description: "Search".into(),
+                input_schema: json!({"type":"object"}),
+                defer_loading: false,
+                read_only: true,
+            }],
+            previous_response_id: None,
+            store: false,
+        };
+        let native = payload(&req, CompatCapabilities::default()).unwrap();
+        assert_eq!(native["tools"][0]["function"]["name"], "search");
+        let fallback = payload(
+            &req,
+            CompatCapabilities {
+                supports_native_tools: false,
+                supports_reasoning_content: false,
+            },
+        )
+        .unwrap();
+        assert!(fallback.get("tools").is_none());
+        assert!(fallback["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<tool_call>"));
+    }
+
+    #[tokio::test]
+    async fn local_http_fallback_stream_preserves_text_and_tool_call() {
+        let chunks = [
+            json!({"id":"compat-local","choices":[{"index":0,"delta":{"reasoning_content":"reason","content":"start <tool_ca"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"ll>{\"name\":\"search\",\"arguments\":{\"q\":\"rust\"}}</tool_call> tail"}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}),
+        ];
+        let events = chunks
+            .iter()
+            .map(|value| format!("data: {value}\n\n"))
+            .collect::<String>()
+            + "data: [DONE]\n\n";
+        let (base, server) =
+            crate::anthropic_messages::tests::mock_http(events, "text/event-stream").await;
+        let mut target = ModelTarget::gpt_6_1_sol_default();
+        target.base_url = Some(base);
+        target.wire_protocol = WireProtocol::OpenaiChatCompletions;
+        target
+            .custom_headers
+            .insert("x-custom".into(), "local".into());
+        let req = ModelInvocationRequest {
+            session_id: "local".into(),
+            target,
+            static_system_blocks: vec![],
+            tools: vec![],
+            turns: vec![],
+            previous_response_id: None,
+            store: false,
+        };
+        let adapter = OpenaiCompatAdapter::default().with_capabilities(CompatCapabilities {
+            supports_native_tools: false,
+            supports_reasoning_content: true,
+        });
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            adapter
+                .stream_with_key(req, Some("compat-key"))
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let text: String = output
+            .iter()
+            .filter_map(|delta| match delta {
+                StreamDelta::TextDelta { delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "start  tail");
+        assert!(output.contains(&StreamDelta::ToolCall {
+            id: "fallback_call_0".into(),
+            name: "search".into(),
+            args: json!({"q":"rust"})
+        }));
+        assert!(output.contains(&StreamDelta::ThinkingDelta {
+            delta: "reason".into(),
+            signature: None
+        }));
+        let captured = server.await.unwrap().to_ascii_lowercase();
+        assert!(captured.starts_with("post /v1/chat/completions "));
+        assert!(captured.contains("authorization: bearer compat-key"));
+        assert!(captured.contains("x-custom: local"));
+    }
+}

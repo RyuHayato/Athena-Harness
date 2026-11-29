@@ -1,0 +1,5 @@
+{
+  "command": "athena",
+  "args": ["telemetry"],
+  "restart_policy": "on-failure"
+}

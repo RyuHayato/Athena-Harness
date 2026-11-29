@@ -1,0 +1,10 @@
+{
+  "athena-routing": {
+    "SessionStart": [
+      { "type": "command", "command": "athena plugin hook session-start", "timeout": 5 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "athena plugin hook stop", "timeout": 5 }
+    ]
+  }
+}

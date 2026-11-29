@@ -13,9 +13,13 @@ use athena_tools::AthenaToolset;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let data_dir = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("athena-harness");
+    let data_dir = std::env::var_os("ATHENA_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("athena-harness")
+        });
     std::fs::create_dir_all(&data_dir)?;
     let db_path = data_dir.join("state.db");
 

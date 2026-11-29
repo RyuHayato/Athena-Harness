@@ -1,0 +1,330 @@
+//! Validate a skill bundle in staging before making it discoverable.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use athena_contract::{
+    ApprovalDecision, ApprovalRequest, AthenaError, SandboxMode, Tool, ToolExecutionContext,
+    ToolOutput, ToolSchema,
+};
+use chrono::Utc;
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::process::Command;
+use uuid::Uuid;
+
+use crate::customizations::parse_skill_frontmatter;
+
+const MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct SynthesizeSkill;
+
+impl SynthesizeSkill {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillDraft {
+    slug: String,
+    #[serde(alias = "content", alias = "markdown")]
+    skill_md: String,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    validation_command: Option<String>,
+    #[serde(default = "default_timeout")]
+    timeout_secs: u64,
+}
+
+fn default_timeout() -> u64 {
+    30
+}
+
+fn blocked(reason: impl Into<String>) -> AthenaError {
+    AthenaError::VerificationBlocked {
+        reason: reason.into(),
+        tampered_files: Vec::new(),
+    }
+}
+
+/// Only portable slugs are accepted, so Windows prefixes and Unix traversal have
+/// the same result on every host.
+pub fn validate_slug(slug: &str) -> Result<(), AthenaError> {
+    if slug.is_empty()
+        || slug.len() > 64
+        || slug.starts_with('-')
+        || slug.ends_with('-')
+        || !slug
+            .bytes()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
+        || matches!(
+            slug,
+            "con"
+                | "prn"
+                | "aux"
+                | "nul"
+                | "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
+        )
+    {
+        return Err(blocked("skill slug must be a portable lowercase name containing only letters, digits and hyphens"));
+    }
+    Ok(())
+}
+
+pub fn validate_secrets(content: &str) -> Result<(), AthenaError> {
+    let secrets =
+        Regex::new(r"(?i)(\bsk-[a-z0-9_-]*|ant-api[a-z0-9_-]*|\bbearer\s+[a-z0-9._~+/=-]+)")
+            .map_err(|error| AthenaError::Config(error.to_string()))?;
+    if secrets.is_match(content) {
+        return Err(blocked(
+            "potential credential found; remove secrets before registering a skill",
+        ));
+    }
+    Ok(())
+}
+
+fn safe_relative(path: &str) -> Result<PathBuf, AthenaError> {
+    let relative = Path::new(path);
+    if path.is_empty()
+        || path.contains(['\\', ':'])
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(blocked("bundle files must stay within the skill directory"));
+    }
+    if relative
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("SKILL.md"))
+    {
+        return Err(blocked("supporting files cannot replace SKILL.md"));
+    }
+    Ok(relative.to_path_buf())
+}
+
+fn skill_root(cwd: &Path) -> Result<PathBuf, AthenaError> {
+    let cwd = fs::canonicalize(cwd)?;
+    let mut root = cwd.clone();
+    for component in [".agents", "skills"] {
+        let expected = root.join(component);
+        match fs::create_dir(&expected) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let canonical = fs::canonicalize(&expected)?;
+        if canonical != expected || !canonical.starts_with(&cwd) || !canonical.is_dir() {
+            return Err(blocked("skill root must be a real directory inside this workspace; symlink redirects are rejected"));
+        }
+        root = canonical;
+    }
+    Ok(root)
+}
+
+struct Staging {
+    path: PathBuf,
+    root: PathBuf,
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // Recheck containment before recursive cleanup. A validation command may
+        // have replaced this directory with a link, which must never be followed.
+        if let Ok(canonical) = fs::canonicalize(&self.path) {
+            if canonical == self.path && canonical.parent() == Some(self.root.as_path()) {
+                let _ = fs::remove_dir_all(&canonical);
+            }
+        }
+    }
+}
+
+fn validate_staged(path: &Path) -> Result<(String, String), AthenaError> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() || fs::canonicalize(path)? != path {
+        return Err(blocked("validation replaced the staging directory"));
+    }
+    let mut total = 0usize;
+    for entry in walkdir::WalkDir::new(path).follow_links(false) {
+        let entry = entry.map_err(|error| blocked(error.to_string()))?;
+        if entry.file_type().is_symlink() {
+            return Err(blocked("skill bundles cannot contain symbolic links"));
+        }
+        if entry.file_type().is_file() {
+            total = total.saturating_add(
+                entry
+                    .metadata()
+                    .map_err(|error| blocked(error.to_string()))?
+                    .len() as usize,
+            );
+            if total > MAX_BUNDLE_BYTES {
+                return Err(blocked("skill bundle exceeds 2 MiB"));
+            }
+            let content = fs::read_to_string(entry.path())
+                .map_err(|_| blocked("skill bundles must contain UTF-8 text files"))?;
+            validate_secrets(&content)?;
+        }
+    }
+    let markdown = fs::read_to_string(path.join("SKILL.md"))?;
+    parse_skill_frontmatter(&markdown).map_err(|error| blocked(error.to_string()))
+}
+
+#[async_trait]
+impl Tool for SynthesizeSkill {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "synthesize_skill".into(),
+            description: "Create a reusable workspace skill after frontmatter, path and credential validation. Optional validation_command runs in a staging copy before registration; restricted sessions require approval for commands.".into(),
+            input_schema: json!({
+                "type":"object", "properties":{
+                    "slug":{"type":"string"},
+                    "skill_md":{"type":"string","description":"Full SKILL.md with YAML name and description frontmatter"},
+                    "files":{"type":"object","additionalProperties":{"type":"string"}},
+                    "validation_command":{"type":"string"},
+                    "timeout_secs":{"type":"integer","minimum":1,"maximum":30}
+                }, "required":["slug","skill_md"], "additionalProperties":false
+            }),
+            defer_loading: true,
+            read_only: false,
+        }
+    }
+
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let draft: SkillDraft = serde_json::from_value(args)?;
+        validate_slug(&draft.slug)?;
+        parse_skill_frontmatter(&draft.skill_md).map_err(|error| blocked(error.to_string()))?;
+        validate_secrets(&draft.skill_md)?;
+        let mut size = draft.skill_md.len();
+        for (name, content) in &draft.files {
+            safe_relative(name)?;
+            validate_secrets(content)?;
+            size = size.saturating_add(content.len());
+        }
+        if size > MAX_BUNDLE_BYTES {
+            return Err(blocked("skill bundle exceeds 2 MiB"));
+        }
+        if draft.timeout_secs == 0 || draft.timeout_secs > 30 {
+            return Err(blocked(
+                "validation timeout must be between 1 and 30 seconds",
+            ));
+        }
+        if let Some(command) = &draft.validation_command {
+            validate_secrets(command)?;
+            if ctx.sandbox_mode == SandboxMode::Restricted {
+                let decision = ctx
+                    .approval_gate
+                    .request_approval(ApprovalRequest {
+                        id: Uuid::new_v4().to_string(),
+                        session_id: ctx.session_id.clone(),
+                        tool_name: "synthesize_skill".into(),
+                        summary: format!("Run validation for skill {}", draft.slug),
+                        command_or_path: command.clone(),
+                        prefix_rule_candidate: None,
+                        created_at: Utc::now(),
+                    })
+                    .await?;
+                if matches!(decision, ApprovalDecision::Deny { .. }) {
+                    return Err(blocked("skill validation command was denied"));
+                }
+            }
+        }
+        let cwd = ctx.worktree_path.as_deref().unwrap_or(&ctx.cwd);
+        let root = skill_root(cwd)?;
+        let destination = root.join(&draft.slug);
+        if destination.exists() || fs::symlink_metadata(&destination).is_ok() {
+            return Err(blocked(
+                "a skill with this slug already exists; choose a new slug",
+            ));
+        }
+        let stage = Staging {
+            path: root.join(format!(".pending-{}", Uuid::new_v4())),
+            root: root.clone(),
+        };
+        fs::create_dir(&stage.path)?;
+        fs::write(stage.path.join("SKILL.md"), &draft.skill_md)?;
+        for (path, content) in &draft.files {
+            let path = stage.path.join(safe_relative(path)?);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, content)?;
+        }
+        if let Some(command) = &draft.validation_command {
+            #[cfg(windows)]
+            let mut process = {
+                let mut process = Command::new("cmd");
+                process.args(["/d", "/s", "/c", command]);
+                process
+            };
+            #[cfg(not(windows))]
+            let mut process = {
+                let mut process = Command::new("sh");
+                process.args(["-c", command]);
+                process
+            };
+            let mut child = process
+                .current_dir(&stage.path)
+                .env("ATHENA_SKILL_ROOT", &stage.path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let status =
+                tokio::time::timeout(Duration::from_secs(draft.timeout_secs), child.wait())
+                    .await
+                    .map_err(|_| blocked("skill validation command timed out"))??;
+            if !status.success() {
+                return Err(blocked(format!(
+                    "skill validation command failed with {status}"
+                )));
+            }
+        }
+        // Validate again because a validation command can modify bundle contents.
+        let (name, description) = validate_staged(&stage.path)?;
+        if fs::canonicalize(&root)? != root || !root.is_dir() {
+            return Err(blocked("skill root changed during validation"));
+        }
+        if destination.exists() || fs::symlink_metadata(&destination).is_ok() {
+            return Err(blocked(
+                "another skill was registered with this slug during validation",
+            ));
+        }
+        fs::rename(&stage.path, &destination)?;
+        Ok(ToolOutput {
+            output: format!("Registered verified skill {name}: {description}"),
+            is_error: false,
+            metadata: BTreeMap::from([
+                ("skill_md_path".into(), json!(destination.join("SKILL.md"))),
+                ("verified".into(), json!(true)),
+            ]),
+        })
+    }
+}

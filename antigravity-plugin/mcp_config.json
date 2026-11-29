@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "athena": { "command": "athena", "args": ["mcp", "serve"], "env": {} }
+  }
+}

@@ -1,3 +1,8 @@
 {
-  "name": "athena-harness"
+  "name": "athena-harness",
+  "version": "0.1.0",
+  "description": "Delegate verified Rust, multi-model, and long-running tasks to Athena Harness.",
+  "author": "Athena Harness contributors",
+  "homepage": "https://github.com/athena-harness/athena-harness",
+  "repository": "https://github.com/athena-harness/athena-harness"
 }
