@@ -68,7 +68,7 @@ $env:ATHENA_FALLBACK_CHAIN = "openai:gpt-6.1-sol -> anthropic:claude-sonnet-4-5 
 # Deterministic pass@k and pass^k benchmark suite
 .\bin\athena.exe bench --suite .\eval-suite.json --k 3 --max-concurrency 4
 
-# Export RL / Audit Trajectories (atropos | openhands | markdown)
+# Export trajectories with recognized credentials redacted. Use --raw only for private audit work.
 .\bin\athena.exe export <SESSION_ID> --format atropos --output rollout.jsonl
 ```
 

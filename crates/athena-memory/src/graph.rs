@@ -2,13 +2,14 @@
 //! shared-path auto-linking, and bounded recall activation boosting.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use athena_contract::{AthenaError, MemoryEntry};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
-use crate::store::{storage, Command};
+use crate::store::{normalize_workspace, reject_secrets, storage, Command};
 use crate::AthenaMemoryStore;
 
 /// The only relation kinds a memory edge may use.
@@ -53,6 +54,29 @@ fn edge_error(message: impl std::fmt::Display) -> AthenaError {
     storage(format!("memory graph edge rejected: {message}"))
 }
 
+fn validate_endpoint(id: &str) -> Result<(), AthenaError> {
+    if id.trim().is_empty() || id.len() > crate::store::MAX_ID_BYTES || id.contains('\0') {
+        return Err(edge_error("invalid endpoint id"));
+    }
+    reject_secrets(id)
+}
+
+fn ensure_visible(connection: &Connection, id: &str, workspace: &Path) -> Result<(), AthenaError> {
+    let visible = connection
+        .query_row(
+            "SELECT 1 FROM memories WHERE id=?1 AND (workspace IS NULL OR workspace=?2)
+             AND superseded_by IS NULL AND retired_at IS NULL",
+            params![id, workspace.to_str()],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(storage)?;
+    if visible.is_none() {
+        return Err(edge_error("endpoint is not active in the current workspace"));
+    }
+    Ok(())
+}
+
 pub(crate) fn upsert_edge(
     tx: &Transaction<'_>,
     source_id: &str,
@@ -60,6 +84,9 @@ pub(crate) fn upsert_edge(
     relation: &str,
     weight: f64,
 ) -> Result<(), AthenaError> {
+    for endpoint in [source_id, target_id] {
+        validate_endpoint(endpoint)?;
+    }
     if source_id == target_id {
         return Err(edge_error("an entry cannot point at itself"));
     }
@@ -277,21 +304,39 @@ pub(crate) fn related_entries(
     id: &str,
     max_hops: usize,
     limit: usize,
+    workspace: Option<&Path>,
 ) -> Result<Vec<RelatedMemory>, AthenaError> {
+    validate_endpoint(id)?;
+    let workspace = workspace.map(normalize_workspace).transpose()?;
+    if let Some(workspace) = &workspace {
+        ensure_visible(connection, id, workspace)?;
+    }
     let mut adjacency: HashMap<String, Vec<(String, String, f64)>> = HashMap::new();
     {
         let mut statement = connection
-            .prepare("SELECT source_id, target_id, relation, weight FROM memory_edges")
+            .prepare(
+                "SELECT e.source_id, e.target_id, e.relation, e.weight FROM memory_edges e
+                 JOIN memories s ON s.id=e.source_id JOIN memories t ON t.id=e.target_id
+                 WHERE (?1 IS NULL OR (
+                   (s.workspace IS NULL OR s.workspace=?1) AND
+                   (t.workspace IS NULL OR t.workspace=?1) AND
+                   s.superseded_by IS NULL AND s.retired_at IS NULL AND
+                   t.superseded_by IS NULL AND t.retired_at IS NULL))
+                 ORDER BY e.source_id,e.target_id,e.relation",
+            )
             .map_err(storage)?;
         let edges = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, f64>(3)?,
-                ))
-            })
+            .query_map(
+                params![workspace.as_ref().and_then(|path| path.to_str())],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, f64>(3)?,
+                    ))
+                },
+            )
             .map_err(storage)?;
         for edge in edges {
             let (source, target, relation, weight) = edge.map_err(storage)?;
@@ -393,12 +438,24 @@ impl AthenaMemoryStore {
         relation: &str,
         weight: f64,
     ) -> Result<(), AthenaError> {
+        self.link_with_scope(source_id, target_id, relation, weight, None).await
+    }
+
+    pub(crate) async fn link_with_scope(
+        &self,
+        source_id: &str,
+        target_id: &str,
+        relation: &str,
+        weight: f64,
+        workspace: Option<&Path>,
+    ) -> Result<(), AthenaError> {
         let relation = relation.to_owned();
         self.request(move |reply| Command::Link {
             source_id: source_id.to_owned(),
             target_id: target_id.to_owned(),
             relation,
             weight,
+            workspace: workspace.map(Path::to_path_buf),
             reply,
         })
         .await
@@ -411,6 +468,16 @@ impl AthenaMemoryStore {
         max_hops: usize,
         limit: usize,
     ) -> Result<Vec<RelatedMemory>, AthenaError> {
+        self.related_with_scope(id, max_hops, limit, None).await
+    }
+
+    pub(crate) async fn related_with_scope(
+        &self,
+        id: &str,
+        max_hops: usize,
+        limit: usize,
+        workspace: Option<&Path>,
+    ) -> Result<Vec<RelatedMemory>, AthenaError> {
         if !matches!(max_hops, 1..=2) {
             return Err(AthenaError::Config("max_hops must be 1 or 2".into()));
         }
@@ -422,6 +489,7 @@ impl AthenaMemoryStore {
             id: id.to_owned(),
             max_hops,
             limit,
+            workspace: workspace.map(PathBuf::from),
             reply,
         })
         .await
@@ -435,11 +503,19 @@ pub(crate) fn link(
     target_id: &str,
     relation: &str,
     weight: f64,
+    workspace: Option<&Path>,
 ) -> Result<(), AthenaError> {
+    for endpoint in [source_id, target_id] {
+        validate_endpoint(endpoint)?;
+    }
+    let workspace = workspace.map(normalize_workspace).transpose()?;
     let tx = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(storage)?;
     for endpoint in [source_id, target_id] {
+        if let Some(workspace) = &workspace {
+            ensure_visible(&tx, endpoint, workspace)?;
+        }
         let exists = tx
             .query_row(
                 "SELECT 1 FROM memories WHERE id=?1",
@@ -449,7 +525,7 @@ pub(crate) fn link(
             .optional()
             .map_err(storage)?;
         if exists.is_none() {
-            return Err(edge_error(format!("endpoint {endpoint:?} does not exist")));
+            return Err(edge_error("endpoint does not exist"));
         }
     }
     upsert_edge(&tx, source_id, target_id, relation, weight)?;

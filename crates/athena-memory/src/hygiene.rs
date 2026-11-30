@@ -101,10 +101,11 @@ impl AthenaMemoryStore {
 
     /// Supersede near-duplicate active entries into one canonical survivor.
     ///
-    /// Candidates are grouped by `(workspace, category)`; within a group the
-    /// canonical entry is the highest-confidence, newest id-sorted entry, and
-    /// every other member whose hashed-vector cosine similarity with it is at
-    /// or above `similarity_threshold` is atomically superseded into it. Graph
+    /// Candidates are grouped by `(workspace, category)` and ranked by highest
+    /// confidence, newest timestamp, then ascending id. Each unmatched entry
+    /// becomes a canonical survivor for later entries directly similar to it
+    /// at or above `similarity_threshold`. Independent clusters are compacted
+    /// in the same pass; similarity is never inferred transitively. Graph
     /// edges migrate with each supersession and a full provenance row lands in
     /// `memory_hygiene_log`. Returns the number of entries superseded.
     pub async fn compact_near_duplicates(
@@ -194,20 +195,29 @@ pub(crate) fn compact(
         }
         let mut members = members.clone();
         members.sort_by(canonical_order);
-        let (canonical, canonical_features) = &members[0];
-        for (other, other_features) in members.iter().skip(1) {
-            let similarity = canonical_features.cosine(other_features);
-            if similarity >= f64::from(threshold) {
-                plan.push(Compaction {
-                    subject_id: other.id.clone(),
-                    canonical_id: canonical.id.clone(),
-                    similarity,
-                    workspace: if scope_workspace.is_empty() {
-                        None
-                    } else {
-                        Some(scope_workspace.clone())
-                    },
-                });
+        let mut assigned = vec![false; members.len()];
+        for (index, (canonical, canonical_features)) in members.iter().enumerate() {
+            if assigned[index] {
+                continue;
+            }
+            for (other_index, (other, other_features)) in members.iter().enumerate().skip(index + 1) {
+                if assigned[other_index] {
+                    continue;
+                }
+                let similarity = canonical_features.cosine(other_features);
+                if similarity >= f64::from(threshold) {
+                    assigned[other_index] = true;
+                    plan.push(Compaction {
+                        subject_id: other.id.clone(),
+                        canonical_id: canonical.id.clone(),
+                        similarity,
+                        workspace: if scope_workspace.is_empty() {
+                            None
+                        } else {
+                            Some(scope_workspace.clone())
+                        },
+                    });
+                }
             }
         }
     }
@@ -246,4 +256,46 @@ pub(crate) fn compact(
     }
     tx.commit().map_err(storage)?;
     Ok(superseded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use athena_contract::{MemoryCategory, MemoryEngine};
+    use crate::ranking::FeatureVector;
+
+    #[tokio::test]
+    async fn similarity_chains_do_not_merge_entries_below_the_survivor_threshold() {
+        let bodies = [
+            "alpha beta gamma delta",
+            "alpha beta gamma delta epsilon",
+            "beta gamma delta epsilon",
+        ];
+        let vectors = bodies.map(FeatureVector::from_text);
+        let adjacent = vectors[0].cosine(&vectors[1]).min(vectors[1].cosine(&vectors[2]));
+        let distant = vectors[0].cosine(&vectors[2]);
+        let threshold = ((adjacent + distant) / 2.0) as f32;
+        assert!((0.5..=1.0).contains(&threshold));
+        assert!(distant < f64::from(threshold));
+        assert!(adjacent > f64::from(threshold));
+        let store = AthenaMemoryStore::open(":memory:").unwrap();
+        let stamp = Utc::now();
+        for (index, content) in bodies.into_iter().enumerate() {
+            store.remember(MemoryEntry {
+                id: format!("chain-{index}"),
+                workspace: None,
+                category: MemoryCategory::ArchitectureFact,
+                key: format!("chain-{index}"),
+                content: content.into(),
+                confidence: 1.0 - index as f32 * 0.1,
+                provenance_session_id: None,
+                updated_at: stamp,
+                superseded_by: None,
+            }).await.unwrap();
+        }
+        assert_eq!(store.compact_near_duplicates(None, threshold).await.unwrap(), 1);
+        assert_eq!(store.history("chain-1").await.unwrap()[0].superseded_by.as_deref(), Some("chain-0"));
+        assert_eq!(store.history("chain-2").await.unwrap().len(), 1);
+        assert_eq!(store.compact_near_duplicates(None, threshold).await.unwrap(), 0);
+    }
 }

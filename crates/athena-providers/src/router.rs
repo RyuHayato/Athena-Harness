@@ -211,6 +211,9 @@ struct Boundary {
     originals: Vec<ConversationTurn>,
 }
 
+type RequestPreflight =
+    dyn Fn(&ModelInvocationRequest) -> Result<(), AthenaError> + Send + Sync;
+
 /// Retries occur only before any streaming output has been delivered. Replaying
 /// a partially consumed response could duplicate text or execute tools twice.
 pub struct MultiProtocolRouter {
@@ -226,6 +229,7 @@ pub struct MultiProtocolRouter {
     fallback_chain: Vec<ModelTarget>,
     phase_overrides: Vec<(TaskPhase, ModelTarget)>,
     discovery_probe_urls: Option<Vec<String>>,
+    request_preflight: Option<Arc<RequestPreflight>>,
 }
 impl MultiProtocolRouter {
     pub fn new_default() -> Self {
@@ -249,8 +253,29 @@ impl MultiProtocolRouter {
             fallback_chain: Vec::new(),
             phase_overrides: Vec::new(),
             discovery_probe_urls: None,
+            request_preflight: None,
         }
     }
+    /// Install a session-aware budget check for every actual dispatch target.
+    /// Rejected cascade candidates are skipped before credentials or I/O; the
+    /// hook also runs for retries, native compaction, and summary requests.
+    /// The shared request contract has no USD policy, so the composition root
+    /// must connect this hook to its context engine's `check_request_budget`.
+    pub fn with_request_preflight(
+        mut self,
+        preflight: impl Fn(&ModelInvocationRequest) -> Result<(), AthenaError> + Send + Sync + 'static,
+    ) -> Self {
+        self.request_preflight = Some(Arc::new(preflight));
+        self
+    }
+
+    fn check_request_preflight(&self, req: &ModelInvocationRequest) -> Result<(), AthenaError> {
+        match &self.request_preflight {
+            Some(preflight) => preflight(req),
+            None => Ok(()),
+        }
+    }
+
     pub fn with_fallback_chain(mut self, chain: Vec<ModelTarget>) -> Self {
         self.fallback_chain = chain;
         self
@@ -364,6 +389,11 @@ impl MultiProtocolRouter {
         );
         let mut last_error = None;
         for target in targets {
+            let candidate = self.normalize_for_target(&req, &target).await;
+            if let Err(error) = self.check_request_preflight(&candidate) {
+                last_error = Some(error);
+                continue;
+            }
             let health_key: HealthKey = (target.provider_id.clone(), target.model_id.clone());
             // A tripped circuit costs zero timeout delay: skip straight to the
             // next cascade entry instead of waiting on a known-dead target.
@@ -383,7 +413,6 @@ impl MultiProtocolRouter {
             // RAII probe ownership: dropped guards release the HalfOpen slot,
             // covering prepare errors and caller-future cancellation alike.
             let guard = ProbeGuard::arm(&self.health, &health_key, admission.probe);
-            let candidate = self.normalize_for_target(&req, &target).await;
             // A fallback may have a much smaller context window than the
             // primary. Re-evaluate pressure against its own capabilities.
             let (candidate, sent) = match self.prepare(candidate).await {
@@ -442,6 +471,7 @@ impl MultiProtocolRouter {
     ) -> Result<DeltaStream, AthenaError> {
         let health_key: HealthKey = (req.target.provider_id.clone(), req.target.model_id.clone());
         if req.target.wire_protocol == WireProtocol::CliBridge {
+            self.check_request_preflight(&req)?;
             let started = Instant::now();
             let inner = match self.cli.stream(req).await {
                 Ok(inner) => inner,
@@ -461,6 +491,7 @@ impl MultiProtocolRouter {
         let mut excluded = HashSet::new();
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
+            self.check_request_preflight(&req)?;
             // A circuit tripped mid-dispatch must not keep burning retries
             // against an open target; cascade onward immediately instead.
             if attempt > 0 && !probe {
@@ -554,6 +585,10 @@ impl MultiProtocolRouter {
         let mut last_error = None;
         for target in targets {
             let candidate = self.normalize_for_target(&req, &target).await;
+            if let Err(error) = self.check_request_preflight(&candidate) {
+                last_error = Some(error);
+                continue;
+            }
             let origin = TargetKey::from_request(&candidate);
             match self.dispatch_compact_target(candidate).await {
                 Ok(result) => return Ok((result, origin)),
@@ -579,6 +614,7 @@ impl MultiProtocolRouter {
         let mut excluded = HashSet::new();
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
+            self.check_request_preflight(&req)?;
             let lease = match self.vault.acquire_excluding(provider, &excluded) {
                 Ok(key) => key,
                 Err(error) => {
@@ -1365,6 +1401,130 @@ mod tests {
         let listener = TcpListener::from_std(listener).unwrap();
         (listener, format!("http://{address}/v1"))
     }
+    #[tokio::test]
+    async fn budget_preflight_skips_unpriced_primary_before_io_and_uses_known_fallback() {
+        let (blocked, blocked_url) = local_listener();
+        let (allowed, allowed_url) = local_listener();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = allowed.accept().await.unwrap();
+            let body = read_request(&mut socket).await;
+            assert!(body.contains("gpt-6.1-sol"));
+            write_response(
+                &mut socket, "200 OK",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"priced fallback\"}}]}\n\ndata: [DONE]\n\n",
+                "text/event-stream",
+            ).await;
+        });
+        let mut req = request(vec![text_turn("recent")]);
+        req.target.model_id = "gpt-6.2-sol".into();
+        req.target.base_url = Some(blocked_url);
+        req.target.wire_protocol = WireProtocol::OpenaiChatCompletions;
+        let mut known = req.target.clone();
+        known.model_id = "gpt-6.1-sol".into();
+        known.base_url = Some(allowed_url);
+        let checked = Arc::new(Mutex::new(Vec::new()));
+        let captured = checked.clone();
+        let router = MultiProtocolRouter::with_vault(Arc::new(AuthVault::new()))
+            .with_compaction_interval(0)
+            .with_fallback_chain(vec![known])
+            .with_request_preflight(move |candidate| {
+                captured.lock().unwrap().push(candidate.target.model_id.clone());
+                if crate::vault::TokenPricing::for_model(&candidate.target.model_id).is_none() {
+                    return Err(AthenaError::Config("unknown pricing under USD cap".into()));
+                }
+                Ok(())
+            });
+        let mut deltas = tokio::time::timeout(std::time::Duration::from_secs(5), router.stream(req))
+            .await.unwrap().unwrap();
+        let mut text = String::new();
+        while let Some(delta) = deltas.next().await {
+            if let StreamDelta::TextDelta { delta } = delta.unwrap() {
+                text.push_str(&delta);
+            }
+        }
+        assert_eq!(text, "priced fallback");
+        server.await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), blocked.accept()).await.is_err());
+        let checked = checked.lock().unwrap();
+        assert_eq!(checked.first().unwrap(), "gpt-6.2-sol");
+        assert!(checked.iter().skip(1).all(|model| model == "gpt-6.1-sol"));
+    }
+
+    #[tokio::test]
+    async fn budget_preflight_rejects_unpriced_fallbacks_and_compaction_without_io() {
+        let (listener, url) = local_listener();
+        let mut req = request(vec![text_turn("recent")]);
+        req.target.model_id = "gpt-6.2".into();
+        req.target.base_url = Some(url.clone());
+        let mut fallback = req.target.clone();
+        fallback.model_id = "gpt-6.2-sol".into();
+        let checked = Arc::new(Mutex::new(Vec::new()));
+        let captured = checked.clone();
+        let router = MultiProtocolRouter::with_vault(Arc::new(AuthVault::new()))
+            .with_fallback_chain(vec![fallback])
+            .with_request_preflight(move |candidate| {
+                captured.lock().unwrap().push(candidate.target.model_id.clone());
+                Err(AthenaError::Config("unknown pricing under USD cap".into()))
+            });
+        assert!(matches!(router.stream(req.clone()).await, Err(AthenaError::Config(_))));
+        assert_eq!(*checked.lock().unwrap(), vec!["gpt-6.2", "gpt-6.2-sol"]);
+        assert!(router.compact(req.clone()).await.is_err());
+        req.target.wire_protocol = WireProtocol::OpenaiChatCompletions;
+        assert!(router.compact(req).await.is_err());
+        assert_eq!(checked.lock().unwrap().len(), 4);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn budget_preflight_checks_phase_overrides_before_cli_dispatch() {
+        let mut phase_target = ModelTarget::gpt_6_1_sol_default();
+        phase_target.model_id = "gpt-6.2-sol".into();
+        phase_target.wire_protocol = WireProtocol::CliBridge;
+        let router = MultiProtocolRouter::with_vault(Arc::new(AuthVault::new()))
+            .with_phase_override(TaskPhase::Plan, phase_target)
+            .with_request_preflight(|candidate| {
+                assert_eq!(candidate.target.model_id, "gpt-6.2-sol");
+                assert_eq!(candidate.target.wire_protocol, WireProtocol::CliBridge);
+                Err(AthenaError::Config("unknown pricing under USD cap".into()))
+            });
+        assert!(matches!(
+            router.stream_for_phase(request(vec![]), TaskPhase::Plan).await,
+            Err(AthenaError::Config(message)) if message == "unknown pricing under USD cap"
+        ));
+    }
+
+    #[tokio::test]
+    async fn budget_preflight_rechecks_before_provider_retries() {
+        let (listener, url) = local_listener();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            write_response(&mut socket, "503 Unavailable", "{}", "application/json").await;
+            listener
+        });
+        let calls = Arc::new(Mutex::new(0));
+        let captured = calls.clone();
+        let router = MultiProtocolRouter::with_vault(Arc::new(AuthVault::new()))
+            .with_compaction_interval(0)
+            .with_request_preflight(move |_| {
+                let mut calls = captured.lock().unwrap();
+                *calls += 1;
+                if *calls > 2 {
+                    return Err(AthenaError::Config("USD cap changed before retry".into()));
+                }
+                Ok(())
+            });
+        let mut req = request(vec![]);
+        req.target.base_url = Some(url);
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), router.stream(req)).await.unwrap(),
+            Err(AthenaError::Config(message)) if message == "USD cap changed before retry"
+        ));
+        assert_eq!(*calls.lock().unwrap(), 3);
+        let listener = server.await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+
     #[test]
     fn foreign_switch_restores_archival_turns_and_keeps_opaque_state() {
         let original = text_turn("original");

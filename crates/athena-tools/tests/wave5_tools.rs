@@ -387,7 +387,9 @@ async fn batch_edit_dry_run_renders_diffs_without_writing() {
         &*batch,
         json!({"dry_run":true,"operations":[
             {"path":"keep.txt","kind":"str_replace","old_string":"before","new_string":"after"},
-            {"path":"fresh.txt","kind":"write","content":"new\n"}
+            {"path":"fresh.txt","kind":"write","content":"first\nsecond\n"},
+            {"path":"fresh.txt","kind":"str_replace","old_string":"first","new_string":"created"},
+            {"path":"fresh.txt","kind":"hashline","operation":"replace_range","start_line":2,"start_hash":edit::read_file::line_hash("second"),"replacement":"finished"}
         ]}),
         dir.path(),
     )
@@ -396,6 +398,7 @@ async fn batch_edit_dry_run_renders_diffs_without_writing() {
     assert!(output.contains("+++ b/keep.txt"));
     assert!(output.contains("-before\n+after"));
     assert!(output.contains("+++ b/fresh.txt"));
+    assert!(output.contains("+created\n+finished"));
     assert_eq!(
         std::fs::read_to_string(dir.path().join("keep.txt")).unwrap(),
         "before\nunchanged\n"

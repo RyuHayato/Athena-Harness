@@ -156,7 +156,7 @@ async fn bench_command_runs_suite_writes_report_and_forwards_k() {
     let temp = TempDir::new().unwrap();
     let cwd = temp.path();
     let suite = cwd.join("suite.json");
-    std::fs::write(&suite, r#"[{"id":"t1","prompt":"make the test pass"},{"prompt":"second task id is synthesized"}]"#).unwrap();
+    std::fs::write(&suite, r#"[{"id":"t1","prompt":"make the test pass","assertions":[{"type":"response_contains","needle":"pass"}]},{"prompt":"second task id is synthesized","assertions":[{"type":"file_exists","path":"README.md"}]}]"#).unwrap();
     let report_path = cwd.join("report.json");
     let kernel = Arc::new(Wave3Kernel::new());
     commands::run(
@@ -188,7 +188,7 @@ async fn bench_command_rejects_bad_ranges_and_missing_eval_engine() {
     let temp = TempDir::new().unwrap();
     let cwd = temp.path();
     let suite = cwd.join("suite.json");
-    std::fs::write(&suite, r#"[{"prompt":"anything"}]"#).unwrap();
+    std::fs::write(&suite, r#"[{"prompt":"anything","assertions":[{"type":"response_contains","needle":"ok"}]}]"#).unwrap();
     let kernel = Arc::new(Wave3Kernel::new());
     let error = commands::run(
         commands::Command::Bench { suite: suite.clone(), k: 0, max_concurrency: 4, output: None },
@@ -206,7 +206,7 @@ async fn bench_command_rejects_bad_ranges_and_missing_eval_engine() {
         kernel_dyn(kernel.clone()), cwd, OutputFormat::Text,
     ).await.unwrap_err();
     assert!(error.to_string().contains("at least one eval task"));
-    std::fs::write(&suite, r#"[{"prompt":"anything"}]"#).unwrap();
+    std::fs::write(&suite, r#"[{"prompt":"anything","assertions":[{"type":"response_contains","needle":"ok"}]}]"#).unwrap();
     let error = commands::run(
         commands::Command::Bench { suite, k: 1, max_concurrency: 1, output: None },
         Arc::new(BareKernel) as Arc<dyn HarnessKernel>, cwd, OutputFormat::Text,

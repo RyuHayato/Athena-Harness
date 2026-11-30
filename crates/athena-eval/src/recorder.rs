@@ -22,11 +22,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
 
 use athena_contract::{AthenaError, EvalSuiteReport, EvalTaskSpec, HarnessKernel};
 
-use crate::runner::{self, EvalRunOptions, TrialOutcome};
+use crate::runner::{self, EvalRunOptions};
 
 /// Maximum characters retained for the sanitized task-id path component
 /// before the disambiguating digest suffix is appended.
@@ -149,53 +148,52 @@ pub async fn execute_suite_with_artifacts(
 ) -> Result<EvalSuiteReport, AthenaError> {
     let k = options.k.max(1);
     let trials = options.trials.max(k);
-    let max_concurrency = options.max_concurrency.clamp(1, runner::MAX_CONCURRENCY_CAP);
-    let semaphore = Arc::new(Semaphore::new(max_concurrency));
-
     let task_ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
-
-    let mut handles = Vec::with_capacity(task_ids.len() * trials);
-    for task in tasks {
-        let task = Arc::new(task);
-        for trial_idx in 0..trials {
+    let tasks: Vec<Arc<EvalTaskSpec>> = tasks.into_iter().map(Arc::new).collect();
+    let artifact_config = artifacts.clone();
+    let per_task = runner::run_bounded_trials(
+        tasks.len(),
+        trials,
+        options.max_concurrency,
+        {
             let kernel = Arc::clone(&kernel);
-            let semaphore = Arc::clone(&semaphore);
-            let task = Arc::clone(&task);
-            let artifacts = artifacts.clone();
-            handles.push(tokio::spawn(async move {
-                let permit = match semaphore.acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(err) => return TrialOutcome::failed(format!("limiter closed: {err}"), 0),
-                };
-                let _permit = permit;
-                let recorded = runner::run_single_trial_recorded(
-                    kernel,
-                    &task,
-                    trial_idx,
-                    options.auto_approve,
-                    &[],
-                    true,
-                )
-                .await;
-                let record_result =
-                    record_trial_artifacts(&artifacts, &task.id, trial_idx, &recorded);
-                let mut outcome = recorded.outcome;
-                if let Err(err) = record_result {
-                    outcome.passed = false;
-                    outcome.failure_reason = Some(format!("artifact recording failed: {err}"));
+            let auto_approve = options.auto_approve;
+            move |task_idx, trial_idx| {
+                let kernel = Arc::clone(&kernel);
+                let task = Arc::clone(&tasks[task_idx]);
+                let artifacts = artifact_config.clone();
+                async move {
+                    let recorded = runner::run_single_trial_recorded(
+                        kernel,
+                        &task,
+                        trial_idx,
+                        auto_approve,
+                        &[],
+                        true,
+                    )
+                    .await;
+                    let record_result =
+                        record_trial_artifacts(&artifacts, &task.id, trial_idx, &recorded);
+                    let mut outcome = recorded.outcome;
+                    if let Err(err) = record_result {
+                        outcome.passed = false;
+                        outcome.failure_reason = Some(format!("artifact recording failed: {err}"));
+                    }
+                    outcome
                 }
-                outcome
-            }));
-        }
-    }
+            }
+        },
+    )
+    .await;
 
-    Ok(runner::aggregate_joined_handles(&task_ids, handles, trials, k).await)
+    Ok(runner::aggregate_trial_outcomes(&task_ids, per_task, k))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::grader::AssertionOutcome;
+    use crate::runner::TrialOutcome;
 
     #[test]
     fn sanitize_keeps_clean_ids_unchanged() {

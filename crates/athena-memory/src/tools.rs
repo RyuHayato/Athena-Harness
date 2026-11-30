@@ -258,7 +258,7 @@ impl Tool for MemoryTool {
                 }),
             ),
             Operation::Link => (
-                "Create or refresh a typed knowledge-graph edge between two memory ids so recall can propagate across the link.",
+                "Create or refresh a typed knowledge-graph edge between two active memories visible in the current workspace so recall can propagate across the link.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -272,7 +272,7 @@ impl Tool for MemoryTool {
                 }),
             ),
             Operation::Related => (
-                "Traverse the memory knowledge graph from one id, up to 1 or 2 hops, returning active linked memories.",
+                "Traverse the memory knowledge graph from an active id visible in the current workspace, up to 1 or 2 hops, returning active workspace and global memories.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -389,7 +389,13 @@ impl Tool for MemoryTool {
                     return Err(tool_error(name, "weight must be finite and between 0 and 1"));
                 }
                 self.store
-                    .link_entries(&args.source_id, &args.target_id, &args.relation, args.weight)
+                    .link_with_scope(
+                        &args.source_id,
+                        &args.target_id,
+                        &args.relation,
+                        args.weight,
+                        Some(&ctx.cwd),
+                    )
                     .await?;
                 Ok(output(json!({
                     "source_id": args.source_id,
@@ -409,7 +415,10 @@ impl Tool for MemoryTool {
                 if args.limit == 0 || args.limit > 100 {
                     return Err(tool_error(name, "limit must be between 1 and 100"));
                 }
-                let related = self.store.related(&args.id, args.max_hops, args.limit).await?;
+                let related = self
+                    .store
+                    .related_with_scope(&args.id, args.max_hops, args.limit, Some(&ctx.cwd))
+                    .await?;
                 Ok(output(serde_json::to_value(related)?))
             }
         }

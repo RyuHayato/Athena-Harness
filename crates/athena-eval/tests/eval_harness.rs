@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use athena_contract::{
-    ApprovalDecision, ApprovalRequest, AthenaError, ContentBlock, ConversationTurn, EvalAssertion,
-    EvalEngine, EvalTaskSpec, EventStream, HarnessEvent, HarnessKernel, HarnessSession,
-    ModelTarget, StreamDelta, TaskPhase, TurnRole,
+    ApprovalDecision, ApprovalPolicy, ApprovalRequest, AthenaError, ContentBlock, ConversationTurn,
+    EvalAssertion, EvalEngine, EvalTaskSpec, EventStream, HarnessEvent, HarnessKernel,
+    HarnessSession, ModelTarget, SandboxMode, SessionConfig, StreamDelta, TaskPhase, TurnRole,
 };
 use chrono::Utc;
 use futures::StreamExt;
@@ -49,11 +49,21 @@ enum Script {
     ProviderError,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct RecordedSessionConfig {
+    cwd: PathBuf,
+    model_id: String,
+    restricted: bool,
+    approval_policy: &'static str,
+    verification_enabled: bool,
+}
+
 struct KernelState {
     script: Script,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     work_ms: u64,
+    session_configs: Mutex<Vec<RecordedSessionConfig>>,
 }
 
 struct ScriptedKernel {
@@ -73,6 +83,7 @@ impl ScriptedKernel {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 work_ms: 0,
+                session_configs: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -84,6 +95,7 @@ impl ScriptedKernel {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 work_ms,
+                session_configs: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -245,6 +257,32 @@ impl HarnessKernel for ScriptedKernel {
     ) -> Result<Arc<dyn HarnessSession>, AthenaError> {
         Ok(Arc::new(ScriptedSession {
             cwd,
+            state: Arc::clone(&self.state),
+        }))
+    }
+
+    async fn create_session_with_config(
+        &self,
+        config: SessionConfig,
+    ) -> Result<Arc<dyn HarnessSession>, AthenaError> {
+        let approval_policy = match config.approval_policy {
+            ApprovalPolicy::AutoAllow => "auto_allow",
+            ApprovalPolicy::Interactive => "interactive",
+            ApprovalPolicy::DenyAll => "deny_all",
+        };
+        self.state
+            .session_configs
+            .lock()
+            .expect("session config lock")
+            .push(RecordedSessionConfig {
+                cwd: config.cwd.clone(),
+                model_id: config.target.model_id,
+                restricted: matches!(config.sandbox_mode, SandboxMode::Restricted),
+                approval_policy,
+                verification_enabled: config.verification_enabled,
+            });
+        Ok(Arc::new(ScriptedSession {
+            cwd: config.cwd,
             state: Arc::clone(&self.state),
         }))
     }
@@ -780,6 +818,63 @@ async fn provider_error_is_a_recorded_failure() {
     let reason = outcome.failure_reason.expect("reason");
     assert!(reason.contains("session error"), "reason: {reason}");
     assert!(reason.contains("simulated provider failure"), "reason: {reason}");
+}
+
+#[tokio::test]
+async fn trial_sessions_use_explicit_restricted_eval_config() {
+    let kernel_impl = Arc::new(ScriptedKernel::new(Script::Respond("CONFIG-OK".to_string())));
+    let kernel: Arc<dyn HarnessKernel> = kernel_impl.clone();
+    for (trial_idx, (auto_approve, expected_policy)) in
+        [(true, "auto_allow"), (false, "interactive")].into_iter().enumerate()
+    {
+        let task = EvalTaskSpec {
+            id: format!("config-{trial_idx}"),
+            prompt: "p".to_string(),
+            seed_files: BTreeMap::new(),
+            target: None,
+            assertions: vec![EvalAssertion::ResponseContains {
+                needle: "CONFIG-OK".to_string(),
+            }],
+            timeout_secs: 10,
+        };
+        let outcome = run_single_trial_with_options(
+            Arc::clone(&kernel),
+            Arc::new(task),
+            trial_idx,
+            auto_approve,
+        )
+        .await;
+        assert!(outcome.passed, "reason: {:?}", outcome.failure_reason);
+        let configs = kernel_impl
+            .state
+            .session_configs
+            .lock()
+            .expect("session config lock");
+        let config = &configs[trial_idx];
+        assert!(config.restricted, "trial must never inherit bypass mode");
+        assert_eq!(config.approval_policy, expected_policy);
+        assert!(!config.verification_enabled);
+        assert_eq!(config.model_id, "gpt-6.1-sol");
+        assert!(config.cwd.is_absolute(), "session cwd is the trial sandbox");
+    }
+}
+
+#[tokio::test]
+async fn assertion_free_trial_is_reported_as_ungraded_smoke() {
+    let kernel: Arc<dyn HarnessKernel> =
+        Arc::new(ScriptedKernel::new(Script::Respond("finished".to_string())));
+    let task = EvalTaskSpec {
+        id: "smoke-only".to_string(),
+        prompt: "p".to_string(),
+        seed_files: BTreeMap::new(),
+        target: None,
+        assertions: Vec::new(),
+        timeout_secs: 10,
+    };
+    let report = execute_suite(kernel, vec![task], 1, 1).await.expect("suite");
+    let case = &report.cases[0];
+    assert_eq!(case.successes, 0, "an ungraded smoke must not count as a scored success");
+    assert!(case.failure_reasons[0].contains("ungraded smoke"));
 }
 
 #[tokio::test]

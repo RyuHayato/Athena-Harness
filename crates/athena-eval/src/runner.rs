@@ -2,17 +2,20 @@
 //! capture, metric aggregation, and report/serialization utilities.
 
 use std::cmp::Ordering;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use athena_contract::{
-    ApprovalDecision, AthenaError, ContentBlock, EvalCaseReport, EvalSuiteReport, EvalTaskSpec,
-    HarnessEvent, HarnessKernel, HarnessSession, ModelTarget, StreamDelta, TaskPhase, TurnRole,
+    ApprovalDecision, ApprovalPolicy, AthenaError, ContentBlock, EvalCaseReport, EvalSuiteReport,
+    EvalTaskSpec, HarnessEvent, HarnessKernel, HarnessSession, ModelTarget, SessionConfig,
+    StreamDelta, TaskPhase, TurnRole,
 };
 use chrono::{SecondsFormat, Utc};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::grader;
 use crate::metrics::{mean, pass_hat_k, unbiased_pass_at_k};
@@ -41,7 +44,7 @@ pub struct EvalRunOptions {
     /// unbiased `pass@k` estimator always has full rank; run `trials >= k`
     /// (e.g. `trials = 10, k = 3`) for a true low-variance estimate.
     pub trials: usize,
-    /// Semaphore bound on concurrent trials (`1..=[`MAX_CONCURRENCY_CAP`]).
+    /// Worker bound on concurrent trials (`1..=[`MAX_CONCURRENCY_CAP`]).
     pub max_concurrency: usize,
     /// When `true` (the default `AutoAllow` policy), `ApprovalQueued` events
     /// raised by real kernels inside the isolated disposable trial sandbox
@@ -387,7 +390,15 @@ pub(crate) async fn run_single_trial_recorded(
         let prompt = task.prompt.clone();
         let session_slot = Arc::clone(&session_slot);
         async move {
-            let session = kernel.create_session(sandbox_root, target).await?;
+            let mut config = SessionConfig::headless_eval(sandbox_root, target);
+            // Keep the legacy boolean API's exact behavior: false leaves
+            // approvals pending for the trial timeout instead of denying them.
+            config.approval_policy = if auto_approve {
+                ApprovalPolicy::AutoAllow
+            } else {
+                ApprovalPolicy::Interactive
+            };
+            let session = kernel.create_session_with_config(config).await?;
             *session_slot.lock().expect("session slot mutex poisoned") =
                 Some(Arc::clone(&session));
             let mut stream = session.submit_prompt(prompt, TaskPhase::Implement).await?;
@@ -477,7 +488,9 @@ pub(crate) async fn run_single_trial_recorded(
         .map(|o| o.failure_reason())
         .take(3)
         .collect();
-    let failure = if failures.is_empty() {
+    let failure = if outcomes.is_empty() {
+        Some("ungraded smoke trial: no assertions configured".to_string())
+    } else if failures.is_empty() {
         None
     } else {
         Some(failures.join("; "))
@@ -526,7 +539,7 @@ fn aggregate_case(task_id: &str, outcomes: &[TrialOutcome], k: usize) -> EvalCas
 }
 
 /// Execute the full suite: every `(task, trial)` pair runs in its own fresh
-/// sandbox, throttled by a [`Semaphore`] capped at
+/// sandbox, bounded by a worker pool capped at
 /// `max_concurrency.clamp(1, MAX_CONCURRENCY_CAP)`, and results are
 /// aggregated into an [`EvalSuiteReport`]. Exactly `k` trials run per task,
 /// with approvals auto-resolved.
@@ -545,8 +558,9 @@ pub async fn execute_suite(
 }
 
 /// Execute the full suite with explicit [`EvalRunOptions`]: every task runs
-/// `trials` independent trials (clamped to at least `k`), throttled by a
-/// [`Semaphore`] capped at `max_concurrency.clamp(1, MAX_CONCURRENCY_CAP)`.
+/// `trials` independent trials (clamped to at least `k`), managed by a
+/// bounded worker pool with at most `max_concurrency.clamp(1, MAX_CONCURRENCY_CAP)`
+/// active trials.
 /// Running `trials > k` (e.g. `trials = 10, k = 3`) yields a true
 /// low-variance unbiased `pass@k` estimate instead of the degenerate
 /// `n == k` draw.
@@ -559,50 +573,103 @@ pub async fn execute_suite_with_options(
     let trials = options.trials.max(k);
     let auto_approve = options.auto_approve;
     let max_concurrency = options.max_concurrency.clamp(1, MAX_CONCURRENCY_CAP);
-    let semaphore = Arc::new(Semaphore::new(max_concurrency));
-
     let task_ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
-
-    let mut handles = Vec::with_capacity(task_ids.len() * trials);
-    for task in tasks {
-        let task = Arc::new(task);
-        for trial_idx in 0..trials {
+    let tasks: Vec<Arc<EvalTaskSpec>> = tasks.into_iter().map(Arc::new).collect();
+    let per_task = run_bounded_trials(
+        tasks.len(),
+        trials,
+        max_concurrency,
+        {
             let kernel = Arc::clone(&kernel);
-            let semaphore = Arc::clone(&semaphore);
-            let task = Arc::clone(&task);
-            handles.push(tokio::spawn(async move {
-                let permit = match semaphore.acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(err) => return TrialOutcome::failed(format!("limiter closed: {err}"), 0),
-                };
-                let _permit = permit;
-                run_single_trial_with_options(kernel, task, trial_idx, auto_approve).await
-            }));
+            move |task_idx, trial_idx| {
+                run_single_trial_with_options(
+                    Arc::clone(&kernel),
+                    Arc::clone(&tasks[task_idx]),
+                    trial_idx,
+                    auto_approve,
+                )
+            }
+        },
+    )
+    .await;
+
+    Ok(aggregate_trial_outcomes(&task_ids, per_task, k))
+}
+
+/// Run trial jobs with only `max_concurrency` workers alive at a time.
+///
+/// The `JoinSet` is owned by this future: cancelling the suite drops it and
+/// aborts its active workers instead of detaching them. Jobs are generated
+/// lazily, so queued trials do not allocate Tokio tasks or wait on permits.
+pub(crate) async fn run_bounded_trials<F, Fut>(
+    task_count: usize,
+    trials: usize,
+    max_concurrency: usize,
+    run_trial: F,
+) -> Vec<Vec<TrialOutcome>>
+where
+    F: Fn(usize, usize) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = TrialOutcome> + Send + 'static,
+{
+    let max_concurrency = max_concurrency.clamp(1, MAX_CONCURRENCY_CAP);
+    let mut jobs = (0..task_count)
+        .flat_map(|task_idx| (0..trials).map(move |trial_idx| (task_idx, trial_idx)));
+    let mut workers = JoinSet::new();
+    let mut per_task: Vec<Vec<(usize, TrialOutcome)>> =
+        (0..task_count).map(|_| Vec::new()).collect();
+
+    for _ in 0..max_concurrency {
+        if let Some((task_idx, trial_idx)) = jobs.next() {
+            spawn_trial_worker(&mut workers, &run_trial, task_idx, trial_idx);
         }
     }
 
-    Ok(aggregate_joined_handles(&task_ids, handles, trials, k).await)
-}
-
-/// Join per-trial handles (spawn order: `trials` consecutive outcomes per
-/// task) and aggregate them into a suite report. Shared by the plain and
-/// extended suite runners.
-pub(crate) async fn aggregate_joined_handles(
-    task_ids: &[String],
-    handles: Vec<tokio::task::JoinHandle<TrialOutcome>>,
-    trials: usize,
-    k: usize,
-) -> EvalSuiteReport {
-    let mut per_task: Vec<Vec<TrialOutcome>> = (0..task_ids.len()).map(|_| Vec::new()).collect();
-    for (idx, handle) in handles.into_iter().enumerate() {
-        let task_idx = idx / trials;
-        let outcome = match handle.await {
-            Ok(outcome) => outcome,
-            Err(join_err) => TrialOutcome::failed(format!("trial worker failed: {join_err}"), 0),
-        };
-        per_task[task_idx].push(outcome);
+    while let Some(joined) = workers.join_next().await {
+        let (task_idx, trial_idx, outcome) =
+            joined.expect("bounded suite workers are never aborted while joining");
+        per_task[task_idx].push((trial_idx, outcome));
+        if let Some((task_idx, trial_idx)) = jobs.next() {
+            spawn_trial_worker(&mut workers, &run_trial, task_idx, trial_idx);
+        }
     }
 
+    per_task
+        .into_iter()
+        .map(|mut outcomes| {
+            outcomes.sort_unstable_by_key(|(trial_idx, _)| *trial_idx);
+            outcomes.into_iter().map(|(_, outcome)| outcome).collect()
+        })
+        .collect()
+}
+
+fn spawn_trial_worker<F, Fut>(
+    workers: &mut JoinSet<(usize, usize, TrialOutcome)>,
+    run_trial: &F,
+    task_idx: usize,
+    trial_idx: usize,
+) where
+    F: Fn(usize, usize) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = TrialOutcome> + Send + 'static,
+{
+    let run_trial = run_trial.clone();
+    workers.spawn(async move {
+        let result = AssertUnwindSafe(async move { run_trial(task_idx, trial_idx).await })
+            .catch_unwind()
+            .await;
+        let outcome = result.unwrap_or_else(|_| {
+            TrialOutcome::failed("trial worker panicked".to_string(), 0)
+        });
+        (task_idx, trial_idx, outcome)
+    });
+}
+
+/// Aggregate per-task outcomes into a suite report. Outcome order is already
+/// restored to trial order by [`run_bounded_trials`].
+pub(crate) fn aggregate_trial_outcomes(
+    task_ids: &[String],
+    per_task: Vec<Vec<TrialOutcome>>,
+    k: usize,
+) -> EvalSuiteReport {
     let cases: Vec<EvalCaseReport> = task_ids
         .iter()
         .zip(&per_task)
@@ -825,6 +892,56 @@ mod tests {
         )
         .expect("average of two u64s fits u64");
         assert_eq!(case.avg_duration_ms, expected);
+    }
+
+    #[tokio::test]
+    async fn cancelling_bounded_trials_drops_active_work_and_never_starts_queued_jobs() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let run_trial = {
+            let started = Arc::clone(&started);
+            let dropped = Arc::clone(&dropped);
+            move |_, _| {
+                let started = Arc::clone(&started);
+                let dropped = Arc::clone(&dropped);
+                async move {
+                    started.fetch_add(1, AtomicOrdering::SeqCst);
+                    let _guard = DropCounter(dropped);
+                    std::future::pending::<TrialOutcome>().await
+                }
+            }
+        };
+
+        let suite = tokio::spawn(run_bounded_trials(1, 8, 2, run_trial));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while started.load(AtomicOrdering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both bounded workers should start");
+        assert_eq!(started.load(AtomicOrdering::SeqCst), 2);
+
+        suite.abort();
+        assert!(suite.await.expect_err("suite was aborted").is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while dropped.load(AtomicOrdering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the suite should cancel active workers");
+        assert_eq!(started.load(AtomicOrdering::SeqCst), 2, "queued jobs must never start");
+        assert_eq!(dropped.load(AtomicOrdering::SeqCst), 2, "active jobs must be dropped");
     }
 
     fn text_delta(delta: &str) -> HarnessEvent {

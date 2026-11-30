@@ -82,9 +82,9 @@ struct SessionState {
     wire_protocol: Option<WireProtocol>,
     budget_estimate: Option<BudgetEstimate>,
     budget_policy: BudgetPolicy,
-    /// Per-session guardrail override installed by `context_set_budget`.
-    /// Survives engine-policy refreshes across assemblies.
+    /// Model-controlled limits survive assemblies but cannot loosen operator caps.
     dynamic_budget_policy: Option<BudgetPolicy>,
+    unpriced_usage_records: u64,
     budget_target_key: Option<String>,
     last_assembled_target: Option<ModelTarget>,
     last_assembled_target_key: Option<String>,
@@ -94,9 +94,24 @@ struct SessionState {
 }
 
 impl SessionState {
-    /// Dynamic `context_set_budget` caps win over the engine-wide policy.
     fn effective_budget_policy(&self) -> BudgetPolicy {
-        self.dynamic_budget_policy.unwrap_or(self.budget_policy)
+        self.budget_policy
+            .with_model_limits(self.dynamic_budget_policy.unwrap_or_default())
+    }
+
+    fn cumulative_usage(&self) -> (u64, Option<f64>) {
+        let (tokens, known_cost) = self.telemetry_by_target.values().fold(
+            (0u64, 0.0f64),
+            |(tokens, cost), telemetry| {
+                (
+                    tokens
+                        .saturating_add(telemetry.input_tokens)
+                        .saturating_add(telemetry.output_tokens),
+                    finite_saturating_add(cost, telemetry.cost_usd),
+                )
+            },
+        );
+        (tokens, (self.unpriced_usage_records == 0).then_some(known_cost))
     }
 
     fn turns_since_compaction(&self) -> usize {
@@ -299,8 +314,31 @@ impl ContextStore {
         req: &ModelInvocationRequest,
         usage: UsageTelemetry,
     ) {
+        // Preserve numeric-only telemetry's existing invalid-cost filtering.
+        // Callers with pricing knowledge must use `record_usage_with_cost`.
+        let cost = if usage.cost_usd.is_finite() && usage.cost_usd >= 0.0 {
+            usage.cost_usd
+        } else {
+            0.0
+        };
+        self.record_usage_with_cost(session_id, req, usage, Some(cost));
+    }
+
+    /// Record explicit cost knowledge for the actual provider/fallback target.
+    /// `None` remains unknown even after later priced usage is recorded.
+    pub fn record_usage_with_cost(
+        &self,
+        session_id: &str,
+        req: &ModelInvocationRequest,
+        usage: UsageTelemetry,
+        cost_usd: Option<f64>,
+    ) {
         let mut inner = self.lock();
         let state = inner.entry(session_id);
+        let cost_usd = cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0);
+        if cost_usd.is_none() {
+            state.unpriced_usage_records = state.unpriced_usage_records.saturating_add(1);
+        }
         let key = target_key(&req.target);
         let fingerprint = prefix_fingerprint(req);
         if state.last_assembled_target_key.as_deref() == Some(key.as_str())
@@ -315,12 +353,30 @@ impl ContextStore {
             .entry(key.clone())
             .or_insert_with(|| telemetry_for_target(&req.target, key));
         update_target_metadata(telemetry, &req.target);
-        aggregate_usage(telemetry, fingerprint, usage);
+        aggregate_usage(telemetry, fingerprint, usage, cost_usd);
     }
 
     /// Record usage against the most recently assembled session target.
     /// The target and prefix identity are captured during request assembly.
     pub fn record_usage_current(&self, session_id: &str, usage: UsageTelemetry) {
+        // Compatibility only: this numeric API cannot distinguish free from
+        // unpriced usage. Explicit cost knowledge uses the method below.
+        let cost = if usage.cost_usd.is_finite() && usage.cost_usd >= 0.0 {
+            usage.cost_usd
+        } else {
+            0.0
+        };
+        self.record_usage_current_with_cost(session_id, usage, Some(cost));
+    }
+
+    /// Compatibility path for callers that know the assembled target was used.
+    /// Routers with fallback selection should use `record_usage_with_cost`.
+    pub fn record_usage_current_with_cost(
+        &self,
+        session_id: &str,
+        usage: UsageTelemetry,
+        cost_usd: Option<f64>,
+    ) {
         let mut inner = self.lock();
         let Some(state) = inner.get_mut(session_id) else {
             return;
@@ -337,12 +393,16 @@ impl ContextStore {
         if state.budget_target_key.as_deref() == Some(key.as_str()) {
             update_budget_with_actual_input(&mut state.budget_estimate, usage.input_tokens);
         }
+        let cost_usd = cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0);
+        if cost_usd.is_none() {
+            state.unpriced_usage_records = state.unpriced_usage_records.saturating_add(1);
+        }
         let telemetry = state
             .telemetry_by_target
             .entry(key.clone())
             .or_insert_with(|| telemetry_for_target(&target, key));
         update_target_metadata(telemetry, &target);
-        aggregate_usage(telemetry, fingerprint, usage);
+        aggregate_usage(telemetry, fingerprint, usage, cost_usd);
     }
 
     /// Return telemetry isolated to the given session and full target identity.
@@ -367,40 +427,27 @@ impl ContextStore {
         ))
     }
 
-    /// The guardrail policy that governs this session: a dynamic
-    /// `context_set_budget` override when present, otherwise the engine-wide
-    /// policy observed during the latest assembly.
+    /// Current operator caps intersected with session-scoped model limits.
     pub(crate) fn effective_budget_policy(
         &self,
         session_id: &str,
-        fallback: BudgetPolicy,
+        operator: BudgetPolicy,
     ) -> BudgetPolicy {
         self.lock()
             .get_mut(session_id)
-            .map(|state| state.effective_budget_policy())
-            .unwrap_or(fallback)
+            .map(|state| {
+                operator.with_model_limits(state.dynamic_budget_policy.unwrap_or_default())
+            })
+            .unwrap_or(operator)
     }
 
-    /// Cumulative `(input + output) tokens` and cost recorded for a session
-    /// across every model target it has touched.
-    pub(crate) fn cumulative_session_usage(&self, session_id: &str) -> (u64, f64) {
-        let mut inner = self.lock();
-        inner
+    /// Cumulative tokens and explicit cost knowledge across all used targets.
+    /// No usage is known zero; any unpriced usage makes the total unknown.
+    pub fn cumulative_session_usage(&self, session_id: &str) -> (u64, Option<f64>) {
+        self.lock()
             .get_mut(session_id)
-            .map(|state| {
-                state
-                    .telemetry_by_target
-                    .values()
-                    .fold((0u64, 0.0f64), |(tokens, cost), telemetry| {
-                        (
-                            tokens
-                                .saturating_add(telemetry.input_tokens)
-                                .saturating_add(telemetry.output_tokens),
-                            finite_saturating_add(cost, telemetry.cost_usd),
-                        )
-                    })
-            })
-            .unwrap_or((0, 0.0))
+            .map(|state| state.cumulative_usage())
+            .unwrap_or((0, Some(0.0)))
     }
 
     pub(crate) fn assemble_turns(
@@ -601,7 +648,12 @@ fn update_savings_basis(telemetry: &mut CacheTelemetry) {
     telemetry.estimated_savings_basis = savings_basis(telemetry).into();
 }
 
-fn aggregate_usage(telemetry: &mut CacheTelemetry, fingerprint: String, usage: UsageTelemetry) {
+fn aggregate_usage(
+    telemetry: &mut CacheTelemetry,
+    fingerprint: String,
+    usage: UsageTelemetry,
+    cost_usd: Option<f64>,
+) {
     if telemetry.latest_prefix_fingerprint.is_none() {
         telemetry.latest_prefix_fingerprint = Some(fingerprint);
     }
@@ -611,8 +663,8 @@ fn aggregate_usage(telemetry: &mut CacheTelemetry, fingerprint: String, usage: U
         .cached_input_tokens
         .saturating_add(usage.cached_input_tokens.min(usage.input_tokens));
     telemetry.output_tokens = telemetry.output_tokens.saturating_add(usage.output_tokens);
-    if usage.cost_usd.is_finite() && usage.cost_usd >= 0.0 {
-        telemetry.cost_usd = finite_saturating_add(telemetry.cost_usd, usage.cost_usd);
+    if let Some(cost) = cost_usd {
+        telemetry.cost_usd = finite_saturating_add(telemetry.cost_usd, cost);
     }
     telemetry.last_input_tokens = usage.input_tokens;
     telemetry.last_cached_input_tokens = usage.cached_input_tokens.min(usage.input_tokens);
@@ -754,7 +806,7 @@ impl Tool for ContextTool {
                 json!({"type":"object","properties":{"turn_ids":{"type":"array","items":{"type":"string"},"minItems":1},"pinned":{"type":"boolean","default":true}},"required":["turn_ids"],"additionalProperties":false}),
             ),
             ContextToolKind::SetBudget => (
-                "Inspect or dynamically cap this session's spend: set max_session_cost_usd and/or max_session_tokens to install a hard budget guardrail, pass null to clear a cap, or call with no arguments to report current caps and cumulative usage.",
+                "Inspect or tighten this session's spend limits within operator hard caps. Set max_session_cost_usd and/or max_session_tokens, pass null to clear a model limit (operator caps remain), or call with no arguments to report effective caps and cumulative usage.",
                 json!({"type":"object","properties":{"max_session_cost_usd":{"type":["number","null"],"minimum":0},"max_session_tokens":{"type":["integer","null"],"minimum":0}},"additionalProperties":false}),
             ),
         };
@@ -782,10 +834,9 @@ impl Tool for ContextTool {
         let output = match self.kind {
             ContextToolKind::Inspect => inspect(state),
             ContextToolKind::SetBudget => {
-                // Unspecified fields keep their current values; explicit null
-                // clears a cap. The starting point is the session's current
-                // effective policy so unrelated caps carry over.
-                let mut policy = state.effective_budget_policy();
+                // Null clears only the model limit. Operator ceilings are
+                // intersected separately and can never be raised by this tool.
+                let mut policy = state.dynamic_budget_policy.unwrap_or_default();
                 let mut updated = false;
                 match args.get("max_session_cost_usd") {
                     None => {}
@@ -843,24 +894,20 @@ impl Tool for ContextTool {
                     state.dynamic_budget_policy = Some(policy);
                 }
                 let effective = state.effective_budget_policy();
-                let (tokens, cost) = state
-                    .telemetry_by_target
-                    .values()
-                    .fold((0u64, 0.0f64), |(tokens, cost), telemetry| {
-                        (
-                            tokens
-                                .saturating_add(telemetry.input_tokens)
-                                .saturating_add(telemetry.output_tokens),
-                            finite_saturating_add(cost, telemetry.cost_usd),
-                        )
-                    });
-                let violated = crate::budget::budget_violation(&effective, tokens, cost);
+                let (tokens, cost) = state.cumulative_usage();
+                let violated = crate::budget::budget_violation_with_cost(&effective, tokens, cost);
                 json!({
                     "max_session_cost_usd": effective
                         .max_session_cost_usd
                         .filter(|limit| limit.is_finite() && *limit >= 0.0),
                     "max_session_tokens": effective.max_session_tokens,
                     "cumulative_session_cost_usd": cost,
+                    "cost_known": cost.is_some(),
+                    "unpriced_usage_records": state.unpriced_usage_records,
+                    "operator_max_session_cost_usd": state.budget_policy.max_session_cost_usd,
+                    "operator_max_session_tokens": state.budget_policy.max_session_tokens,
+                    "model_max_session_cost_usd": policy.max_session_cost_usd,
+                    "model_max_session_tokens": policy.max_session_tokens,
                     "cumulative_session_tokens": tokens,
                     "budget_exceeded": violated.is_some(),
                     "policy_updated": updated,
@@ -974,7 +1021,9 @@ fn inspect(state: &SessionState) -> Value {
     let max_cost = policy
         .max_session_cost_usd
         .filter(|limit| limit.is_finite() && *limit >= 0.0);
-    let cost_exceeded = max_cost.is_some_and(|limit| session_cost > limit);
+    let session_cost = (state.unpriced_usage_records == 0).then_some(session_cost);
+    let cost_exceeded = max_cost
+        .is_some_and(|limit| session_cost.is_none_or(|cost| cost > limit));
     let tokens_exceeded = policy
         .max_session_tokens
         .is_some_and(|limit| session_tokens > u128::from(limit));
@@ -1006,6 +1055,8 @@ fn inspect(state: &SessionState) -> Value {
             "max_session_cost_usd":max_cost,
             "max_session_cost_configuration_valid":policy.max_session_cost_usd.is_none() || max_cost.is_some(),
             "cumulative_session_cost_usd":session_cost,
+            "cost_known":session_cost.is_some(),
+            "unpriced_usage_records":state.unpriced_usage_records,
             "max_session_cost_exceeded":cost_exceeded,
             "max_session_tokens":policy.max_session_tokens,
             "cumulative_session_tokens":displayed_session_tokens,

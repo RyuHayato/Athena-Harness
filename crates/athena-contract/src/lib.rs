@@ -1065,6 +1065,14 @@ pub trait HarnessKernel: Send + Sync {
             "trajectory export not configured".into(),
         ))
     }
+    /// User-facing exports must not fall back to the raw audit trail.
+    async fn export_trajectory_redacted(
+        &self,
+        _session_id: &str,
+        _format: TrajectoryFormat,
+    ) -> Result<String, AthenaError> {
+        Err(AthenaError::Storage("redacted trajectory export not configured".into()))
+    }
     async fn discover_models(
         &self,
         _base_url: Option<&str>,

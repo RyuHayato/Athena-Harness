@@ -1000,6 +1000,5 @@ async fn memory_tools_validate_link_and_related_arguments() {
     }
     // Tool execution cannot escape workspace scope checks it does not own.
     let foreign = context(other.path());
-    let result = related.execute(json!({"id": "a"}), &foreign).await.unwrap();
-    assert!(!result.is_error, "graph traversal is id-addressed, not cwd-scoped");
+    assert!(related.execute(json!({"id": "a"}), &foreign).await.is_err());
 }

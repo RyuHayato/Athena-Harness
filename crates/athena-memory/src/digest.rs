@@ -354,8 +354,12 @@ fn parse_markdown(
                     "Unclosed athena-memory Markdown record".into(),
                 ));
             }
-            let record: MarkdownRecord = serde_json::from_str(&json)?;
+            let record: MarkdownRecord = serde_json::from_str(&json).map_err(|_| {
+                AthenaError::Storage("Invalid athena-memory Markdown record".into())
+            })?;
             let mut entry = record.entry;
+            // Validate decoded fields before rebinding scope or replacing an ID.
+            validate_entry(&entry)?;
             let fingerprint = entry_fingerprint(&entry)?;
             let edited = record
                 .source_fingerprint

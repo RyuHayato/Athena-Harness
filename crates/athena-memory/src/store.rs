@@ -29,12 +29,14 @@ pub(crate) enum Command {
         target_id: String,
         relation: String,
         weight: f64,
+        workspace: Option<PathBuf>,
         reply: Reply<()>,
     },
     Related {
         id: String,
         max_hops: usize,
         limit: usize,
+        workspace: Option<PathBuf>,
         reply: Reply<Vec<crate::graph::RelatedMemory>>,
     },
     Compact {
@@ -174,6 +176,7 @@ pub(crate) fn open_actor(path: &Path) -> Result<Arc<Actor>, AthenaError> {
                                 target_id,
                                 relation,
                                 weight,
+                                workspace,
                                 reply,
                             } => {
                                 let _ = reply.send(crate::graph::link(
@@ -182,16 +185,22 @@ pub(crate) fn open_actor(path: &Path) -> Result<Arc<Actor>, AthenaError> {
                                     &target_id,
                                     &relation,
                                     weight,
+                                    workspace.as_deref(),
                                 ));
                             }
                             Command::Related {
                                 id,
                                 max_hops,
                                 limit,
+                                workspace,
                                 reply,
                             } => {
                                 let _ = reply.send(crate::graph::related_entries(
-                                    &connection, &id, max_hops, limit,
+                                    &connection,
+                                    &id,
+                                    max_hops,
+                                    limit,
+                                    workspace.as_deref(),
                                 ));
                             }
                             Command::Compact {
@@ -463,7 +472,7 @@ pub(crate) fn reject_secrets(text: &str) -> Result<(), AthenaError> {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         [
-            r#"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|secret|password|passwd)["']?\s*[=:]\s*["']?[^\s"',;}{]{8,}"#,
+            r#"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|secret|password|passwd)["']?\s*[=:]\s*["']?[^\s"',;}{]{8,}"#,
             r"\bsk-[A-Za-z0-9_-]{10,}",
             r"\bant-api[A-Za-z0-9_-]{10,}",
             r"\bgh[pousr]_[A-Za-z0-9]{20,}",
@@ -474,6 +483,7 @@ pub(crate) fn reject_secrets(text: &str) -> Result<(), AthenaError> {
             r"\bhf_[A-Za-z0-9]{20,}",
             r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
             r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]{4,}@",
+            r"(?i)\bauthorization\s*:\s*basic\s+[A-Za-z0-9+/]{8,}={0,2}",
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
         ]
         .into_iter()
@@ -495,11 +505,15 @@ pub(crate) fn reject_secrets(text: &str) -> Result<(), AthenaError> {
                 | "auth"
                 | "header"
                 | "credentials"
-        ) && (token.bytes().any(|byte| byte.is_ascii_digit())
-            || token.bytes().any(|byte| !byte.is_ascii_alphanumeric())
-            || token.bytes().any(|byte| byte.is_ascii_uppercase()))
+        )
     });
-    if bearer_secret || patterns.iter().any(|regex| regex.is_match(text)) {
+    let pattern_secret = patterns.iter().any(|regex| {
+        regex.find_iter(text).any(|matched| {
+            // This established library benchmark name shares the provider prefix.
+            matched.as_str() != "sk-learn-bench"
+        })
+    });
+    if bearer_secret || pattern_secret {
         Err(storage(
             "memory rejected: content resembles a credential or secret",
         ))
@@ -546,16 +560,15 @@ pub(crate) fn validate_entry(entry: &MemoryEntry) -> Result<(), AthenaError> {
         reject_secrets(value)?;
     }
     if let Some(session) = &entry.provenance_session_id {
+        bound("provenance_session_id", session, MAX_ID_BYTES)?;
         reject_secrets(session)?;
     }
     if let Some(workspace) = &entry.workspace {
-        static CREDENTIAL_URL: OnceLock<Regex> = OnceLock::new();
-        let credential_url = CREDENTIAL_URL.get_or_init(|| {
-            Regex::new(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]{4,}@").unwrap()
-        });
-        if credential_url.is_match(&workspace.to_string_lossy()) {
-            reject_secrets(&workspace.to_string_lossy())?;
-        }
+        let workspace = workspace
+            .to_str()
+            .ok_or_else(|| storage("workspace path must be UTF-8"))?;
+        bound("workspace", workspace, MAX_CONTENT_BYTES)?;
+        reject_secrets(workspace)?;
     }
     Ok(())
 }

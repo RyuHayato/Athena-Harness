@@ -198,7 +198,10 @@ impl HarnessKernel for Wave2Kernel {
         self.swarms.lock().unwrap().push((specs.clone(), max_concurrency));
         Ok(specs.into_iter().map(|spec| SubagentResult { slug: spec.slug, session_id: "child".into(), worktree_path: None, branch: None, final_response: "done".into(), diff_summary: "clean".into(), succeeded: true, error: None }).collect())
     }
-    async fn export_trajectory(&self, session_id: &str, format: TrajectoryFormat) -> Result<String, AthenaError> {
+    async fn export_trajectory(&self, _: &str, _: TrajectoryFormat) -> Result<String, AthenaError> {
+        Ok("raw audit data\n".into())
+    }
+    async fn export_trajectory_redacted(&self, session_id: &str, format: TrajectoryFormat) -> Result<String, AthenaError> {
         self.exports.lock().unwrap().push((session_id.into(), format)); Ok("trajectory body\n".into())
     }
     async fn discover_models(&self, base_url: Option<&str>) -> Result<Vec<DiscoveredModel>, AthenaError> {
@@ -219,8 +222,10 @@ async fn wave2_commands_execute_swarm_export_discovery_and_cron_due_run() {
     commands::run(commands::Command::Swarm { spec_file: spec_path.clone(), max_concurrency: 2 }, kernel_dyn.clone(), cwd, OutputFormat::Json).await.unwrap();
     assert_eq!(kernel.swarms.lock().unwrap()[0].0[0].slug, "worker"); assert_eq!(kernel.swarms.lock().unwrap()[0].1, 2);
     let trajectory_path = cwd.join("out.md");
-    commands::run(commands::Command::Export { session_id: "session-9".into(), format: commands::ExportFormat::Markdown, output: Some(trajectory_path.clone()) }, kernel_dyn.clone(), cwd, OutputFormat::Text).await.unwrap();
-    assert_eq!(std::fs::read_to_string(trajectory_path).unwrap(), "trajectory body\n");
+    commands::run(commands::Command::Export { session_id: "session-9".into(), format: commands::ExportFormat::Markdown, output: Some(trajectory_path.clone()), raw: false }, kernel_dyn.clone(), cwd, OutputFormat::Text).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&trajectory_path).unwrap(), "trajectory body\n");
+    commands::run(commands::Command::Export { session_id: "session-9".into(), format: commands::ExportFormat::Markdown, output: Some(trajectory_path.clone()), raw: true }, kernel_dyn.clone(), cwd, OutputFormat::Text).await.unwrap();
+    assert_eq!(std::fs::read_to_string(trajectory_path).unwrap(), "raw audit data\n");
     commands::run(commands::Command::Models { command: commands::ModelsCommand::Discover { base_url: Some("http://mock.local".into()) } }, kernel_dyn.clone(), cwd, OutputFormat::Json).await.unwrap();
     assert_eq!(kernel.discoveries.lock().unwrap().as_slice(), &[Some("http://mock.local".into())]);
 

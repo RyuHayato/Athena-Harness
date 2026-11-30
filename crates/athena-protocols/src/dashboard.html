@@ -291,7 +291,7 @@
         <h2>Benchmark Suite</h2>
         <p class="eyebrow">PASS AT K RUNNER</p>
         <label for="suite">Suite JSON, array of tasks or {"tasks":[…]}</label>
-        <textarea id="suite" placeholder='[{"id":"t1","prompt":"write tests for main.rs","timeout_secs":300}]'></textarea>
+        <textarea id="suite" placeholder='[{"id":"t1","prompt":"Create a README.md","assertions":[{"type":"file_exists","path":"README.md"}]}]'></textarea>
         <div class="row">
           <div><label for="k">k</label><input id="k" type="number" value="1" min="1" max="64"></div>
           <div><label for="conc">Concurrency</label><input id="conc" type="number" value="4" min="1" max="64"></div>
@@ -325,7 +325,7 @@
           <div class="cell"><div class="k">Output</div><div class="v" id="out-tok">0</div></div>
           <div class="cell"><div class="k">Cache hit</div><div class="v" id="cache-pct">0.0%</div></div>
           <div class="cell"><div class="k">Cost</div><div class="v" id="cost">$0.00000</div></div>
-          <div class="cell"><div class="k">Saved</div><div class="v" id="saved">$0.00000</div></div>
+          <div class="cell"><div class="k">Cached tokens</div><div class="v" id="cached-tok">0</div></div>
         </div>
       </section>
 
@@ -357,9 +357,9 @@ themeButton.addEventListener("click", () => {
 applyTheme(localStorage.getItem("athena-theme") || "obsidian");
 
 let sessionId = null;
-const usage = { in: 0, out: 0, cached: 0, cost: 0, saved: 0 };
+const usage = { in: 0, out: 0, cached: 0, cost: 0 };
 const pending = new Map(); // approval id -> {sessionId, prefixRule, summary, commandOrPath}
-let activeToolCard = null; // the card currently receiving tool output
+const toolCards = new Map(); // JSON([session id, call id]) -> mutable tool card
 
 function headers() {
   const h = { "content-type": "application/json" };
@@ -408,7 +408,8 @@ function toolCard(name, mark, meta) {
   head.appendChild(document.createTextNode("  ·  " + meta));
   const body = document.createElement("div");
   body.className = "tool-body";
-  head.addEventListener("click", () => card.classList.toggle("collapsed"));
+  head.setAttribute("aria-expanded", "true");
+  head.addEventListener("click", () => head.setAttribute("aria-expanded", String(!card.classList.toggle("collapsed"))));
   card.appendChild(head);
   card.appendChild(body);
   $("stream").appendChild(card);
@@ -421,9 +422,19 @@ function renderUsage() {
   $("out-tok").textContent = usage.out;
   $("cache-pct").textContent = usage.in ? (usage.cached / usage.in * 100).toFixed(1) + "%" : "0.0%";
   $("cost").textContent = "$" + usage.cost.toFixed(5);
-  $("saved").textContent = "$" + usage.saved.toFixed(5);
+  $("cached-tok").textContent = usage.cached;
 }
-function clearStream() { $("stream").textContent = ""; activeToolCard = null; }
+function clearStream() { $("stream").textContent = ""; toolCards.clear(); }
+
+function cardForCall(session, id, name) {
+  const key = JSON.stringify([session, id]);
+  let card = toolCards.get(key);
+  if (!card) {
+    card = toolCard(name, "●", "call");
+    if (id) toolCards.set(key, card);
+  }
+  return card;
+}
 
 async function launchSession() {
   try {
@@ -475,34 +486,30 @@ async function resolveApproval(id, decision) {
 function handleEvent(ev) {
   if (ev.type === "stream_delta" && ev.delta) {
     const d = ev.delta;
-    if (d.type === "text_delta") { line(d.delta, "seg-user"); activeToolCard = null; }
+    if (d.type === "text_delta") line(d.delta, "seg-user");
     else if (d.type === "thinking_delta") line(d.delta, "seg-think");
     else if (d.type === "tool_call") {
-      if (!activeToolCard) activeToolCard = toolCard(d.name, "●", "call");
+      const card = cardForCall(ev.session_id, d.id, d.name);
       const text = JSON.stringify(d.args);
-      if (text.startsWith('"diff ') || text.includes("@@")) appendDiff(activeToolCard.body, text.replace(/^"|"$/g, ""));
-      else activeToolCard.body.appendChild(document.createTextNode(text + "\n"));
+      if (text.startsWith('"diff ') || text.includes("@@")) appendDiff(card.body, text.replace(/^"|"$/g, ""));
+      else card.body.appendChild(document.createTextNode(text + "\n"));
       $("stream").scrollTop = $("stream").scrollHeight;
     }
     else if (d.type === "usage") {
       usage.in += d.input_tokens || 0; usage.out += d.output_tokens || 0;
       usage.cached += d.cached_input_tokens || 0; usage.cost += d.cost_usd || 0;
-      usage.saved += (d.cached_input_tokens || 0) * 0.000001;
       renderUsage();
     }
   } else if (ev.type === "tool_started") {
-    activeToolCard = toolCard(ev.tool_name, "●", "running");
+    const card = cardForCall(ev.session_id, ev.call_id, ev.tool_name);
+    card.head.childNodes[1].textContent = "  ·  running";
   } else if (ev.type === "tool_completed") {
+    const card = cardForCall(ev.session_id, ev.call_id, ev.tool_name);
     const mark = ev.is_error ? "✗" : "✓";
-    if (activeToolCard) {
-      activeToolCard.glyph.textContent = mark + " " + ev.tool_name;
-      activeToolCard.glyph.className = ev.is_error ? "mark-err" : "mark-ok";
-      activeToolCard.head.childNodes[1].textContent = "  ·  " + ev.duration_ms + "ms  ·  click to collapse";
-      activeToolCard = null;
-    } else {
-      const card = toolCard(ev.tool_name, mark, ev.duration_ms + "ms");
-      card.card.classList.add("collapsed");
-    }
+    card.glyph.textContent = mark + " " + ev.tool_name;
+    card.glyph.className = ev.is_error ? "mark-err" : "mark-ok";
+    card.head.childNodes[1].textContent = "  ·  " + ev.duration_ms + "ms";
+    toolCards.delete(JSON.stringify([ev.session_id, ev.call_id]));
   } else if (ev.type === "notice") line(ev.message, "seg-notice");
   else if (ev.type === "verification_failed") line("Verification blocked: " + ev.reason, "seg-err");
   else if (ev.type === "checkpoint_created") line("checkpoint " + ev.shadow_commit_sha, "seg-notice");

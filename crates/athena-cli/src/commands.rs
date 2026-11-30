@@ -13,7 +13,14 @@ pub enum Command {
     Acp { #[command(subcommand)] command: ServeCommand },
     Sessions { #[command(subcommand)] command: SessionCommand },
     Models { #[command(subcommand)] command: ModelsCommand },
-    Export { session_id: String, #[arg(long, value_enum, default_value = "atropos-jsonl")] format: ExportFormat, #[arg(long)] output: Option<PathBuf> },
+    /// Export a trajectory with recognized credentials redacted by default.
+    Export {
+        session_id: String,
+        #[arg(long, value_enum, default_value = "atropos-jsonl")] format: ExportFormat,
+        #[arg(long)] output: Option<PathBuf>,
+        /// Include unredacted audit data, which may contain credentials.
+        #[arg(long)] raw: bool,
+    },
     Swarm { #[arg(long)] spec_file: PathBuf, #[arg(long, default_value_t = 3)] max_concurrency: usize },
     Gateway { #[command(subcommand)] command: GatewayCommand },
     Cron { #[command(subcommand)] command: CronCommand },
@@ -129,8 +136,12 @@ pub async fn run(command: Command, kernel: Arc<dyn HarnessKernel>, cwd: &Path, f
                 for model in models { println!("{}\t{}\t{:?}", model.provider_id, model.model_id, model.wire_protocol); }
             } else { println!("{}", serde_json::to_string(&models)?); }
         }
-        Command::Export { session_id, format: export_format, output } => {
-            let trajectory = kernel.export_trajectory(&session_id, export_format.into()).await?;
+        Command::Export { session_id, format: export_format, output, raw } => {
+            let trajectory = if raw {
+                kernel.export_trajectory(&session_id, export_format.into()).await?
+            } else {
+                kernel.export_trajectory_redacted(&session_id, export_format.into()).await?
+            };
             if let Some(output) = output {
                 let output = if output.is_absolute() { output } else { cwd.join(output) };
                 std::fs::write(output, trajectory)?;

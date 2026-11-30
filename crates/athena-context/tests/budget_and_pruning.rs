@@ -444,14 +444,168 @@ fn check_budget_enforces_hard_usd_and_token_ceilings() {
     assert!(error.to_string().contains("session budget exceeded:"));
 }
 
+#[test]
+fn unpriced_usage_remains_unknown_and_blocks_only_usd_budgets() {
+    let policy = BudgetPolicy {
+        max_session_cost_usd: Some(5.0),
+        max_session_tokens: Some(100),
+        ..BudgetPolicy::default()
+    };
+    let engine = AthenaContextEngine::new().with_budget_policy(policy);
+    let mut target = ModelTarget::gpt_6_1_sol_default();
+    target.model_id = "gpt-6.2-sol".into();
+    let request = assemble(&engine, "unpriced", &target, vec![]);
+    assert!(engine.check_request_budget(&request, None).is_err());
+    engine.context_store().record_usage_with_cost(
+        "unpriced",
+        &request,
+        UsageTelemetry { input_tokens: 10, ..UsageTelemetry::default() },
+        None,
+    );
+    let error = engine.check_budget("unpriced").unwrap_err().to_string();
+    assert!(error.contains("cost is unknown"), "{error}");
+    engine.context_store().record_usage_with_cost(
+        "unpriced",
+        &request,
+        UsageTelemetry { output_tokens: 5, ..UsageTelemetry::default() },
+        Some(0.5),
+    );
+    assert_eq!(engine.context_store().cumulative_session_usage("unpriced"), (15, None));
+    assert!(engine.check_budget("unpriced").is_err());
+    assert!(engine.check_budget("separate").is_ok());
+
+    let tokens_only = AthenaContextEngine::with_store(engine.context_store())
+        .with_budget_policy(BudgetPolicy {
+            max_session_tokens: Some(100),
+            ..BudgetPolicy::default()
+        });
+    assert!(tokens_only.check_budget("unpriced").is_ok());
+    let mut small = request.clone();
+    small.target.max_output_tokens = 1;
+    small.tools.clear();
+    small.static_system_blocks.clear();
+    assert!(tokens_only.check_request_budget(&small, None).is_ok());
+    tokens_only.context_store().record_usage_current_with_cost(
+        "unpriced",
+        UsageTelemetry { input_tokens: 100, ..UsageTelemetry::default() },
+        None,
+    );
+    assert!(tokens_only.check_budget("unpriced").is_err());
+}
+
+#[test]
+fn preflight_checks_projected_spend_and_zero_is_a_known_cost() {
+    let engine = AthenaContextEngine::new().with_budget_policy(BudgetPolicy {
+        max_session_cost_usd: Some(1.0),
+        ..BudgetPolicy::default()
+    });
+    let request = assemble(&engine, "known", &ModelTarget::gpt_6_1_sol_default(), vec![]);
+    assert!(engine.check_request_budget(&request, Some(0.0)).is_ok());
+    assert!(engine.check_request_budget(&request, Some(1.0)).is_ok());
+    assert!(engine.check_request_budget(&request, Some(1.01)).is_err());
+    engine.context_store().record_usage_with_cost(
+        "known", &request, UsageTelemetry::default(), Some(0.75),
+    );
+    assert!(engine.check_request_budget(&request, Some(0.25)).is_ok());
+    assert!(engine.check_request_budget(&request, Some(0.26)).is_err());
+    assert!(engine.check_request_budget(&request, None).is_err());
+    assert!(engine.check_request_budget(&request, Some(f64::NAN)).is_err());
+    assert!(engine.check_request_budget(&request, Some(-1.0)).is_err());
+}
+
+#[tokio::test]
+async fn installing_a_usd_cap_after_unpriced_usage_fails_closed() {
+    let engine = AthenaContextEngine::new();
+    let mut target = ModelTarget::gpt_6_1_sol_default();
+    target.model_id = "gpt-6.2".into();
+    let request = assemble(&engine, "late-cap", &target, vec![]);
+    engine.context_store().record_usage_with_cost(
+        "late-cap", &request, UsageTelemetry::default(), None,
+    );
+    assert!(engine.check_budget("late-cap").is_ok());
+    let tool = context_tool(&engine, "context_set_budget");
+    let output = tool.execute(
+        json!({"max_session_cost_usd": 0.0}), &execution_context("late-cap"),
+    ).await.unwrap();
+    let value: Value = serde_json::from_str(&output.output).unwrap();
+    assert_eq!(value["budget_exceeded"], true);
+    assert_eq!(value["cost_known"], false);
+    assert!(engine.check_budget("late-cap").is_err());
+    tool.execute(
+        json!({"max_session_cost_usd": null}), &execution_context("late-cap"),
+    ).await.unwrap();
+    assert!(engine.check_budget("late-cap").is_ok());
+    let zero = AthenaContextEngine::new().with_budget_policy(BudgetPolicy {
+        max_session_cost_usd: Some(0.0),
+        ..BudgetPolicy::default()
+    });
+    assert!(zero.check_request_budget(&request, Some(0.0)).is_ok());
+    assert!(zero.check_request_budget(&request, None).is_err());
+}
+
+#[tokio::test]
+async fn model_budget_tool_cannot_raise_or_clear_operator_caps() {
+    let engine = AthenaContextEngine::new().with_budget_policy(BudgetPolicy {
+        max_session_cost_usd: Some(1.0),
+        max_session_tokens: Some(100),
+        ..BudgetPolicy::default()
+    });
+    let target = ModelTarget::gpt_6_1_sol_default();
+    let request = assemble(&engine, "hard", &target, vec![]);
+    let tool = context_tool(&engine, "context_set_budget");
+    for args in [
+        json!({"max_session_cost_usd": 1000.0, "max_session_tokens": 1000}),
+        json!({"max_session_cost_usd": null, "max_session_tokens": null}),
+    ] {
+        let output = tool.execute(args, &execution_context("hard")).await.unwrap();
+        let value: Value = serde_json::from_str(&output.output).unwrap();
+        assert_eq!(value["max_session_cost_usd"], 1.0);
+        assert_eq!(value["max_session_tokens"], 100);
+        assert_eq!(value["operator_max_session_cost_usd"], 1.0);
+        assert_eq!(value["operator_max_session_tokens"], 100);
+    }
+    tool.execute(
+        json!({"max_session_cost_usd": 0.5, "max_session_tokens": 50}),
+        &execution_context("hard"),
+    ).await.unwrap();
+    assemble(&engine, "hard", &target, vec![]);
+    engine.context_store().record_usage_with_cost(
+        "hard", &request, UsageTelemetry { input_tokens: 60, ..UsageTelemetry::default() }, Some(0.75),
+    );
+    assert!(engine.check_budget("hard").is_err());
+    tool.execute(
+        json!({"max_session_cost_usd": null, "max_session_tokens": null}),
+        &execution_context("hard"),
+    ).await.unwrap();
+    assert!(engine.check_budget("hard").is_ok());
+    engine.context_store().record_usage_with_cost(
+        "hard", &request, UsageTelemetry::default(), None,
+    );
+    let output = tool.execute(json!({}), &execution_context("hard")).await.unwrap();
+    let value: Value = serde_json::from_str(&output.output).unwrap();
+    assert_eq!(value["cost_known"], false);
+    assert_eq!(value["cumulative_session_cost_usd"], Value::Null);
+    assert_eq!(value["budget_exceeded"], true);
+    let output = context_tool(&engine, "context_inspect")
+        .execute(json!({}), &execution_context("hard")).await.unwrap();
+    let value: Value = serde_json::from_str(&output.output).unwrap();
+    assert_eq!(value["session_guardrails"]["cost_known"], false);
+    assert_eq!(value["session_guardrails"]["max_session_cost_exceeded"], true);
+}
+
 #[tokio::test]
 async fn context_set_budget_tool_inspects_caps_and_overrides_dynamically() {
     let engine = AthenaContextEngine::new().with_budget_policy(BudgetPolicy {
-        max_session_cost_usd: Some(0.01),
+        max_session_cost_usd: Some(10.0),
         ..BudgetPolicy::default()
     });
     let target = ModelTarget::gpt_6_1_sol_default();
     assemble(&engine, "spend", &target, vec![turn("a", "one")]);
+    let budget_tool = context_tool(&engine, "context_set_budget");
+    budget_tool
+        .execute(json!({"max_session_cost_usd": 0.01}), &execution_context("spend"))
+        .await
+        .unwrap();
     let store = engine.context_store();
     store.record_usage_current(
         "spend",
@@ -462,9 +616,8 @@ async fn context_set_budget_tool_inspects_caps_and_overrides_dynamically() {
             cost_usd: 2.0,
         },
     );
-    // The engine-wide cap trips before any dynamic override exists.
+    // A model limit can tighten the operator ceiling.
     assert!(engine.check_budget("spend").is_err());
-    let budget_tool = context_tool(&engine, "context_set_budget");
     assert!(!budget_tool.schema().read_only);
 
     // Empty args: inspect current caps and usage without changing anything.

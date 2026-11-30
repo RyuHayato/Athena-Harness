@@ -24,6 +24,23 @@ pub fn parse_eval_tasks(value: &Value) -> Result<Vec<EvalTaskSpec>, AthenaError>
     }
     let mut tasks = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
+        let Some(fields) = item.as_object() else {
+            return Err(AthenaError::Config(format!("invalid eval task {index}: expected an object")));
+        };
+        if fields.contains_key("extra_assertions") {
+            return Err(AthenaError::Config(format!(
+                "invalid eval task {index}: `extra_assertions` is unsupported by scored benchmark ingress"
+            )));
+        }
+        if item.get("prompt").and_then(Value::as_str).is_none_or(|prompt| prompt.trim().is_empty()) {
+            return Err(AthenaError::Config(format!("invalid eval task {index}: `prompt` must be a nonempty string")));
+        }
+        if item.get("assertions").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+            return Err(AthenaError::Config(format!("invalid eval task {index}: scored tasks require at least one `assertions` entry")));
+        }
+        if item.get("id").is_some_and(|id| !id.is_string()) {
+            return Err(AthenaError::Config(format!("invalid eval task {index}: `id` must be a string")));
+        }
         let mut item = item.clone();
         if item.get("timeout_secs").is_none() {
             item["timeout_secs"] = json!(DEFAULT_TASK_TIMEOUT_SECS);

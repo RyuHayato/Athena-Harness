@@ -172,7 +172,10 @@ async fn mcp_run_benchmark_passes_k_and_concurrency_through_to_kernel() {
                       "assertions":[{"type":"response_contains","needle":"pass"}]}],
             "k":3,"maxConcurrency":5}}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"athena_run_benchmark","arguments":{
-            "tasks":[{"prompt":"no id, no timeout"}]}}}),
+            "tasks":[{"prompt":"no id, no timeout","assertions":[{"type":"file_exists","path":"README.md"}]}]}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"athena_run_benchmark","arguments":{
+            "tasks":[{"prompt":"unsupported grader","assertions":[{"type":"response_contains","needle":"ok"}],
+                      "extra_assertions":[{"type":"zero_tool_errors"}]}]}}}),
     ]).await;
     let report = result_for(&responses, 2);
     assert_eq!(report["isError"], false);
@@ -185,6 +188,11 @@ async fn mcp_run_benchmark_passes_k_and_concurrency_through_to_kernel() {
     assert_eq!(evals[0].0[0].timeout_secs, 300, "bench parser must default timeout_secs");
     assert_eq!(evals[0].0[0].assertions.len(), 1);
     assert_eq!(evals[1].0[0].id, "task-1", "missing ids are synthesized");
+    drop(evals);
     let generated = result_for(&responses, 3);
     assert_eq!(generated["structuredContent"]["result"]["cases"][0]["task_id"], "task-1");
+    let unsupported = result_for(&responses, 4);
+    assert_eq!(unsupported["isError"], true);
+    assert!(unsupported["content"][0]["text"].as_str().unwrap().contains("extra_assertions"));
+    assert_eq!(kernel.evals.lock().unwrap().len(), 2, "unsupported scored input never reaches the evaluator");
 }

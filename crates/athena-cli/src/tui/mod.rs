@@ -218,7 +218,7 @@ async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn Ha
                 "markdown" => (athena_contract::TrajectoryFormat::Markdown, "md"),
                 _ => anyhow::bail!("format must be atropos, openhands, or markdown"),
             };
-            let trajectory = kernel.export_trajectory(&state.session_id, format).await?;
+            let trajectory = kernel.export_trajectory_redacted(&state.session_id, format).await?;
             let directory = state.cwd.join(".agents/exports");
             std::fs::create_dir_all(&directory)?;
             let file_id: String = state.session_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect();

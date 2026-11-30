@@ -64,6 +64,7 @@ impl GatewayServer {
 
     /// Serve accepted connections until the listener closes or this future is cancelled.
     pub async fn serve(self, listener: TcpListener) -> Result<(), AthenaError> {
+        validate_bind_policy(listener.local_addr()?, self.bearer_token.is_some())?;
         loop {
             let (stream, _) = listener.accept().await?;
             let this = self.clone();
@@ -263,6 +264,17 @@ impl GatewayServer {
     }
 }
 
+/// Reject a listener that exposes unauthenticated gateway routes beyond loopback.
+pub fn validate_bind_policy(address: SocketAddr, has_bearer_token: bool) -> Result<(), AthenaError> {
+    if address.ip().is_loopback() || has_bearer_token {
+        Ok(())
+    } else {
+        Err(AthenaError::Config(format!(
+            "refusing to bind gateway on non-loopback address {address} without a nonempty bearer token"
+        )))
+    }
+}
+
 /// CSRF / DNS-rebinding hardening for state-mutating POSTs:
 /// - the `Host` header must resolve to loopback (no remote rebinding);
 /// - a browser-supplied `Origin` must resolve to loopback (no cross-site POST);
@@ -449,6 +461,18 @@ fn percent_decode(segment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_bind_policy_requires_loopback_or_a_bearer_token() {
+        let loopback = "127.0.0.1:7878".parse().unwrap();
+        let public_v4 = "0.0.0.0:7878".parse().unwrap();
+        let public_v6 = "[::]:7878".parse().unwrap();
+        assert!(validate_bind_policy(loopback, false).is_ok());
+        assert!(validate_bind_policy(public_v4, false).is_err());
+        assert!(validate_bind_policy(public_v6, false).is_err());
+        assert!(validate_bind_policy(public_v4, true).is_ok());
+        assert!(validate_bind_policy(public_v6, true).is_ok());
+    }
 
     #[test]
     fn percent_decode_decodes_escapes_and_preserves_invalid_sequences() {

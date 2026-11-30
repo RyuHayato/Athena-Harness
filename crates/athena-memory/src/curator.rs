@@ -11,7 +11,7 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 
 use crate::graph::extract_file_paths;
-use crate::store::validate_entry;
+use crate::store::{reject_secrets, validate_entry};
 use crate::AthenaMemoryStore;
 
 fn stable_id(session_id: &str, category: MemoryCategory, key: &str, content: &str) -> String {
@@ -150,6 +150,9 @@ fn curate_entries(
     for turn in turns.iter().filter(|turn| turn.role == TurnRole::User) {
         for block in &turn.blocks {
             if let ContentBlock::Text { text, .. } = block {
+                if reject_secrets(text).is_err() {
+                    continue;
+                }
                 for statement in text.lines().flat_map(|line| sentences(line)) {
                     if let Some((category, key, content)) = explicit_rule(statement) {
                         let candidate = entry(workspace, session_id, category, key.clone(), content);
@@ -192,6 +195,14 @@ fn curate_entries(
                     _ => None,
                 })
                 .next_back();
+            // Check complete sources before summaries can cut a credential in half.
+            if [tool_name, error_text, success_text]
+                .into_iter()
+                .chain(command.as_deref())
+                .any(|text| reject_secrets(text).is_err())
+            {
+                continue;
+            }
             let summarize = |text: &str, max_chars: usize| {
                 let mut result = text.chars().take(max_chars).collect::<String>();
                 if text.chars().count() > max_chars {

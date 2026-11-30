@@ -146,6 +146,31 @@ pub struct BudgetPolicy {
     pub max_session_tokens: Option<u64>,
 }
 
+impl BudgetPolicy {
+    /// Model-controlled limits may tighten, but never replace, operator caps.
+    pub fn with_model_limits(self, limits: Self) -> Self {
+        Self {
+            max_session_cost_usd: match (
+                self.max_session_cost_usd
+                    .filter(|limit| limit.is_finite() && *limit >= 0.0),
+                limits.max_session_cost_usd
+                    .filter(|limit| limit.is_finite() && *limit >= 0.0),
+            ) {
+                (Some(operator), Some(model)) => Some(operator.min(model)),
+                (Some(limit), None) | (None, Some(limit)) => Some(limit),
+                // Retain an invalid operator setting for inspection; invalid
+                // model limits must never hide a valid operator ceiling.
+                (None, None) => self.max_session_cost_usd,
+            },
+            max_session_tokens: match (self.max_session_tokens, limits.max_session_tokens) {
+                (Some(operator), Some(model)) => Some(operator.min(model)),
+                (operator, model) => operator.or(model),
+            },
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BudgetEstimate {
     pub estimated_input_tokens: usize,
@@ -351,21 +376,36 @@ pub fn budget_violation(
     session_tokens: u64,
     session_cost_usd: f64,
 ) -> Option<String> {
+    budget_violation_with_cost(policy, session_tokens, Some(session_cost_usd))
+}
+
+/// `None` means at least one usage record is unpriced, never zero dollars.
+/// Unknown spend blocks USD caps without affecting token-only policies.
+/// The numeric compatibility entry point above cannot recover unknown pricing
+/// once a caller has already converted it to zero.
+pub fn budget_violation_with_cost(
+    policy: &BudgetPolicy,
+    session_tokens: u64,
+    session_cost_usd: Option<f64>,
+) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    let max_cost = policy
+    if let Some(limit) = policy
         .max_session_cost_usd
-        .filter(|limit| limit.is_finite() && *limit >= 0.0);
-    let session_cost = if session_cost_usd.is_finite() {
-        session_cost_usd.max(0.0)
-    } else {
-        f64::INFINITY
-    };
-    if max_cost.is_some_and(|limit| session_cost > limit) {
-        parts.push(format!(
-            "cumulative cost ${:.6} exceeds cap ${:.6}",
-            session_cost,
-            max_cost.expect("cost cap checked above")
-        ));
+        .filter(|limit| limit.is_finite() && *limit >= 0.0)
+    {
+        match session_cost_usd {
+            Some(cost) if cost.is_finite() => {
+                if cost.max(0.0) > limit {
+                    parts.push(format!(
+                        "cumulative cost ${:.6} exceeds cap ${limit:.6}",
+                        cost.max(0.0),
+                    ));
+                }
+            }
+            _ => parts.push(format!(
+                "cumulative cost is unknown; cannot verify USD cap ${limit:.6}"
+            )),
+        }
     }
     if let Some(limit) = policy.max_session_tokens {
         if session_tokens > limit {
@@ -384,6 +424,31 @@ pub fn budget_violation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_model_limits_cannot_disable_operator_hard_caps() {
+        let operator = BudgetPolicy {
+            max_session_cost_usd: Some(1.0),
+            max_session_tokens: Some(100),
+            ..BudgetPolicy::default()
+        };
+        for invalid in [f64::NAN, f64::INFINITY, -1.0] {
+            let effective = operator.with_model_limits(BudgetPolicy {
+                max_session_cost_usd: Some(invalid),
+                max_session_tokens: Some(1000),
+                ..BudgetPolicy::default()
+            });
+            assert_eq!(effective.max_session_cost_usd, Some(1.0));
+            assert_eq!(effective.max_session_tokens, Some(100));
+            assert!(budget_violation_with_cost(&effective, 0, None).is_some());
+            assert!(budget_violation_with_cost(&effective, 0, Some(1.01)).is_some());
+            let effective = BudgetPolicy {
+                max_session_cost_usd: Some(invalid),
+                ..BudgetPolicy::default()
+            }.with_model_limits(operator);
+            assert_eq!(effective.max_session_cost_usd, Some(1.0));
+        }
+    }
 
     #[test]
     fn budget_guard_fails_closed_on_corrupted_spend() {

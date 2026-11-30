@@ -226,7 +226,10 @@ async fn bench_route_runs_kernel_eval_suite_and_validates_payload() {
     let (base, kernel, task) = gateway(None, Behavior::Complete("done")).await;
     let client = reqwest::Client::new();
     let response = client.post(format!("{base}/v1/bench")).json(&json!({
-        "tasks":[{"id":"t1","prompt":"fix the failing test"},{"id":"t2","prompt":"add docs"}],
+        "tasks":[
+            {"id":"t1","prompt":"fix the failing test","assertions":[{"type":"response_contains","needle":"fixed"}]},
+            {"id":"t2","prompt":"add docs","assertions":[{"type":"file_exists","path":"README.md"}]}
+        ],
         "k":2,"max_concurrency":3
     })).send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -246,11 +249,15 @@ async fn bench_route_runs_kernel_eval_suite_and_validates_payload() {
     for (payload, why) in [
         (json!({"tasks":[]}), "empty suite"),
         (json!({}), "missing tasks"),
-        (json!({"tasks":[{"id":"broken"}]}), "task without prompt should fail serde"),
+        (json!({"tasks":[{"id":"broken","prompt":"missing assertions"}]}), "ungraded task"),
+        (json!({"tasks":[{"prompt":"unsupported grader","assertions":[{"type":"response_contains","needle":"ok"}],"extra_assertions":[{"type":"zero_tool_errors"}]}]}), "unsupported extra assertions"),
+        (json!({"tasks":[null]}), "non-object task"),
+        (json!({"tasks":[{"prompt":7,"assertions":[]}]}), "malformed task fields"),
     ] {
         let rejected = client.post(format!("{base}/v1/bench")).json(&payload).send().await.unwrap();
         assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST, "{why}");
     }
+    assert_eq!(kernel.evals.lock().unwrap().len(), 1, "invalid scored ingress never reaches the evaluator");
     task.abort();
 }
 
@@ -261,7 +268,7 @@ async fn bench_route_reports_eval_engine_configuration_errors() {
     let server = GatewayServer::new(Arc::new(BareKernel), None);
     let task = tokio::spawn(async move { let _ = server.serve(listener).await; });
     let response = reqwest::Client::new().post(format!("http://{addr}/v1/bench"))
-        .json(&json!({"tasks":[{"prompt":"anything"}]})).send().await.unwrap();
+        .json(&json!({"tasks":[{"prompt":"anything","assertions":[{"type":"response_contains","needle":"ok"}]}]})).send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
     let body: Value = response.json().await.unwrap();
     assert!(body["error"].as_str().unwrap().contains("eval engine not configured"));

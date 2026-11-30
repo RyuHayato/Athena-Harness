@@ -55,7 +55,7 @@ fn parse_phase_key(key: &str) -> Option<TaskPhase> {
     }
 }
 
-fn build_router(config: &AthenaConfig) -> MultiProtocolRouter {
+fn build_router(config: &AthenaConfig, context: Arc<AthenaContextEngine>) -> MultiProtocolRouter {
     let mut router = MultiProtocolRouter::new_default();
     if router.fallback_chain().is_empty() && !config.fallback_chain.is_empty() {
         let mut chain = Vec::new();
@@ -79,7 +79,18 @@ fn build_router(config: &AthenaConfig) -> MultiProtocolRouter {
     if !config.discovery_urls.is_empty() {
         router = router.with_discovery_probe_urls(config.discovery_urls.clone());
     }
-    router
+    router.with_request_preflight(move |request| {
+        let input = athena_context::budget::estimate_request_tokens(request) as u64;
+        let cost = athena_providers::vault::TokenPricing::model_cost_usd(
+            &request.target.model_id,
+            input,
+            0,
+            0,
+            request.target.max_output_tokens as u64,
+            request.target.service_tier,
+        );
+        context.check_request_budget(request, cost)
+    })
 }
 
 fn build_context_engine(config: &AthenaConfig) -> AthenaContextEngine {
@@ -124,8 +135,8 @@ async fn main() -> anyhow::Result<()> {
     let db_path = data_dir.join("state.db");
     let memory_db_path = data_dir.join("memory.db");
 
-    let provider = Arc::new(build_router(&config));
     let context = Arc::new(build_context_engine(&config));
+    let provider = Arc::new(build_router(&config, Arc::clone(&context)));
     let toolset = Arc::new(AthenaToolset::new());
     let protocols = Arc::new(AthenaProtocolHub::new());
     let memory = Arc::new(AthenaMemoryStore::open(memory_db_path)?);
@@ -175,6 +186,28 @@ mod tests {
         assert!(hints.yolo);
     }
 
+    #[tokio::test]
+    async fn production_router_refuses_an_unpriced_request_under_a_usd_cap() {
+        use athena_contract::{ModelInvocationRequest, ModelTarget, ProviderAdapter};
+        let context = Arc::new(AthenaContextEngine::new().with_budget_policy(BudgetPolicy {
+            max_session_cost_usd: Some(5.0),
+            ..BudgetPolicy::default()
+        }));
+        let router = build_router(&AthenaConfig::default(), context).with_fallback_chain(Vec::new());
+        let request = ModelInvocationRequest {
+            session_id: "unpriced".into(),
+            target: ModelTarget {
+                model_id: "unpriced-fixture".into(),
+                base_url: Some("http://127.0.0.1:0".into()),
+                ..ModelTarget::gpt_6_1_sol_default()
+            },
+            static_system_blocks: vec![], tools: vec![], turns: vec![],
+            previous_response_id: None, store: false,
+        };
+        assert!(matches!(router.stream(request).await,
+            Err(athena_contract::AthenaError::Config(message)) if message.contains("unknown") && message.contains("USD")));
+    }
+
     #[test]
     fn build_router_and_context_honor_athena_config() {
         let mut config = AthenaConfig {
@@ -187,11 +220,11 @@ mod tests {
             .phase_overrides
             .insert("plan".into(), "anthropic".into());
 
-        let router = build_router(&config);
+        let context = Arc::new(build_context_engine(&config));
+        let router = build_router(&config, Arc::clone(&context));
         assert_eq!(router.fallback_chain().len(), 1);
         assert_eq!(router.fallback_chain()[0].provider_id, "anthropic");
 
-        let context = build_context_engine(&config);
         assert_eq!(context.budget_policy().max_session_cost_usd, Some(2.5));
         assert_eq!(context.budget_policy().max_session_tokens, Some(100_000));
     }

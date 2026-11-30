@@ -847,6 +847,179 @@ async fn write_worktree_changes(path: &Path, top_note: &str, nested_note: Option
     }
 }
 
+async fn commit_worker(repo: &Path) {
+    git(repo, &["add", "-A"]).await;
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Athena test",
+            "-c",
+            "user.email=athena@example.invalid",
+            "commit",
+            "-m",
+            "worker changes",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn swarm_merge_preserves_committed_only_and_mixed_changes_before_cleanup() {
+    for mixed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = make_repo(dir.path()).await;
+        let wt = make_worktree(&repo, "committed").await;
+        write_worktree_changes(&wt, "committed note", None).await;
+        commit_worker(&wt).await;
+        let head = tokio::process::Command::new("git")
+            .current_dir(&wt)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .await
+            .unwrap()
+            .stdout;
+        if mixed {
+            tokio::fs::write(wt.join("alpha_top.txt"), "committed plus unstaged")
+                .await
+                .unwrap();
+            tokio::fs::write(wt.join("staged.txt"), "staged")
+                .await
+                .unwrap();
+            git(&wt, &["add", "staged.txt"]).await;
+            tokio::fs::write(wt.join("untracked.txt"), "untracked")
+                .await
+                .unwrap();
+        }
+        let kernel = kernel(
+            dir.path(),
+            Arc::new(ScriptedProvider::default()),
+            Arc::new(RecordingToolset::default()),
+            Arc::new(TestCustomizations),
+        );
+        let report = kernel
+            .merge_swarm_worktrees(&repo, &[wt.to_string_lossy().into_owned()], false, true)
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert_eq!(report.removed_worktrees.len(), 1, "{report:?}");
+        assert!(std::fs::read_to_string(repo.join("tracked.txt"))
+            .unwrap()
+            .contains("l01-merged"));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("alpha_top.txt")).unwrap(),
+            if mixed {
+                "committed plus unstaged"
+            } else {
+                "committed note"
+            }
+        );
+        if mixed {
+            assert_eq!(
+                std::fs::read_to_string(repo.join("staged.txt")).unwrap(),
+                "staged"
+            );
+            assert_eq!(
+                std::fs::read_to_string(repo.join("untracked.txt")).unwrap(),
+                "untracked"
+            );
+        }
+        let refs = tokio::process::Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/athena/swarm-merged/",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(String::from_utf8(refs.stdout)
+            .unwrap()
+            .lines()
+            .any(|sha| sha == String::from_utf8_lossy(&head).trim()));
+    }
+}
+
+#[tokio::test]
+async fn swarm_merge_dirty_destination_refuses_overlap_and_retains_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = make_repo(dir.path()).await;
+    let wt = make_worktree(&repo, "dirty").await;
+    write_worktree_changes(&wt, "worker note", None).await;
+    commit_worker(&wt).await;
+    tokio::fs::write(repo.join("tracked.txt"), "main edits")
+        .await
+        .unwrap();
+    git(&repo, &["add", "tracked.txt"]).await;
+    let index = std::fs::read(repo.join(".git/index")).unwrap();
+    let toolset = Arc::new(RecordingToolset::default());
+    let kernel = kernel(
+        dir.path(),
+        Arc::new(ScriptedProvider::default()),
+        toolset.clone(),
+        Arc::new(TestCustomizations),
+    );
+    let report = kernel
+        .merge_swarm_worktrees(&repo, &[wt.to_string_lossy().into_owned()], false, true)
+        .await
+        .unwrap();
+    assert!(!report.applied, "{report:?}");
+    assert!(report.removed_worktrees.is_empty());
+    assert!(wt.exists());
+    assert_eq!(toolset.snapshots.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "main edits"
+    );
+}
+
+#[tokio::test]
+async fn swarm_merge_cleanup_refuses_ignored_and_intermediate_staged_contents() {
+    for ignored in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = make_repo(dir.path()).await;
+        let wt = make_worktree(&repo, "retain").await;
+        write_worktree_changes(&wt, "note", None).await;
+        if ignored {
+            tokio::fs::write(wt.join(".gitignore"), "secret.txt\n")
+                .await
+                .unwrap();
+            tokio::fs::write(wt.join("secret.txt"), "must retain")
+                .await
+                .unwrap();
+        } else {
+            git(&wt, &["add", "tracked.txt"]).await;
+            tokio::fs::write(wt.join("tracked.txt"), "newer unstaged content\n")
+                .await
+                .unwrap();
+        }
+        let kernel = kernel(
+            dir.path(),
+            Arc::new(ScriptedProvider::default()),
+            Arc::new(RecordingToolset::default()),
+            Arc::new(TestCustomizations),
+        );
+        let report = kernel
+            .merge_swarm_worktrees(&repo, &[wt.to_string_lossy().into_owned()], false, true)
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert!(report.removed_worktrees.is_empty(), "{report:?}");
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("cleanup refused")));
+        assert!(wt.exists());
+        git(
+            &repo,
+            &["rev-parse", "--verify", "refs/heads/athena-swarm/retain"],
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn swarm_merge_disjoint_workers_apply_tracked_and_untracked_changes() {
     let dir = tempfile::tempdir().unwrap();
@@ -1353,6 +1526,17 @@ async fn export_trajectory_redacted_redacts_credentials_for_sharing() {
     }
     assert!(redacted.matches("[REDACTED]").count() >= 4);
     assert!(redacted.contains("# Engineering trajectory audit"));
+    for format in [TrajectoryFormat::AtroposJsonl, TrajectoryFormat::OpenhandsJsonl] {
+        let exported = HarnessKernel::export_trajectory_redacted(&kernel, session.session_id(), format)
+            .await.unwrap();
+        assert!(exported.contains("[REDACTED]"));
+        for token in secret.split_whitespace() {
+            assert!(!exported.contains(token));
+        }
+        for record in exported.lines() {
+            serde_json::from_str::<serde_json::Value>(record).expect("redaction preserves JSONL");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

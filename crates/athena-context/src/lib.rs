@@ -69,14 +69,45 @@ impl AthenaContextEngine {
 
     /// Hard budget guardrail: `AthenaError::Config("session budget exceeded:
     /// ...")` once cumulative session cost or tokens exceed the effective
-    /// `BudgetPolicy` (a dynamic `context_set_budget` override wins over the
-    /// engine-wide policy). Unknown sessions have no usage and pass.
+    /// `BudgetPolicy`. Model limits may only tighten operator hard caps.
+    /// Unknown sessions have no usage and pass; unpriced usage blocks USD caps.
     pub fn check_budget(&self, session_id: &str) -> Result<(), AthenaError> {
         let policy = self
             .state
             .effective_budget_policy(session_id, self.budget_policy);
         let (tokens, cost) = self.state.cumulative_session_usage(session_id);
-        match budget::budget_violation(&policy, tokens, cost) {
+        match budget::budget_violation_with_cost(&policy, tokens, cost) {
+            Some(message) => Err(AthenaError::Config(message)),
+            None => Ok(()),
+        }
+    }
+
+    /// Preflight the actual primary, phase, fallback, or compaction request.
+    /// Supply a provider cost estimate as `Some(usd)`, or `None` when unpriced.
+    /// Wire this into the router's request preflight hook, after target selection.
+    /// This is a check, not a concurrent reservation or provider billing promise.
+    pub fn check_request_budget(
+        &self,
+        request: &ModelInvocationRequest,
+        projected_cost_usd: Option<f64>,
+    ) -> Result<(), AthenaError> {
+        self.check_budget(&request.session_id)?;
+        let policy = self
+            .state
+            .effective_budget_policy(&request.session_id, self.budget_policy);
+        let (tokens, cost) = self.state.cumulative_session_usage(&request.session_id);
+        let request_tokens = u64::try_from(budget::estimate_request_tokens(request))
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(request.target.max_output_tokens).unwrap_or(u64::MAX));
+        let projected_cost = cost.zip(projected_cost_usd).and_then(|(spent, projected)| {
+            let total = spent + projected;
+            (projected.is_finite() && projected >= 0.0 && total.is_finite()).then_some(total)
+        });
+        match budget::budget_violation_with_cost(
+            &policy,
+            tokens.saturating_add(request_tokens),
+            projected_cost,
+        ) {
             Some(message) => Err(AthenaError::Config(message)),
             None => Ok(()),
         }

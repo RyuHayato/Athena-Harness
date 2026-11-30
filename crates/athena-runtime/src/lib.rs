@@ -366,6 +366,14 @@ impl HarnessKernel for AthenaKernel {
         trajectory::export(&self.store, session_id, format).await
     }
 
+    async fn export_trajectory_redacted(
+        &self,
+        session_id: &str,
+        format: TrajectoryFormat,
+    ) -> Result<String, AthenaError> {
+        AthenaKernel::export_trajectory_redacted(self, session_id, format).await
+    }
+
     async fn discover_models(
         &self,
         base_url: Option<&str>,

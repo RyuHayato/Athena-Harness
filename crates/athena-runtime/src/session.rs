@@ -43,7 +43,7 @@ struct SessionInner {
     swarm_depth: usize,
     max_steps_override: Option<usize>,
     extra_tools: Vec<Arc<dyn Tool>>,
-    cancel_token: RwLock<CancellationToken>,
+    cancel_token: RwLock<Option<CancellationToken>>,
     approval_gate: Arc<ApprovalQueue>,
     store: EventStore,
     turns: Mutex<Vec<athena_contract::ConversationTurn>>,
@@ -125,7 +125,7 @@ impl Session {
                 swarm_depth: 0,
                 max_steps_override: None,
                 extra_tools: Vec::new(),
-                cancel_token: RwLock::new(CancellationToken::new()),
+                cancel_token: RwLock::new(None),
                 approval_gate,
                 store,
                 turns: Mutex::new(Vec::new()),
@@ -297,13 +297,30 @@ impl HarnessSession for Session {
         Ok(())
     }
     async fn cancel(&self) -> Result<(), AthenaError> {
-        self.inner
+        if let Some(token) = self
+            .inner
             .cancel_token
             .read()
             .expect("cancel token lock poisoned")
-            .cancel();
-        self.inner.approval_gate.cancel_pending().await;
+            .as_ref()
+        {
+            token.cancel();
+        }
+        // The active drive owns approval cleanup under submit_lock. Doing it
+        // here after awaiting could cancel approvals belonging to the next drive.
         Ok(())
+    }
+}
+
+struct ActiveSubmission<'a> {
+    token: &'a RwLock<Option<CancellationToken>>,
+}
+impl Drop for ActiveSubmission<'_> {
+    fn drop(&mut self) {
+        self.token
+            .write()
+            .expect("cancel token lock poisoned")
+            .take();
     }
 }
 
@@ -313,23 +330,22 @@ async fn drive_prompt(
     phase: TaskPhase,
     tx: EventEmitter,
 ) -> Result<(), AthenaError> {
+    let lock = inner.submit_lock.lock();
+    tokio::pin!(lock);
+    let _guard = tokio::select! {
+        biased;
+        _ = tx.tx.closed() => return Ok(()),
+        guard = &mut lock => guard,
+    };
     let token = CancellationToken::new();
     *inner
         .cancel_token
         .write()
-        .expect("cancel token lock poisoned") = token.clone();
-    let lock = inner.submit_lock.lock();
-    tokio::pin!(lock);
-    let _guard = tokio::select! {
-        _ = tx.tx.closed() => {
-            cancel_pending_approvals(&inner).await?;
-            return Ok(());
-        }
-        _ = token.cancelled() => {
-            cancel_pending_approvals(&inner).await?;
-            return Err(AthenaError::Cancelled);
-        }
-        guard = &mut lock => guard,
+        .expect("cancel token lock poisoned") = Some(token.clone());
+    // Declared after the submit guard, so ownership clears before that lock is
+    // released, including early returns and unwinding.
+    let _active = ActiveSubmission {
+        token: &inner.cancel_token,
     };
     let mut orphan_calls = Vec::new();
     let outcome = {
@@ -342,16 +358,13 @@ async fn drive_prompt(
             _ = token.cancelled() => Some(Err(AthenaError::Cancelled)),
         }
     };
+    cancel_pending_approvals(&inner).await?;
     if outcome.is_none() {
-        cancel_pending_approvals(&inner).await?;
         repair_orphans(&inner, &orphan_calls, "event stream closed").await?;
         return Ok(());
     }
     let result = outcome.expect("checked above");
     if let Err(error) = &result {
-        if matches!(error, AthenaError::Cancelled) {
-            cancel_pending_approvals(&inner).await?;
-        }
         repair_orphans(&inner, &orphan_calls, &error.to_string()).await?;
     }
     result
@@ -1855,6 +1868,186 @@ mod tests {
                 && sig2 == "sig-block-2"
                 && response == "done"
         ));
+    }
+
+    async fn next_approval(events: &mut EventStream) -> String {
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(3), events.next())
+                .await
+                .expect("approval must arrive")
+                .expect("stream must stay open")
+                .unwrap();
+            if let HarnessEvent::ApprovalQueued { request, .. } = event {
+                return request.id;
+            }
+        }
+    }
+
+    async fn barrier_waiting_submission(
+        session: &Session,
+    ) -> (
+        EventStream,
+        tokio::task::JoinHandle<Result<(), AthenaError>>,
+    ) {
+        let (tx, rx) = mpsc::channel(32);
+        let emitter = EventEmitter {
+            tx,
+            store: session.inner.store.clone(),
+        };
+        let inner = session.inner.clone();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let worker_barrier = barrier.clone();
+        let task = tokio::spawn(async move {
+            let drive = drive_prompt(inner, "queued prompt".into(), TaskPhase::Plan, emitter);
+            tokio::pin!(drive);
+            // Poll until it is actually parked on the occupied submit lock.
+            assert!(futures::poll!(drive.as_mut()).is_pending());
+            worker_barrier.wait().await;
+            drive.await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), barrier.wait())
+            .await
+            .expect("waiter must reach the barrier");
+        let events = Box::pin(stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|event| (event, rx))
+        }));
+        (events, task)
+    }
+
+    #[tokio::test]
+    async fn dropping_waiter_preserves_active_cancellation_and_approval_ownership() {
+        let directory = tempfile::tempdir().unwrap();
+        let (session, provider) = make_session(
+            directory.path(),
+            vec![
+                vec![tool_call("active-call", "sensitive", json!({}))],
+                response("done"),
+            ],
+            vec![tool("sensitive", true, Behavior::Approval)],
+            Arc::new(TestHooks {
+                overwrite: None,
+                continue_first: false,
+                stops: AtomicUsize::new(0),
+            }),
+        )
+        .await;
+        let mut active = session
+            .submit_prompt("active".into(), TaskPhase::Plan)
+            .await
+            .unwrap();
+        let request_id = next_approval(&mut active).await;
+        let active_token = session.inner.cancel_token.read().unwrap().clone().unwrap();
+        let (waiter, task) = barrier_waiting_submission(&session).await;
+        drop(waiter);
+        tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!active_token.is_cancelled());
+        assert_eq!(session.inner.approval_gate.pending_count().await, 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        session
+            .resolve_approval(&request_id, ApprovalDecision::AllowOnce)
+            .await
+            .unwrap();
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            active.collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        assert!(events.iter().all(Result::is_ok));
+        assert_eq!(session.inner.approval_gate.pending_count().await, 0);
+        assert!(session.inner.cancel_token.read().unwrap().is_none());
+        assert!(session.inner.submit_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn active_cancel_or_stream_drop_releases_waiter_without_cancelling_its_approval() {
+        for drop_active in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let (session, provider) = make_session(
+                directory.path(),
+                vec![
+                    vec![tool_call("first-call", "sensitive", json!({}))],
+                    vec![tool_call("queued-call", "sensitive", json!({}))],
+                    response("queued completed"),
+                    response("after idle cancel"),
+                ],
+                vec![tool("sensitive", true, Behavior::Approval)],
+                Arc::new(TestHooks {
+                    overwrite: None,
+                    continue_first: false,
+                    stops: AtomicUsize::new(0),
+                }),
+            )
+            .await;
+            let mut active = session
+                .submit_prompt("active".into(), TaskPhase::Plan)
+                .await
+                .unwrap();
+            let first_approval = next_approval(&mut active).await;
+            let active_token = session.inner.cancel_token.read().unwrap().clone().unwrap();
+            let (mut waiter, task) = barrier_waiting_submission(&session).await;
+            if drop_active {
+                drop(active);
+            } else {
+                session.cancel().await.unwrap();
+                assert!(
+                    active_token.is_cancelled(),
+                    "cancel must target the lock holder"
+                );
+                let events = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    active.collect::<Vec<_>>(),
+                )
+                .await
+                .unwrap();
+                assert!(events
+                    .iter()
+                    .any(|event| matches!(event, Err(AthenaError::Cancelled))));
+            }
+            let second_approval = next_approval(&mut waiter).await;
+            assert_ne!(first_approval, second_approval);
+            assert_eq!(session.inner.approval_gate.pending_count().await, 1);
+            assert!(!session
+                .inner
+                .cancel_token
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_cancelled());
+            session
+                .resolve_approval(&second_approval, ApprovalDecision::AllowOnce)
+                .await
+                .unwrap();
+            let events = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                waiter.collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+            assert!(events.iter().all(Result::is_ok));
+            task.await.unwrap().unwrap();
+            assert_eq!(session.inner.approval_gate.pending_count().await, 0);
+            assert!(session.inner.cancel_token.read().unwrap().is_none());
+            assert!(session.inner.submit_lock.try_lock().is_ok());
+            let turns = session
+                .inner
+                .store
+                .turns(session.session_id())
+                .await
+                .unwrap();
+            assert!(turns.iter().flat_map(|turn| &turn.blocks).any(|block| matches!(block,
+                ContentBlock::ToolResult { tool_call_id, is_error: true, content, .. }
+                    if tool_call_id == "first-call" && content.contains("aborted before completion"))));
+            session.cancel().await.unwrap();
+            let events = collect(&session, TaskPhase::Plan).await;
+            assert!(events.iter().all(Result::is_ok));
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 4);
+        }
     }
 
     #[tokio::test]

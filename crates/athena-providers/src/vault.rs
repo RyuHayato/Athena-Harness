@@ -344,6 +344,21 @@ impl TokenPricing {
         None
     }
 
+    /// Preserve missing model pricing as `None`, including zero-token records.
+    /// The frozen `StreamDelta::Usage.cost_usd: f64` cannot carry this state;
+    /// callers must retain it separately when recording session budget usage.
+    pub fn model_cost_usd(
+        model_id: &str,
+        input: u64,
+        cached: u64,
+        cache_write: u64,
+        output: u64,
+        tier: Option<ServiceTier>,
+    ) -> Option<f64> {
+        Self::for_model(model_id)
+            .map(|price| price.cost_full_usd(input, cached, cache_write, output, tier))
+    }
+
     pub fn cost_picodollars(
         self,
         input: u64,
@@ -428,6 +443,25 @@ mod tests {
         assert_eq!(
             price.cost_usd(1_000_000, 0, 1_000_000, Some(ServiceTier::Ultrafast)),
             72.0
+        );
+    }
+
+    #[test]
+    fn unknown_model_cost_is_not_a_free_usage_record() {
+        for model in ["unknown-model", "gpt-6.2", "gpt-6.2-sol", "gpt-6.2-2026-11-30"] {
+            for count in [0, 1, u64::MAX] {
+                assert_eq!(TokenPricing::for_model(model), None);
+                assert_eq!(TokenPricing::model_cost_usd(model, count, 0, 0, count, None), None);
+            }
+        }
+        assert_eq!(TokenPricing::model_cost_usd("gpt-6.1-sol", 0, 0, 0, 0, None), Some(0.0));
+        assert_eq!(
+            TokenPricing::model_cost_usd("gpt-6.1-sol", 1_000_000, 0, 0, 1_000_000, None),
+            Some(12.0)
+        );
+        assert_eq!(
+            TokenPricing::model_cost_usd("claude-sonnet-4-5", 0, 0, 1_000_000, 0, None),
+            Some(3.75)
         );
     }
 

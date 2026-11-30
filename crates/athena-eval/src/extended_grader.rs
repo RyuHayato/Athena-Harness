@@ -547,41 +547,37 @@ pub async fn execute_extended_suite(
 ) -> Result<EvalSuiteReport, AthenaError> {
     let k = options.k.max(1);
     let trials = options.trials.max(k);
-    let max_concurrency = options.max_concurrency.clamp(1, runner::MAX_CONCURRENCY_CAP);
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrency));
-
+    let auto_approve = options.auto_approve;
     let task_ids: Vec<String> = tasks.iter().map(|t| t.base.id.clone()).collect();
-
-    let mut handles = Vec::with_capacity(task_ids.len() * trials);
-    for task in tasks {
-        let task = std::sync::Arc::new(task);
-        for trial_idx in 0..trials {
+    let tasks: Vec<std::sync::Arc<ExtendedTaskSpec>> =
+        tasks.into_iter().map(std::sync::Arc::new).collect();
+    let per_task = runner::run_bounded_trials(
+        tasks.len(),
+        trials,
+        options.max_concurrency,
+        {
             let kernel = std::sync::Arc::clone(&kernel);
-            let semaphore = std::sync::Arc::clone(&semaphore);
-            let task = std::sync::Arc::clone(&task);
-            handles.push(tokio::spawn(async move {
-                let permit = match semaphore.acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(err) => {
-                        return runner::TrialOutcome::failed(format!("limiter closed: {err}"), 0)
-                    }
-                };
-                let _permit = permit;
-                runner::run_single_trial_recorded(
-                    kernel,
-                    &task.base,
-                    trial_idx,
-                    options.auto_approve,
-                    &task.extra_assertions,
-                    false,
-                )
-                .await
-                .outcome
-            }));
-        }
-    }
+            move |task_idx, trial_idx| {
+                let task = std::sync::Arc::clone(&tasks[task_idx]);
+                let kernel = std::sync::Arc::clone(&kernel);
+                async move {
+                    runner::run_single_trial_recorded(
+                        kernel,
+                        &task.base,
+                        trial_idx,
+                        auto_approve,
+                        &task.extra_assertions,
+                        false,
+                    )
+                    .await
+                    .outcome
+                }
+            }
+        },
+    )
+    .await;
 
-    Ok(runner::aggregate_joined_handles(&task_ids, handles, trials, k).await)
+    Ok(runner::aggregate_trial_outcomes(&task_ids, per_task, k))
 }
 
 #[cfg(test)]

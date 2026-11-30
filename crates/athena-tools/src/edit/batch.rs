@@ -49,6 +49,48 @@ pub fn plan_batch(
     Ok(BatchPlan { staged })
 }
 
+fn stage_path(root: &Path, path: &Path, restricted: bool) -> Result<PathBuf, AthenaError> {
+    if !restricted {
+        return Ok(path.to_path_buf());
+    }
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let mut resolved = match ancestor.canonicalize() {
+                    Ok(resolved) => crate::paths::strip_verbatim(&resolved),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(path.to_path_buf());
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                for component in suffix.iter().rev() {
+                    resolved.push(component);
+                }
+                if !resolved.starts_with(root) {
+                    return Err(AthenaError::Tool {
+                        tool: "path".into(),
+                        message: "path escapes workspace through a symlink".into(),
+                    });
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = ancestor.file_name() else {
+                    return Ok(path.to_path_buf());
+                };
+                suffix.push(name.to_os_string());
+                let Some(parent) = ancestor.parent() else {
+                    return Ok(path.to_path_buf());
+                };
+                ancestor = parent;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn plan_operation(
     root: &Path,
     operation: &Value,
@@ -69,23 +111,58 @@ fn plan_operation(
     if !matches!(kind, "write" | "str_replace" | "hashline") {
         return Err(err(format!("unknown operation kind: {kind}")));
     }
-    let path = crate::paths::resolve(root, raw_path, restricted, kind != "write", true)?;
-    let current: Option<String> = match staged.get(&path) {
-        Some(existing) => existing.clone(),
-        None => match std::fs::read(&path) {
-            Ok(bytes) => {
-                if crate::text::is_binary(&bytes) {
+    let normalized = crate::paths::resolve(root, raw_path, restricted, false, true)?;
+    let mut path = stage_path(root, &normalized, restricted)?;
+    let current = match staged.get(&path) {
+        Some(existing) => {
+            let current = existing.clone();
+            if let Some(text) = &current {
+                if crate::text::is_binary(text.as_bytes()) {
                     return Err(err(format!(
                         "refusing to edit binary file: {} ({} bytes)",
                         path.display(),
-                        bytes.len()
+                        text.len()
                     )));
                 }
-                Some(String::from_utf8(bytes).map_err(|error| err(error.to_string()))?)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        },
+            current
+        }
+        None => {
+            let disk_path = if kind == "write" {
+                path.clone()
+            } else {
+                crate::paths::resolve(root, raw_path, restricted, true, true)?
+            };
+            path = stage_path(root, &disk_path, restricted)?;
+            if let Some(existing) = staged.get(&path) {
+                let current = existing.clone();
+                if let Some(text) = &current {
+                    if crate::text::is_binary(text.as_bytes()) {
+                        return Err(err(format!(
+                            "refusing to edit binary file: {} ({} bytes)",
+                            path.display(),
+                            text.len()
+                        )));
+                    }
+                }
+                current
+            } else {
+                match std::fs::read(&disk_path) {
+                    Ok(bytes) => {
+                        if crate::text::is_binary(&bytes) {
+                            return Err(err(format!(
+                                "refusing to edit binary file: {} ({} bytes)",
+                                disk_path.display(),
+                                bytes.len()
+                            )));
+                        }
+                        Some(String::from_utf8(bytes).map_err(|error| err(error.to_string()))?)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
     };
     let next = match kind {
         "write" => {
@@ -288,6 +365,11 @@ mod tests {
             op("write", "b.txt", json!({"content":"two\n"})),
             op(
                 "str_replace",
+                "b.txt",
+                json!({"old_string":"two","new_string":"TWO"}),
+            ),
+            op(
+                "str_replace",
                 "a.txt",
                 json!({"old_string":"one","new_string":"ONE"}),
             ),
@@ -300,7 +382,7 @@ mod tests {
         let error = plan_batch(&root, &operations, true)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("batch operation 2 failed"), "{error}");
+        assert!(error.contains("batch operation 3 failed"), "{error}");
         assert!(error.contains("Live file neighborhood") && error.contains("1:"), "{error}");
         assert!(!directory.path().join("b.txt").exists());
         assert_eq!(
@@ -366,6 +448,86 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("batch operation 0 failed"));
+    }
+
+    #[test]
+    fn staged_create_can_be_edited_by_str_replace_and_hashline() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let operations = vec![
+            op("write", "unused/../new.txt", json!({"content":"alpha\nbeta\n"})),
+            op(
+                "str_replace",
+                "new.txt",
+                json!({"old_string":"alpha","new_string":"ALPHA"}),
+            ),
+            op(
+                "hashline",
+                "./new.txt",
+                json!({"operation":"replace_range","start_line":2,"start_hash":line_hash("beta"),"replacement":"BETA"}),
+            ),
+        ];
+        let plan = plan_batch(&root, &operations, true).unwrap();
+        let canonical = crate::paths::strip_verbatim(&root.canonicalize().unwrap());
+        assert_eq!(
+            plan.staged[&canonical.join("new.txt")].as_deref(),
+            Some("ALPHA\nBETA\n")
+        );
+        assert!(!directory.path().join("new.txt").exists());
+        assert_eq!(apply_plan(plan).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("new.txt")).unwrap(),
+            "ALPHA\nBETA\n"
+        );
+    }
+
+    #[test]
+    fn staged_create_aliases_resolve_to_one_confined_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = directory.path().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&real, &alias).is_err() {
+            return;
+        }
+
+        let root = directory.path().to_path_buf();
+        let operations = vec![
+            op("write", "alias/new.txt", json!({"content":"before\n"})),
+            op(
+                "str_replace",
+                "real/new.txt",
+                json!({"old_string":"before","new_string":"after"}),
+            ),
+        ];
+        let plan = plan_batch(&root, &operations, true).unwrap();
+        let canonical = crate::paths::strip_verbatim(&root.canonicalize().unwrap());
+        assert_eq!(plan.staged.len(), 1);
+        assert_eq!(
+            plan.staged[&canonical.join("real/new.txt")].as_deref(),
+            Some("after\n")
+        );
+        assert!(!real.join("new.txt").exists());
+    }
+
+    #[test]
+    fn staged_binary_content_is_still_refused_by_edit_operations() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let operations = vec![
+            op("write", "binary.txt", json!({"content":"abc\0def"})),
+            op(
+                "str_replace",
+                "binary.txt",
+                json!({"old_string":"abc","new_string":"xyz"}),
+            ),
+        ];
+        let error = plan_batch(&root, &operations, true).unwrap_err().to_string();
+        assert!(error.contains("binary file") && error.contains("binary.txt"));
+        assert!(!directory.path().join("binary.txt").exists());
     }
 
     #[test]
