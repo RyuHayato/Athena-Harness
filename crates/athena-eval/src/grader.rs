@@ -99,6 +99,24 @@ pub async fn grade_assertions_with_timeout(
     outcomes
 }
 
+/// Substring containment for graded files, tolerant of Windows line endings.
+///
+/// Exact bytes are matched first (no silent loosening of the deterministic
+/// grader). Only when that fails, the needle is multi-line, authored with
+/// bare `\n`, and the file text carries `\r` characters does the match retry
+/// against a CRLF-normalized copy of the text — an agent that wrote
+/// `fn main() {\r\n    println!("ok");\r\n}` must not be rejected solely
+/// because the suite JSON authored the needle with `\n`.
+pub(crate) fn file_contains_with_line_endings(text: &str, needle: &str) -> bool {
+    if text.contains(needle) {
+        return true;
+    }
+    if needle.contains('\n') && !needle.contains('\r') && text.contains('\r') {
+        return text.replace("\r\n", "\n").contains(needle);
+    }
+    false
+}
+
 fn sandbox_err(context: &str, err: AthenaError) -> AssertionOutcome {
     AssertionOutcome {
         kind: "sandbox",
@@ -230,7 +248,7 @@ async fn grade_file_contains(sandbox: &TrialSandbox, path: &str, needle: &str) -
     match tokio::fs::read(&resolved).await {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => {
-                if text.contains(needle) {
+                if file_contains_with_line_endings(&text, needle) {
                     AssertionOutcome {
                         kind: "file_contains",
                         summary,
@@ -383,6 +401,38 @@ mod tests {
                 outcome.detail
             );
         }
+    }
+
+    #[tokio::test]
+    async fn file_contains_accepts_crlf_files_for_multiline_lf_needles() {
+        // Windows-authored file with CRLF line endings; the suite JSON needle
+        // uses bare LF. Raw byte search fails; the CRLF-normalized retry must
+        // not reject a correct solution solely for its line endings.
+        let crlf_source = "fn main() {\r\n    println!(\"ok\");\r\n}\r\n";
+        let sandbox = sandbox_with(&[("src/main.rs", crlf_source)]).await;
+        let lf_needle = "fn main() {\n    println!(\"ok\");\n}";
+        let hit = grade_file_contains(&sandbox, "src/main.rs", lf_needle).await;
+        assert!(hit.passed, "detail: {}", hit.detail);
+
+        // Single-line needles are unaffected by the normalization path.
+        let single = grade_file_contains(&sandbox, "src/main.rs", "println!").await;
+        assert!(single.passed, "detail: {}", single.detail);
+
+        // A genuinely absent multi-line needle still fails.
+        let miss = grade_file_contains(&sandbox, "src/main.rs", "fn main() {\n    todo!()\n}").await;
+        assert!(!miss.passed);
+    }
+
+    #[test]
+    fn crlf_needles_and_lf_files_match_exactly_only() {
+        // A needle that itself carries \r must only match exact bytes: the
+        // normalization retry is reserved for LF-only multi-line needles.
+        let crlf_text = "a\r\nb\r\n";
+        assert!(file_contains_with_line_endings(crlf_text, "a\r\nb"));
+        assert!(!file_contains_with_line_endings(crlf_text, "a\rb"));
+        // LF-only files match LF needles through the exact-byte fast path.
+        assert!(file_contains_with_line_endings("a\nb\n", "a\nb"));
+        assert!(!file_contains_with_line_endings("a\nb\n", "a\nX"));
     }
 
     #[tokio::test]

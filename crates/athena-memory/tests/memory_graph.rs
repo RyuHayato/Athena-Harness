@@ -754,12 +754,15 @@ async fn all_memory_tools_execute_with_provenance_scope_read_only_schemas_and_va
     let store = AthenaMemoryStore::open(dir.path().join("tools.sqlite")).unwrap();
     let ctx = context(dir.path());
     let tools = store.memory_tools();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 7);
     for entry in &tools {
         let schema = entry.schema();
         assert_eq!(
             schema.read_only,
-            matches!(schema.name.as_str(), "memory_recall" | "memory_profile")
+            matches!(
+                schema.name.as_str(),
+                "memory_recall" | "memory_profile" | "memory_related"
+            )
         );
     }
     let remember = tool(&store, "memory_remember");

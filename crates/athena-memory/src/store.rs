@@ -17,13 +17,31 @@ use crate::AthenaMemoryStore;
 
 type Reply<T> = oneshot::Sender<Result<T, AthenaError>>;
 
-enum Command {
+pub(crate) enum Command {
     Remember(MemoryEntry, Reply<String>),
     Import(Vec<MemoryEntry>, Reply<()>),
     Recall(MemoryQuery, Reply<Vec<MemoryEntry>>),
     Active(PathBuf, Reply<Vec<MemoryEntry>>),
     Forget(String, Option<PathBuf>, Reply<bool>),
     History(String, Reply<Vec<MemoryEntry>>),
+    Link {
+        source_id: String,
+        target_id: String,
+        relation: String,
+        weight: f64,
+        reply: Reply<()>,
+    },
+    Related {
+        id: String,
+        max_hops: usize,
+        limit: usize,
+        reply: Reply<Vec<crate::graph::RelatedMemory>>,
+    },
+    Compact {
+        workspace: Option<PathBuf>,
+        threshold: f32,
+        reply: Reply<usize>,
+    },
 }
 
 pub(crate) struct Actor {
@@ -42,7 +60,7 @@ impl Drop for Actor {
     }
 }
 
-fn storage(error: impl std::fmt::Display) -> AthenaError {
+pub(crate) fn storage(error: impl std::fmt::Display) -> AthenaError {
     AthenaError::Storage(error.to_string())
 }
 
@@ -151,6 +169,42 @@ pub(crate) fn open_actor(path: &Path) -> Result<Arc<Actor>, AthenaError> {
                             Command::History(id, reply) => {
                                 let _ = reply.send(history(&connection, &id));
                             }
+                            Command::Link {
+                                source_id,
+                                target_id,
+                                relation,
+                                weight,
+                                reply,
+                            } => {
+                                let _ = reply.send(crate::graph::link(
+                                    &mut connection,
+                                    &source_id,
+                                    &target_id,
+                                    &relation,
+                                    weight,
+                                ));
+                            }
+                            Command::Related {
+                                id,
+                                max_hops,
+                                limit,
+                                reply,
+                            } => {
+                                let _ = reply.send(crate::graph::related_entries(
+                                    &connection, &id, max_hops, limit,
+                                ));
+                            }
+                            Command::Compact {
+                                workspace,
+                                threshold,
+                                reply,
+                            } => {
+                                let _ = reply.send(crate::hygiene::compact(
+                                    &mut connection,
+                                    workspace.as_deref(),
+                                    threshold,
+                                ));
+                            }
                         }
                     }
                 }
@@ -184,7 +238,7 @@ pub(crate) fn open_actor(path: &Path) -> Result<Arc<Actor>, AthenaError> {
 }
 
 impl AthenaMemoryStore {
-    async fn request<T>(
+    pub(crate) async fn request<T>(
         &self,
         command: impl FnOnce(Reply<T>) -> Command,
     ) -> Result<T, AthenaError> {
@@ -213,15 +267,14 @@ impl AthenaMemoryStore {
             .await
     }
 
-    pub(crate) async fn active_entries(&self, cwd: &Path) -> Result<Vec<MemoryEntry>, AthenaError> {
+    /// Every active entry visible from `cwd` (workspace facts plus globals).
+    pub async fn active_entries(&self, cwd: &Path) -> Result<Vec<MemoryEntry>, AthenaError> {
         self.request(|reply| Command::Active(cwd.to_path_buf(), reply))
             .await
     }
 
-    pub(crate) async fn import_entries(
-        &self,
-        entries: Vec<MemoryEntry>,
-    ) -> Result<(), AthenaError> {
+    /// Atomically import a batch of entries with idempotent identity rules.
+    pub async fn import_entries(&self, entries: Vec<MemoryEntry>) -> Result<(), AthenaError> {
         self.request(|reply| Command::Import(entries, reply)).await
     }
 
@@ -246,7 +299,7 @@ impl AthenaMemoryStore {
     }
 }
 
-fn initialize(path: &Path) -> Result<Connection, AthenaError> {
+pub(crate) fn initialize(path: &Path) -> Result<Connection, AthenaError> {
     if path != Path::new(":memory:") {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -301,6 +354,25 @@ fn initialize(path: &Path) -> Result<Connection, AthenaError> {
              INSERT INTO memories_fts(memories_fts, rowid, key, content)
                  VALUES ('delete', old.rowid, old.key, old.content);
          END;
+         CREATE TABLE IF NOT EXISTS memory_edges (
+             source_id TEXT NOT NULL,
+             target_id TEXT NOT NULL,
+             relation TEXT NOT NULL,
+             weight REAL NOT NULL DEFAULT 1.0,
+             created_at TEXT NOT NULL,
+             PRIMARY KEY (source_id, target_id, relation)
+         );
+         CREATE INDEX IF NOT EXISTS memory_edges_target ON memory_edges(target_id);
+         CREATE TABLE IF NOT EXISTS memory_hygiene_log (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             action TEXT NOT NULL,
+             subject_id TEXT NOT NULL,
+             canonical_id TEXT NOT NULL,
+             similarity REAL NOT NULL,
+             threshold REAL NOT NULL,
+             workspace TEXT,
+             decided_at TEXT NOT NULL
+         );
          ",
         )
         .map_err(storage)?;
@@ -319,7 +391,11 @@ fn initialize(path: &Path) -> Result<Connection, AthenaError> {
     Ok(connection)
 }
 
-pub(crate) fn normalize_workspace(path: &Path) -> Result<PathBuf, AthenaError> {
+/// Canonical, symlink-resolved, case-normalized identity of a workspace path.
+///
+/// Exposing this lets callers stamp Markdown records with the exact path
+/// identity the store will bind them to.
+pub fn normalize_workspace(path: &Path) -> Result<PathBuf, AthenaError> {
     if path.as_os_str().is_empty() {
         return Err(storage("workspace path must not be empty"));
     }
@@ -431,10 +507,31 @@ pub(crate) fn reject_secrets(text: &str) -> Result<(), AthenaError> {
         Ok(())
     }
 }
+/// Hard upper bounds keep SQLite rows, FTS documents, hashed vectors, and
+/// Markdown exports bounded no matter what a model or imported file supplies.
+pub(crate) const MAX_ID_BYTES: usize = 256;
+pub(crate) const MAX_KEY_BYTES: usize = 512;
+pub(crate) const MAX_CONTENT_BYTES: usize = 64 * 1024;
+
 pub(crate) fn validate_entry(entry: &MemoryEntry) -> Result<(), AthenaError> {
     if entry.key.trim().is_empty() || entry.content.trim().is_empty() {
         return Err(storage("memory key and content must not be empty"));
     }
+    let bound = |field: &str, value: &str, max: usize| -> Result<(), AthenaError> {
+        let bytes = value.len();
+        if bytes > max {
+            return Err(storage(format!(
+                "memory {field} is {bytes} bytes, exceeding the {max} byte limit"
+            )));
+        }
+        if value.contains('\0') {
+            return Err(storage(format!("memory {field} must not contain NUL bytes")));
+        }
+        Ok(())
+    };
+    bound("id", &entry.id, MAX_ID_BYTES)?;
+    bound("key", &entry.key, MAX_KEY_BYTES)?;
+    bound("content", &entry.content, MAX_CONTENT_BYTES)?;
     if !entry.confidence.is_finite() || !(0.0..=1.0).contains(&entry.confidence) {
         return Err(storage(
             "memory confidence must be finite and between 0 and 1",
@@ -476,9 +573,10 @@ fn prepare_entry(mut entry: MemoryEntry) -> Result<MemoryEntry, AthenaError> {
     Ok(entry)
 }
 
-const COLUMNS: &str = "id, workspace, category, key, content, confidence, provenance_session_id, updated_at, superseded_by";
+pub(crate) const COLUMNS: &str =
+    "id, workspace, category, key, content, confidence, provenance_session_id, updated_at, superseded_by";
 
-fn read_entry(row: &Row<'_>) -> rusqlite::Result<MemoryEntry> {
+pub(crate) fn read_entry(row: &Row<'_>) -> rusqlite::Result<MemoryEntry> {
     let category: String = row.get(2)?;
     let timestamp: String = row.get(7)?;
     let parse_error = |column, error: Box<dyn std::error::Error + Send + Sync>| {
@@ -528,12 +626,34 @@ fn insert_entry(
         ));
     }
     let workspace = entry.workspace.as_ref().and_then(|path| path.to_str());
+    // Capture the active chain this entry replaces so its graph edges can
+    // migrate onto the successor inside the same transaction.
+    let mut replaced_ids = Vec::new();
+    {
+        let mut statement = tx
+            .prepare(
+                "SELECT id FROM memories
+                 WHERE workspace IS ?1 AND category=?2 AND key=?3
+                   AND superseded_by IS NULL AND retired_at IS NULL AND id<>?4",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(params![workspace, category_name(entry.category), entry.key, entry.id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(storage)?;
+        for row in rows {
+            replaced_ids.push(row.map_err(storage)?);
+        }
+    }
     // FK is deferred until COMMIT. Updating before insertion also satisfies the
     // unique active-key index; readers only ever see the committed replacement.
+    // `id <> ?1` keeps re-importing identical facts from ever pointing a row at
+    // itself, so the supersession chain stays a cycle-free audit lineage.
     tx.execute(
         "UPDATE memories SET superseded_by=?1
          WHERE workspace IS ?2 AND category=?3 AND key=?4
-           AND superseded_by IS NULL AND retired_at IS NULL",
+           AND superseded_by IS NULL AND retired_at IS NULL AND id<>?1",
         params![
             entry.id,
             workspace,
@@ -560,6 +680,12 @@ fn insert_entry(
         ],
     )
     .map_err(storage)?;
+    // Graph topology survives the atomic supersession: every edge that touched
+    // a replaced revision now touches its committed successor.
+    for replaced in &replaced_ids {
+        crate::graph::migrate_edges(tx, replaced, &entry.id)?;
+    }
+    crate::graph::auto_link_shared_paths(tx, entry)?;
     Ok(())
 }
 
@@ -587,7 +713,7 @@ fn import(connection: &mut Connection, entries: Vec<MemoryEntry>) -> Result<(), 
     tx.commit().map_err(storage)
 }
 
-fn active(
+pub(crate) fn active(
     connection: &Connection,
     workspace: Option<&Path>,
     category: Option<MemoryCategory>,
@@ -665,21 +791,45 @@ fn recall(connection: &Connection, query: &MemoryQuery) -> Result<Vec<MemoryEntr
     let vector = FeatureVector::from_text(&query.query);
     let browsing = query.query.trim().is_empty();
     let now = Utc::now();
-    let mut scored = Vec::new();
+    // (base score, passed the relevance filter, entry). Graph-boosted
+    // neighbors that individually miss the filter still surface below.
+    let mut candidates: Vec<(f64, bool, MemoryEntry)> = Vec::new();
     for (entry, features) in rows {
         let cosine = vector.cosine(&features).max(0.0);
         let bm25 = lexical.get(&entry.id).copied().unwrap_or(0.0);
-        if !browsing && bm25 == 0.0 && cosine < 0.12 {
-            continue;
-        }
+        let relevant = browsing || bm25 > 0.0 || cosine >= 0.12;
         let decay = decayed_confidence(entry.confidence, entry.updated_at, now, entry.category);
         let score = if browsing {
             decay
         } else {
             0.50 * bm25 + 0.40 * cosine + 0.10 * decay
         };
-        scored.push((score, entry));
+        candidates.push((score, relevant, entry));
     }
+    let mut boosted: HashMap<String, f64> = HashMap::new();
+    if !browsing {
+        let mut seeds: Vec<(String, f64)> = candidates
+            .iter()
+            .filter(|(_, relevant, _)| *relevant)
+            .map(|(score, _, entry)| (entry.id.clone(), *score))
+            .filter(|(_, score)| *score > 0.0)
+            .collect();
+        // Deterministic seed selection: score descending, then id ascending.
+        seeds.sort_by(|(left_id, left_score), (right_id, right_score)| {
+            right_score
+                .total_cmp(left_score)
+                .then_with(|| left_id.cmp(right_id))
+        });
+        seeds.truncate(crate::graph::BOOST_SEEDS);
+        boosted = crate::graph::seed_bonus(connection, &seeds)?;
+    }
+    let mut scored: Vec<(f64, MemoryEntry)> = candidates
+        .into_iter()
+        .filter_map(|(score, relevant, entry)| {
+            let bonus = boosted.get(&entry.id).copied().unwrap_or(0.0);
+            (relevant || bonus > 0.0).then_some((score + bonus, entry))
+        })
+        .collect();
     scored.sort_by(|(left_score, left), (right_score, right)| {
         right_score
             .total_cmp(left_score)
@@ -755,6 +905,33 @@ fn history(connection: &Connection, id: &str) -> Result<Vec<MemoryEntry>, Athena
 mod tests {
     use super::*;
     use athena_contract::MemoryEngine;
+
+    #[test]
+    fn entry_validation_bounds_keys_content_ids_and_rejects_nul() {
+        let candidate = |id: &str, key: &str, content: &str| MemoryEntry {
+            id: id.into(),
+            workspace: None,
+            category: MemoryCategory::ArchitectureFact,
+            key: key.into(),
+            content: content.into(),
+            confidence: 1.0,
+            provenance_session_id: None,
+            updated_at: Utc::now(),
+            superseded_by: None,
+        };
+        assert!(validate_entry(&candidate("ok", &"k".repeat(512), &"c".repeat(64 * 1024))).is_ok());
+        assert!(validate_entry(&candidate("ok", &"k".repeat(513), "c")).is_err());
+        assert!(validate_entry(&candidate("ok", "k", &"c".repeat(64 * 1024 + 1))).is_err());
+        assert!(validate_entry(&candidate(&"i".repeat(257), "k", "c")).is_err());
+        assert!(validate_entry(&candidate("ok", "k\0", "c")).is_err());
+        assert!(validate_entry(&candidate("ok", "k", "c\0")).is_err());
+        assert!(validate_entry(&candidate("ok", &"k\0".repeat(300), "c")).is_err());
+        let error = validate_entry(&candidate("ok", "k", &"x".repeat(70_000)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("content") && error.contains("65536"), "{error}");
+        assert!(!error.contains("xxx"), "oversized payloads must not be echoed");
+    }
 
     #[test]
     fn writer_configuration_enforces_wal_timeout_sync_and_foreign_keys() {

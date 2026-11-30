@@ -29,12 +29,22 @@ enum Command {
     Policy(String, Reply<SessionPolicy>),
     SetPolicy(String, SessionPolicy, Reply<()>),
     Checkpoints(String, Reply<Vec<(String, String)>>),
+    CheckpointRecords(String, Reply<Vec<CheckpointEvent>>),
+    RestoreToTurn(String, String, Reply<()>),
     Recall(
         String,
         Option<String>,
         usize,
         Reply<Vec<(SessionSummary, String)>>,
     ),
+}
+
+/// A persisted `CheckpointCreated` event with its original event timestamp.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckpointEvent {
+    pub turn_id: String,
+    pub shadow_commit_sha: String,
+    pub timestamp: DateTime<Utc>,
 }
 
 #[derive(Clone)]
@@ -97,6 +107,12 @@ impl EventStore {
                             respond(r, set_session_policy(&conn, &id, &policy))
                         }
                         Command::Checkpoints(id, r) => respond(r, checkpoints(&conn, &id)),
+                        Command::CheckpointRecords(id, r) => {
+                            respond(r, checkpoint_records(&conn, &id))
+                        }
+                        Command::RestoreToTurn(id, turn, r) => {
+                            respond(r, restore_to_turn(&conn, &id, &turn))
+                        }
                         Command::Recall(q, sid, n, r) => {
                             respond(r, recall(&conn, &q, sid.as_deref(), n))
                         }
@@ -192,6 +208,23 @@ impl EventStore {
         id: &str,
     ) -> Result<Vec<(String, String)>, AthenaError> {
         self.request(|r| Command::Checkpoints(id.to_owned(), r))
+            .await
+    }
+    /// Full checkpoint events including their original creation timestamps.
+    pub(crate) async fn checkpoint_records(
+        &self,
+        id: &str,
+    ) -> Result<Vec<CheckpointEvent>, AthenaError> {
+        self.request(|r| Command::CheckpointRecords(id.to_owned(), r))
+            .await
+    }
+    /// Rewind the active chain pointer back to an existing turn of this session.
+    pub(crate) async fn restore_to_turn(
+        &self,
+        id: &str,
+        turn_id: &str,
+    ) -> Result<(), AthenaError> {
+        self.request(|r| Command::RestoreToTurn(id.to_owned(), turn_id.to_owned(), r))
             .await
     }
     pub(crate) async fn recall_sessions(
@@ -576,6 +609,61 @@ fn checkpoints(c: &Connection, sid: &str) -> Result<Vec<(String, String)>, Athen
     }
     Ok(out)
 }
+fn checkpoint_records(c: &Connection, sid: &str) -> Result<Vec<CheckpointEvent>, AthenaError> {
+    let mut st = c.prepare("SELECT data,created_at FROM events WHERE session_id=?1 AND kind='checkpoint_created' ORDER BY seq").map_err(storage)?;
+    let rows = st
+        .query_map([sid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(storage)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (data, created_at) = row.map_err(storage)?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+            continue;
+        };
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("checkpoint_created") {
+            continue;
+        }
+        let turn_id = value
+            .get("turn_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let shadow_commit_sha = value
+            .get("shadow_commit_sha")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let timestamp = DateTime::parse_from_rfc3339(&created_at)
+            .map_err(|e| AthenaError::Storage(e.to_string()))?
+            .with_timezone(&Utc);
+        out.push(CheckpointEvent {
+            turn_id: turn_id.to_owned(),
+            shadow_commit_sha: shadow_commit_sha.to_owned(),
+            timestamp,
+        });
+    }
+    Ok(out)
+}
+
+fn restore_to_turn(c: &Connection, sid: &str, turn_id: &str) -> Result<(), AthenaError> {
+    let exists: Option<String> = c
+        .query_row(
+            "SELECT id FROM turns WHERE session_id=?1 AND id=?2",
+            params![sid, turn_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    if exists.is_none() {
+        return Err(AthenaError::Storage(format!(
+            "unknown turn {turn_id} for session {sid}"
+        )));
+    }
+    c.execute(
+        "UPDATE sessions SET active_turn_id=?2,updated_at=?3 WHERE id=?1",
+        params![sid, turn_id, now()],
+    )
+    .map_err(storage)?;
+    reindex_active(c, sid)
+}
 fn fork(c: &Connection, sid: &str, from: &str) -> Result<String, AthenaError> {
     let (cwd, title): (String, String) = c
         .query_row("SELECT cwd,title FROM sessions WHERE id=?1", [sid], |r| {
@@ -600,16 +688,78 @@ fn fork(c: &Connection, sid: &str, from: &str) -> Result<String, AthenaError> {
         chain.push(t);
     }
     chain.reverse();
+    let ancestors: std::collections::HashSet<String> =
+        chain.iter().map(|t| t.id.clone()).collect();
+    // The whole branch — session row, policy copy, turn chain, and inherited
+    // checkpoints — must land atomically so a failure never leaves a partial
+    // fork behind. Turn inserts are inlined because `append_turn` opens its own
+    // transaction, which cannot nest inside this one.
+    let tx = c.unchecked_transaction().map_err(storage)?;
     let branch = Uuid::new_v4().to_string();
-    create(c, &branch, Path::new(&cwd), &title)?;
-    set_session_policy(c, &branch, &session_policy(c, sid)?)?;
+    create(&tx, &branch, Path::new(&cwd), &title)?;
+    set_session_policy(&tx, &branch, &session_policy(&tx, sid)?)?;
     let mut parent = None;
     for mut t in chain {
-        t.parent_id = parent;
+        t.parent_id = parent.clone();
         parent = Some(t.id.clone());
-        append_turn(c, &branch, &t)?;
+        let data = serde_json::to_string(&t)?;
+        tx.execute("INSERT OR REPLACE INTO turns(session_id,id,parent_id,data,created_at) VALUES(?1,?2,?3,?4,?5)",params![branch,t.id,t.parent_id,data,t.created_at.to_rfc3339()]).map_err(storage)?;
+        tx.execute(
+            "UPDATE sessions SET active_turn_id=?2,updated_at=?3 WHERE id=?1",
+            params![branch, t.id, now()],
+        )
+        .map_err(storage)?;
     }
+    copy_inherited_checkpoints(&tx, sid, &branch, &ancestors)?;
+    reindex_active(&tx, &branch)?;
+    tx.commit().map_err(storage)?;
     Ok(branch)
+}
+
+/// Re-attach the parent's `CheckpointCreated` events that belong to the forked
+/// ancestry so a branch can still restore and undo pre-fork turns.
+fn copy_inherited_checkpoints(
+    c: &Connection,
+    sid: &str,
+    branch: &str,
+    ancestors: &std::collections::HashSet<String>,
+) -> Result<(), AthenaError> {
+    let mut st = c
+        .prepare("SELECT data,created_at FROM events WHERE session_id=?1 AND kind='checkpoint_created' ORDER BY seq")
+        .map_err(storage)?;
+    let rows = st
+        .query_map([sid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(storage)?;
+    let mut copies = Vec::new();
+    for row in rows {
+        let (data, created_at) = row.map_err(storage)?;
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&data) else {
+            continue;
+        };
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("checkpoint_created") {
+            continue;
+        }
+        let turn_id = value
+            .get("turn_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !ancestors.contains(turn_id) {
+            continue;
+        }
+        if let Some(object) = value.as_object_mut() {
+            object.insert("session_id".into(), serde_json::Value::from(branch));
+        }
+        copies.push((serde_json::to_string(&value)?, created_at));
+    }
+    drop(st);
+    for (data, created_at) in copies {
+        c.execute(
+            "INSERT INTO events(session_id,kind,data,created_at) VALUES(?1,'checkpoint_created',?2,?3)",
+            params![branch, data, created_at],
+        )
+        .map_err(storage)?;
+    }
+    Ok(())
 }
 fn search(c: &Connection, q: &str, n: usize) -> Result<Vec<SessionSummary>, AthenaError> {
     let n = n.clamp(1, 1000) as i64;
@@ -1050,5 +1200,132 @@ mod tests {
         assert!(!contents.contains("ant-api-secret"));
         assert!(!contents.contains("secret-token"));
         assert!(contents.matches("[REDACTED]").count() >= 3);
+    }
+
+    #[tokio::test]
+    async fn fork_copies_policy_and_ancestor_checkpoints_in_one_transaction() {
+        let d = tempfile::tempdir().unwrap();
+        let db = EventStore::open(d.path().join("events.sqlite")).unwrap();
+        db.create_session("s", d.path(), "Fork policy").await.unwrap();
+        let mut target = ModelTarget::gpt_6_1_sol_default();
+        target.model_id = "forked-model".into();
+        db.set_session_policy(
+            "s",
+            SessionPolicy {
+                read_only: true,
+                target: Some(target.clone()),
+                sandbox_mode: SandboxMode::Bypass,
+                verification_enabled: false,
+                swarm_depth: 3,
+                ..SessionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+        db.append_turn("s", turn("u1", None, "pre-fork prompt"))
+            .await
+            .unwrap();
+        db.append_turn("s", turn("a1", Some("u1"), "pre-fork answer"))
+            .await
+            .unwrap();
+        db.append_turn("s", turn("u2", Some("a1"), "second prompt"))
+            .await
+            .unwrap();
+        db.append_turn("s", turn("a2", Some("u2"), "second answer"))
+            .await
+            .unwrap();
+        // Checkpoints: one on the forked ancestry, one on an abandoned side branch.
+        for (turn_id, sha) in [("u1", "cp-u1"), ("a2", "cp-a2")] {
+            db.append_event(HarnessEvent::CheckpointCreated {
+                session_id: "s".into(),
+                shadow_commit_sha: sha.into(),
+                turn_id: turn_id.into(),
+                timestamp: Utc::now(),
+            })
+            .await
+            .unwrap();
+        }
+        db.append_turn("s", turn("side", Some("a2"), "abandoned branch"))
+            .await
+            .unwrap();
+        db.append_event(HarnessEvent::CheckpointCreated {
+            session_id: "s".into(),
+            shadow_commit_sha: "cp-side".into(),
+            turn_id: "side".into(),
+            timestamp: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+        let branch = db.fork_session("s", "a2").await.unwrap();
+        assert_ne!(branch, "s");
+        let policy = db.session_policy(&branch).await.unwrap();
+        assert!(policy.read_only);
+        assert_eq!(policy.target.as_ref().map(|t| t.model_id.as_str()), Some("forked-model"));
+        assert_eq!(policy.sandbox_mode, SandboxMode::Bypass);
+        assert!(!policy.verification_enabled);
+        assert_eq!(policy.swarm_depth, 3);
+        assert_eq!(db.turns(&branch).await.unwrap().len(), 4);
+        // Only ancestry checkpoints are inherited; side-branch ones stay behind.
+        let mut inherited = db.checkpoint_events(&branch).await.unwrap();
+        inherited.sort();
+        assert_eq!(inherited, vec![("a2".into(), "cp-a2".into()), ("u1".into(), "cp-u1".into())]);
+        let branch_events = db.export_jsonl(&branch).await.unwrap();
+        assert!(branch_events.contains("cp-u1"));
+        assert!(branch_events.contains("cp-a2"));
+        assert!(!branch_events.contains("cp-side"));
+        // The parent keeps its own full checkpoint set.
+        assert_eq!(db.checkpoint_events("s").await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn fork_from_unknown_turn_fails_without_leaving_a_branch() {
+        let d = tempfile::tempdir().unwrap();
+        let db = EventStore::open(d.path().join("events.sqlite")).unwrap();
+        db.create_session("s", d.path(), "Atomic fork").await.unwrap();
+        db.append_turn("s", turn("u1", None, "only turn")).await.unwrap();
+        let error = db
+            .fork_session("s", "missing-turn")
+            .await
+            .expect_err("unknown fork point must fail");
+        assert!(error.to_string().contains("turn missing-turn not found"));
+        // No partial branch row may survive the failed fork.
+        assert_eq!(db.search_sessions("", 100).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fts_search_never_errors_on_punctuation_or_reserved_words() {
+        let d = tempfile::tempdir().unwrap();
+        let db = EventStore::open(d.path().join("events.sqlite")).unwrap();
+        db.create_session("s", d.path(), "Alpha beta session").await.unwrap();
+        db.append_turn("s", turn("u1", None, "the needle is hidden here"))
+            .await
+            .unwrap();
+        for q in [
+            "",
+            "???",
+            "\"\"",
+            "\"",
+            "AND",
+            "OR NOT NEAR",
+            "a AND b",
+            "needle AND ???",
+            "_",
+            "title:",
+            "^word OR (grouped) -negate",
+            "内容 検索",
+            "%%//\\\\",
+        ] {
+            // Reserved words, bare quotes, punctuation runs, and non-ASCII
+            // queries must never surface a SQLite syntax error.
+            db.search_sessions(q, 10)
+                .await
+                .unwrap_or_else(|e| panic!("query {q:?} returned {e}"));
+        }
+        let hits = db.search_sessions("needle", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "s");
+        // Punctuation-only queries fall back to recency rather than erroring.
+        assert!(!db.search_sessions("???", 10).await.unwrap().is_empty());
     }
 }

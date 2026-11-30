@@ -1112,10 +1112,16 @@ impl CliJsonlParser {
         if self.emitted_tools.contains(&tool.id) {
             return Ok(());
         }
-        let args = if tool.arguments.is_empty() {
-            tool.initial
+        let args = if tool.arguments.trim().is_empty() {
+            // Whitespace-only or string-typed empty arguments dispatch the
+            // streamed initial input (or an empty object), never an error.
+            if tool.initial.is_null() {
+                json!({})
+            } else {
+                tool.initial
+            }
         } else {
-            serde_json::from_str(&tool.arguments).map_err(|error| {
+            crate::json_repair::parse_or_repair_tool_json(&tool.arguments).map_err(|error| {
                 AthenaError::Protocol(format!("invalid CLI tool arguments: {error}"))
             })?
         };
@@ -1783,6 +1789,46 @@ class Agent:
             matches!(parser.parse_event(&fragment), Err(AthenaError::Protocol(message)) if message.contains("16 MiB"))
         );
         assert_eq!(parser.tools[&0].arguments.len(), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn cli_tool_arguments_repair_near_json_and_empty_strings() {
+        // A raw newline inside the accumulated arguments string is escaped
+        // deterministically instead of failing the whole CLI stream.
+        let mut parser = CliJsonlParser::new();
+        parser.parse_line(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"write","input":{}}}"#).unwrap();
+        let fragment = "{\"path\":\"a.rs\",\"content\":\"line1\nline2\"}";
+        parser.parse_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":fragment}})).unwrap();
+        let deltas = parser.parse_event(&json!({"type":"content_block_stop","index":0})).unwrap();
+        assert!(deltas.contains(&StreamDelta::ToolCall {
+            id: "t1".into(),
+            name: "write".into(),
+            args: json!({"path":"a.rs","content":"line1\nline2"})
+        }));
+
+        // A truncated one-delimiter prefix balances on stop.
+        let mut parser = CliJsonlParser::new();
+        parser.parse_line(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t2","name":"read","input":{}}}"#).unwrap();
+        parser.parse_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\""}})).unwrap();
+        let deltas = parser.parse_event(&json!({"type":"content_block_stop","index":0})).unwrap();
+        assert!(deltas.contains(&StreamDelta::ToolCall {
+            id: "t2".into(),
+            name: "read".into(),
+            args: json!({"path":"a.rs"})
+        }));
+
+        // String-typed empty arguments dispatch an empty object, never an error.
+        let mut parser = CliJsonlParser::new();
+        let deltas = parser
+            .parse_event(&json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"t3","name":"ping","input":""}
+            ]}}))
+            .unwrap();
+        assert!(deltas.contains(&StreamDelta::ToolCall {
+            id: "t3".into(),
+            name: "ping".into(),
+            args: json!({})
+        }));
     }
 
     #[test]

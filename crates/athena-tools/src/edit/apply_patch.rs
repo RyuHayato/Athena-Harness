@@ -28,7 +28,15 @@ fn read_current(
             .clone()
             .ok_or_else(|| err(format!("file {} was deleted earlier in patch", p.display())));
     }
-    Ok(fs::read_to_string(p)?)
+    let bytes = fs::read(p)?;
+    if crate::text::is_binary(&bytes) {
+        return Err(err(format!(
+            "refusing to patch binary file: {} ({} bytes)",
+            p.display(),
+            bytes.len()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|error| err(error.to_string()))
 }
 
 /// Apply the OpenAI structured patch format. Changes are staged in memory, then
@@ -106,11 +114,7 @@ fn stage_patch(
         if let Some(name) = line.strip_prefix("*** Update File: ") {
             let p = checked_path_mode(root, name, restricted)?;
             let original = read_current(&p, &staged)?;
-            let newline = if original.contains("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
+            let newline = crate::text::detect_dominant_newline(&original);
             let (bom, original_body) = original
                 .strip_prefix('\u{feff}')
                 .map_or(("", original.as_str()), |body| ("\u{feff}", body));
@@ -264,7 +268,9 @@ fn patch_neighborhood(error: AthenaError, root: &Path, patch: &str) -> AthenaErr
     error
 }
 
-fn install_transaction(staged: BTreeMap<PathBuf, Option<String>>) -> Result<(), AthenaError> {
+/// Install staged file contents atomically: temp files are prepared for every
+/// path first, then swapped in with rollback of already-installed paths.
+pub(crate) fn install_transaction(staged: BTreeMap<PathBuf, Option<String>>) -> Result<(), AthenaError> {
     let mut operations = Vec::new();
     for (p, content) in staged {
         if let Some(parent) = p.parent() {
@@ -442,5 +448,40 @@ mod tests {
             "*** Begin Patch\n*** Update File: source.txt\n@@\n+second\n+third\n*** End Patch";
         apply_patch(directory.path(), patch).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), "first\nsecond\nthird");
+    }
+
+    #[test]
+    fn dominant_ending_wins_over_a_single_stray_ending() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mixed.txt");
+        // Mostly LF with one stray CRLF: the whole file used to be rewritten
+        // to CRLF because detection only checked for the presence of "\r\n".
+        fs::write(&path, "alpha\r\nline1\nline2\nline3\nline4\n").unwrap();
+        let patch =
+            "*** Begin Patch\n*** Update File: mixed.txt\n@@\n-line3\n+LINE3\n*** End Patch";
+        apply_patch(directory.path(), patch).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "alpha\nline1\nline2\nLINE3\nline4\n"
+        );
+        // Mostly CRLF with one stray LF keeps the file CRLF-dominant.
+        fs::write(&path, "a\r\nb\r\nc\r\nd\r\ne\n").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: mixed.txt\n@@\n-e\n+E\n*** End Patch";
+        apply_patch(directory.path(), patch).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "a\r\nb\r\nc\r\nd\r\nE\r\n"
+        );
+    }
+
+    #[test]
+    fn binary_files_are_refused_with_a_clear_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("blob.bin");
+        fs::write(&path, b"abc\x00def").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: blob.bin\n@@\n-abc\n+xyz\n*** End Patch";
+        let error = apply_patch(directory.path(), patch).unwrap_err().to_string();
+        assert!(error.contains("binary file") && error.contains("blob.bin"));
+        assert_eq!(fs::read(path).unwrap(), b"abc\x00def");
     }
 }

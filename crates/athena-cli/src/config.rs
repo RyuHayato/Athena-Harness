@@ -42,6 +42,8 @@ pub struct AthenaConfig {
     pub tier: ServiceTier,
     pub sandbox: SandboxMode,
     pub verification: bool,
+    /// Terminal UI theme (`athena-mythic`, `parchment-light`, `claude-dark`, `kitty-mocha`).
+    pub theme: String,
     pub profiles: BTreeMap<String, ModelProfile>,
     /// Ordered model fallbacks tried when the primary profile fails.
     pub fallback_chain: Vec<String>,
@@ -61,9 +63,11 @@ impl Default for AthenaConfig {
             tier: ServiceTier::Standard,
             sandbox: SandboxMode::Restricted,
             verification: true,
+            theme: "athena-mythic".into(),
             profiles: BTreeMap::from([
                 ("gpt-6.1-sol".into(), ModelProfile::default()),
                 ("anthropic".into(), ModelProfile { provider: "anthropic".into(), model: "claude-sonnet-4-5".into(), protocol: WireProtocol::AnthropicMessages, ..Default::default() }),
+                ("glm-5.3-flash".into(), ModelProfile { provider: "zhipu".into(), model: "glm-5.3-flash".into(), protocol: WireProtocol::OpenaiChatCompletions, base_url: Some("https://open.bigmodel.cn/api/paas/v4".into()), max_context_tokens: Some(1_000_000), max_output_tokens: Some(32_768), ..Default::default() }),
                 ("custom".into(), ModelProfile { provider: "custom".into(), model: "local-model".into(), protocol: WireProtocol::OpenaiChatCompletions, base_url: Some("http://localhost:8000/v1".into()), ..Default::default() }),
                 ("agy".into(), ModelProfile { provider: "agy".into(), model: "agy".into(), protocol: WireProtocol::CliBridge, ..Default::default() }),
                 ("claude-cli".into(), ModelProfile { provider: "claude".into(), model: "claude".into(), protocol: WireProtocol::CliBridge, ..Default::default() }),
@@ -132,17 +136,29 @@ pub fn parse_tier(s: &str) -> anyhow::Result<ServiceTier> { Ok(match s { "flex" 
 #[derive(Debug, Clone, Serialize)]
 pub struct Diagnostic { pub name: String, pub ok: bool, pub required: bool, pub detail: String }
 
-/// The provider default credential variable pair for HTTP wire protocols.
-fn credential_envs(provider: &str, api_key_env: Option<&str>) -> (String, String) {
+/// All accepted credential environment variable names for HTTP wire protocols,
+/// matching `athena_providers::vault::AuthVault` (including Z.ai <-> Zhipu aliasing).
+fn credential_envs(provider: &str, api_key_env: Option<&str>) -> Vec<String> {
     if let Some(explicit) = api_key_env {
-        return (explicit.to_owned(), format!("{explicit}S"));
+        return vec![explicit.to_owned(), format!("{explicit}S")];
     }
-    let prefix = match provider {
-        "anthropic" => "ANTHROPIC",
-        "custom" => "CUSTOM_OPENAI",
-        _ => "OPENAI",
-    };
-    (format!("{prefix}_API_KEY"), format!("{prefix}_API_KEYS"))
+    match provider {
+        "anthropic" => vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_API_KEYS".into()],
+        "custom" => vec!["CUSTOM_OPENAI_API_KEY".into(), "CUSTOM_OPENAI_API_KEYS".into()],
+        "zhipu" => vec![
+            "ZHIPU_API_KEY".into(),
+            "ZHIPU_API_KEYS".into(),
+            "ZAI_API_KEY".into(),
+            "ZAI_API_KEYS".into(),
+        ],
+        "zai" => vec![
+            "ZAI_API_KEY".into(),
+            "ZAI_API_KEYS".into(),
+            "ZHIPU_API_KEY".into(),
+            "ZHIPU_API_KEYS".into(),
+        ],
+        _ => vec!["OPENAI_API_KEY".into(), "OPENAI_API_KEYS".into()],
+    }
 }
 
 fn is_localhost_url(base_url: Option<&str>) -> bool {
@@ -177,7 +193,7 @@ pub fn doctor(cwd: &Path) -> Vec<Diagnostic> {
     let mut out = vec![Diagnostic { name: "workspace".into(), ok: cwd.is_dir(), required: true, detail: cwd.display().to_string() }];
     match AthenaConfig::load(cwd) {
         Ok(config) => {
-            out.push(Diagnostic { name: "config".into(), ok: true, required: true, detail: format!("model={} effort={} tier={} sandbox={:?} verification={}", config.model, config.effort.as_api_str(), config.tier.as_api_str(), config.sandbox, config.verification) });
+            out.push(Diagnostic { name: "config".into(), ok: true, required: true, detail: format!("model={} effort={} tier={} sandbox={:?} verification={} theme={}", config.model, config.effort.as_api_str(), config.tier.as_api_str(), config.sandbox, config.verification, config.theme) });
             if let Ok(target) = config.target(None) {
                 let profile = config.profiles.get(&config.model);
                 if target.wire_protocol == WireProtocol::CliBridge {
@@ -196,23 +212,25 @@ pub fn doctor(cwd: &Path) -> Vec<Diagnostic> {
                         },
                     });
                 } else {
-                    let (key, keys) = credential_envs(
+                    let candidates = credential_envs(
                         profile.map(|p| p.provider.as_str()).unwrap_or(target.provider_id.as_str()),
                         profile.and_then(|p| p.api_key_env.as_deref()),
                     );
+                    let primary = candidates.first().map(String::as_str).unwrap_or("OPENAI_API_KEY");
                     let localhost = is_localhost_url(target.base_url.as_deref());
-                    let set = std::env::var(&key).is_ok_and(|v| !v.trim().is_empty())
-                        || std::env::var(&keys).is_ok_and(|v| !v.trim().is_empty());
+                    let matched = candidates
+                        .iter()
+                        .find(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()));
                     out.push(Diagnostic {
                         name: "credentials".into(),
-                        ok: set || localhost,
+                        ok: matched.is_some() || localhost,
                         required: !localhost,
-                        detail: if set {
-                            format!("{key} is set")
+                        detail: if let Some(found) = matched {
+                            format!("{found} is set")
                         } else if localhost {
-                            format!("{key} not set (optional for localhost endpoint {})", target.base_url.as_deref().unwrap_or(""))
+                            format!("{primary} not set (optional for localhost endpoint {})", target.base_url.as_deref().unwrap_or(""))
                         } else {
-                            format!("{key} is not set")
+                            format!("{primary} is not set")
                         },
                     });
                 }

@@ -218,6 +218,14 @@ impl HarnessSession for Session {
         })))
     }
     async fn undo_last_turn(&self) -> Result<String, AthenaError> {
+        // An active prompt turn mutates the persisted chain and the in-memory
+        // turns under `submit_lock`; refuse to interleave rather than corrupt
+        // them mid-drive.
+        let _submit = self
+            .inner
+            .submit_lock
+            .try_lock()
+            .map_err(|_| AthenaError::Storage("cannot undo while a prompt turn is active".into()))?;
         let turns = self.inner.turns.lock().await.clone();
         let prompt_id = turns
             .iter()
@@ -233,18 +241,21 @@ impl HarnessSession for Session {
             .find(|(turn_id, _)| turn_id == &prompt_id)
             .map(|(_, sha)| sha)
             .unwrap_or_default();
-        let parent = self.inner.store.undo_prompt_turn(&self.inner.id).await?;
-        self.inner
-            .checkpoints
-            .lock()
-            .await
-            .retain(|(turn_id, _)| turn_id != &prompt_id);
+        // Restore workspace files before rewinding the persisted head so a
+        // failed snapshot restore never leaves the store pointing at files
+        // that were never rolled back.
         if !sha.is_empty() {
             self.inner
                 .toolset
                 .restore_snapshot(&self.inner.cwd, &sha)
                 .await?;
         }
+        let parent = self.inner.store.undo_prompt_turn(&self.inner.id).await?;
+        self.inner
+            .checkpoints
+            .lock()
+            .await
+            .retain(|(turn_id, _)| turn_id != &prompt_id);
         let mut turns = self.inner.turns.lock().await;
         if let Some(parent) = parent {
             if let Some(pos) = turns.iter().position(|t| t.id == parent) {
@@ -272,6 +283,9 @@ impl HarnessSession for Session {
         self.inner.approval_gate.resolve(request_id, decision).await
     }
     async fn switch_model(&self, target: ModelTarget) -> Result<(), AthenaError> {
+        // The drive reads the target and previous-response id every step, so a
+        // mid-drive swap would interleave; wait for any active prompt to settle.
+        let _submit = self.inner.submit_lock.lock().await;
         let mut policy = self.inner.store.session_policy(&self.inner.id).await?;
         policy.target = Some(target.clone());
         self.inner
@@ -384,6 +398,12 @@ async fn drive_prompt_locked(
     tx: EventEmitter,
     orphan_calls: &mut Vec<PendingCall>,
 ) -> Result<(), AthenaError> {
+    // The persisted active chain is authoritative: another client (or a
+    // checkpoint restore) may have rewound it since this session's memory was
+    // last touched.
+    let fresh = inner.store.turns(&inner.id).await?;
+    *inner.turns.lock().await = fresh;
+    *inner.checkpoints.lock().await = inner.store.checkpoint_events(&inner.id).await?;
     let setup = ensure_setup(&inner, &prompt, &tx).await?;
     if inner.verification_enabled
         && !inner.read_only
@@ -414,6 +434,18 @@ async fn drive_prompt_locked(
         .unwrap_or_else(|| crate::swarm::step_budget(phase))
         .max(1);
     for step in 0..max_steps {
+        // A tool (checkpoint_restore) or an outside client may rewind the
+        // persisted chain mid-drive; re-sync before parenting the next step.
+        let fresh = inner.store.turns(&inner.id).await?;
+        {
+            let mut turns = inner.turns.lock().await;
+            let diverged = turns.last().map(|t| t.id.clone()) != fresh.last().map(|t| t.id.clone());
+            *turns = fresh;
+            if diverged {
+                *inner.last_response_id.lock().await = None;
+            }
+        }
+        *inner.checkpoints.lock().await = inner.store.checkpoint_events(&inner.id).await?;
         inner.context.check_budget(&inner.id)?;
         let base = inner.target.read().expect("target lock poisoned").clone();
         let turns = inner.turns.lock().await.clone();
@@ -784,6 +816,19 @@ async fn drive_prompt_locked(
             let out = execute(&inner, &post_common, &p, step, &tx).await?;
             outcomes.push((p, out));
         }
+        // A write tool such as checkpoint_restore may have rewound the
+        // persisted chain while executing; re-sync so the tool-result turn
+        // parents onto the restored head instead of re-anchoring the old one.
+        let fresh = inner.store.turns(&inner.id).await?;
+        {
+            let mut turns = inner.turns.lock().await;
+            let diverged =
+                turns.last().map(|t| t.id.clone()) != fresh.last().map(|t| t.id.clone());
+            *turns = fresh;
+            if diverged {
+                *inner.last_response_id.lock().await = None;
+            }
+        }
         outcomes.sort_by_key(|(p, _)| {
             calls
                 .iter()
@@ -890,7 +935,14 @@ fn tools_map(
             inner
                 .kernel
                 .as_ref()
-                .map(|k| crate::swarm::tools(k.clone(), inner.store.clone(), inner.swarm_depth))
+                .map(|k| {
+                    crate::swarm::tools(
+                        k.clone(),
+                        inner.store.clone(),
+                        inner.toolset.clone(),
+                        inner.swarm_depth,
+                    )
+                })
                 .unwrap_or_default(),
         )
     {
@@ -2232,5 +2284,133 @@ mod tests {
         )));
         assert_eq!(std::fs::read_to_string(&test_file).unwrap(), "// weakened");
         assert_eq!(std::fs::read_to_string(&workflow).unwrap(), "on: push");
+    }
+
+    /// Provider whose stream parks on a channel after the first delta so a
+    /// test can hold the session submit lock open for as long as it wants.
+    struct GatedProvider {
+        gate: Arc<AsyncMutex<mpsc::Receiver<()>>>,
+    }
+    #[async_trait]
+    impl ProviderAdapter for GatedProvider {
+        fn wire_protocol(&self) -> WireProtocol {
+            WireProtocol::OpenaiResponses
+        }
+        async fn stream(&self, _: ModelInvocationRequest) -> Result<DeltaStream, AthenaError> {
+            let gate = self.gate.clone();
+            let deltas = stream::once(async {
+                Ok::<_, AthenaError>(StreamDelta::TextDelta {
+                    delta: "working".into(),
+                })
+            })
+            .chain(stream::once(async move {
+                gate.lock().await.recv().await;
+                Ok(StreamDelta::TextDelta {
+                    delta: "done".into(),
+                })
+            }));
+            Ok(Box::pin(deltas))
+        }
+        async fn compact(
+            &self,
+            _: ModelInvocationRequest,
+        ) -> Result<CompactionResult, AthenaError> {
+            Err(AthenaError::Protocol("unexpected compact".into()))
+        }
+    }
+
+    async fn make_gated_session(root: &Path) -> (Arc<Session>, mpsc::Sender<()>) {
+        let (gate_tx, gate_rx) = mpsc::channel(1);
+        let provider = Arc::new(GatedProvider {
+            gate: Arc::new(AsyncMutex::new(gate_rx)),
+        });
+        let store = EventStore::open(root.join("events.sqlite")).unwrap();
+        let id = Uuid::new_v4().to_string();
+        store.create_session(&id, root, "test").await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queue = Arc::new(ApprovalQueue::new(id.clone(), tx));
+        let session = Session::new(
+            id,
+            root.to_path_buf(),
+            ModelTarget::gpt_6_1_sol_default(),
+            provider,
+            Arc::new(TestContext),
+            Arc::new(TestToolset {
+                tools: Vec::new(),
+                snapshots: AtomicUsize::new(0),
+            }),
+            Arc::new(TestHooks {
+                overwrite: None,
+                continue_first: false,
+                stops: AtomicUsize::new(0),
+            }),
+            Arc::new(TestCustomizations),
+            store,
+            queue,
+            rx,
+        );
+        (Arc::new(session), gate_tx)
+    }
+
+    /// `SessionStarted` is emitted inside the drive after `submit_lock` has
+    /// been acquired, so seeing it proves the lock is currently held.
+    async fn wait_for_session_start(events: &mut EventStream) {
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(3), events.next())
+                .await
+                .expect("stream stays live while the prompt is gated")
+                .expect("event is ok")
+                .expect("stream yields ok events");
+            if matches!(event, HarnessEvent::SessionStarted { .. }) {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_last_turn_is_rejected_while_a_prompt_turn_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, gate) = make_gated_session(dir.path()).await;
+        let mut events = session
+            .submit_prompt("first".into(), TaskPhase::Plan)
+            .await
+            .unwrap();
+        wait_for_session_start(&mut events).await;
+        let error = session
+            .undo_last_turn()
+            .await
+            .expect_err("undo must refuse while a prompt turn is active");
+        assert!(error.to_string().contains("cannot undo while a prompt turn is active"));
+        gate.send(()).await.unwrap();
+        while events.next().await.is_some() {}
+        let sha = session.undo_last_turn().await.unwrap();
+        assert!(sha.is_empty(), "no checkpoint was recorded for this turn");
+        assert!(session.inner.turns.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn switch_model_waits_until_the_active_prompt_turn_releases_the_submit_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, gate) = make_gated_session(dir.path()).await;
+        let mut events = session
+            .submit_prompt("switch target".into(), TaskPhase::Plan)
+            .await
+            .unwrap();
+        wait_for_session_start(&mut events).await;
+        let mut target = ModelTarget::gpt_6_1_sol_default();
+        target.model_id = "switched-model".into();
+        let mut switch_task = {
+            let session = session.clone();
+            let target = target.clone();
+            tokio::spawn(async move { session.switch_model(target).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(120), &mut switch_task)
+            .await
+            .expect_err("switch_model must stay pending while a prompt turn is active");
+        assert!(!switch_task.is_finished());
+        gate.send(()).await.unwrap();
+        while events.next().await.is_some() {}
+        switch_task.await.unwrap().unwrap();
+        assert_eq!(session.current_target().model_id, "switched-model");
     }
 }

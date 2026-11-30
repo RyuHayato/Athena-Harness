@@ -4,6 +4,7 @@ pub mod cascade;
 pub mod cli_bridge;
 pub mod discovery;
 pub mod health;
+pub mod json_repair;
 pub mod multimodal;
 pub mod openai_compat;
 pub mod openai_responses;

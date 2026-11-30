@@ -52,6 +52,8 @@ fn parse_target(entry: &str) -> Result<ModelTarget, AthenaError> {
         "openai" => WireProtocol::OpenaiResponses,
         _ => WireProtocol::OpenaiChatCompletions,
     };
+    // Captured before `normalized` is consumed by the provider-id match.
+    let glm_provider = matches!(normalized.as_str(), "zhipu" | "zai" | "glm");
     let provider_id = match normalized.as_str() {
         "claude" => "anthropic".to_owned(),
         "cli" => match model.to_ascii_lowercase().as_str() {
@@ -88,6 +90,14 @@ fn parse_target(entry: &str) -> Result<ModelTarget, AthenaError> {
         target.max_context_tokens = 1_050_000;
         target.max_output_tokens = 128_000;
         target.supports_model_context_api = true;
+    }
+    // Z.ai / Zhipu GLM models ride the native Chat Completions wire with the
+    // published 1M-token context window and 32K output ceiling, so
+    // `zai:glm-5.3-flash` and `zhipu:glm-5.3-flash` cascade entries work
+    // without hand-tuning capabilities.
+    if model.to_ascii_lowercase().starts_with("glm-") || glm_provider {
+        target.max_context_tokens = 1_000_000;
+        target.max_output_tokens = 32_768;
     }
     Ok(target)
 }
@@ -141,5 +151,27 @@ mod tests {
             parse_fallback_chain("cli:antigravity-sdk").unwrap()[0].provider_id,
             "agy-sdk"
         );
+    }
+
+    #[test]
+    fn glm_fallback_targets_use_the_native_zai_context_limits() {
+        for entry in [
+            "zai:glm-5.3-flash",
+            "zhipu:glm-5.3-flash",
+            "glm:glm-5.3-flash",
+            "custom:glm-4.6-air",
+        ] {
+            let chain = parse_fallback_chain(entry).unwrap();
+            assert_eq!(chain.len(), 1, "{entry}");
+            let target = &chain[0];
+            assert_eq!(target.wire_protocol, WireProtocol::OpenaiChatCompletions);
+            assert_eq!(target.max_context_tokens, 1_000_000, "{entry}");
+            assert_eq!(target.max_output_tokens, 32_768, "{entry}");
+        }
+        // A GLM model id selects the protocol and limits even under an
+        // unrelated provider alias; non-GLM entries keep their defaults.
+        let target = &parse_fallback_chain("custom:qwen3-32b").unwrap()[0];
+        assert_eq!(target.max_context_tokens, 128_000);
+        assert_eq!(target.max_output_tokens, 8_192);
     }
 }

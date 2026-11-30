@@ -340,6 +340,12 @@ pub fn pressure_with_input_override(
 /// complete `session budget exceeded: ...` message when either cap is
 /// exceeded, or `None` while the session remains within budget. Non-finite
 /// or negative cost caps are treated as unconfigured.
+///
+/// The guard fails closed on corrupted spend: a NaN or infinite cumulative
+/// cost counts as exceeded whenever a cap is configured (a NaN comparison can
+/// never trip the cap on its own, which would silently disable the guard), and
+/// a negative — nonsensical — figure clamps to zero instead of offsetting real
+/// spend.
 pub fn budget_violation(
     policy: &BudgetPolicy,
     session_tokens: u64,
@@ -349,10 +355,15 @@ pub fn budget_violation(
     let max_cost = policy
         .max_session_cost_usd
         .filter(|limit| limit.is_finite() && *limit >= 0.0);
-    if max_cost.is_some_and(|limit| session_cost_usd > limit) {
+    let session_cost = if session_cost_usd.is_finite() {
+        session_cost_usd.max(0.0)
+    } else {
+        f64::INFINITY
+    };
+    if max_cost.is_some_and(|limit| session_cost > limit) {
         parts.push(format!(
             "cumulative cost ${:.6} exceeds cap ${:.6}",
-            session_cost_usd,
+            session_cost,
             max_cost.expect("cost cap checked above")
         ));
     }
@@ -367,5 +378,46 @@ pub fn budget_violation(
         None
     } else {
         Some(format!("session budget exceeded: {}", parts.join("; ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_guard_fails_closed_on_corrupted_spend() {
+        let policy = BudgetPolicy {
+            max_session_cost_usd: Some(5.0),
+            ..BudgetPolicy::default()
+        };
+        assert!(
+            budget_violation(&policy, 0, f64::NAN).is_some(),
+            "NaN spend must fail closed instead of silently disabling the cap"
+        );
+        assert!(budget_violation(&policy, 0, f64::INFINITY).is_some());
+        // Negative spend is nonsense, not credit: it clamps to zero.
+        assert!(budget_violation(&policy, 0, -10.0).is_none());
+        assert!(budget_violation(&policy, 0, 4.0).is_none());
+        assert!(budget_violation(&policy, 0, 6.0).is_some());
+        // Without a configured cap nothing can be violated.
+        assert!(budget_violation(&BudgetPolicy::default(), 0, f64::NAN).is_none());
+        assert!(budget_violation(&BudgetPolicy::default(), 0, 100.0).is_none());
+        // Token caps keep working independently of the cost figure; a NaN
+        // figure alone (no cost cap configured) cannot violate anything.
+        let tokens = BudgetPolicy {
+            max_session_tokens: Some(100),
+            ..BudgetPolicy::default()
+        };
+        assert!(budget_violation(&tokens, 101, 0.0).is_some());
+        assert!(budget_violation(&tokens, 99, f64::NAN).is_none());
+        // NaN trips a cost cap even while tokens remain well under theirs.
+        let capped = BudgetPolicy {
+            max_session_tokens: Some(100),
+            max_session_cost_usd: Some(5.0),
+            ..BudgetPolicy::default()
+        };
+        assert!(budget_violation(&capped, 50, f64::NAN).is_some());
+        assert!(budget_violation(&capped, 50, 4.0).is_none());
     }
 }

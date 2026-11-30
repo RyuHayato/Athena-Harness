@@ -2,6 +2,7 @@
 
 pub mod assembler;
 pub mod budget;
+pub mod compressor;
 pub mod context_tools;
 pub mod gearbox;
 pub mod pruner;
@@ -16,6 +17,10 @@ use athena_contract::{
 
 pub use assembler::{prefix_fingerprint, CacheTtlPolicy};
 pub use budget::{BudgetEstimate, BudgetPolicy, TurnBudget};
+pub use compressor::{
+    compress_verbose_observations, CompressionStats, COMPRESS_MIN_RUN_LINES,
+    COMPRESS_PRESSURE_THRESHOLD, COMPRESS_RECENT_PROTECTED_TURNS,
+};
 pub use context_tools::{CacheTelemetry, ContextStore, SessionContextSnapshot, UsageTelemetry};
 pub use pruner::{
     prune_stale_tool_outputs, PruneStats, PRUNE_MIN_PAYLOAD_CHARS, PRUNE_PRESSURE_THRESHOLD,
@@ -203,10 +208,17 @@ impl ContextEngine for AthenaContextEngine {
             self.cache_ttl_policy.turn_breakpoint_ttl,
         );
         let mut request = request;
-        // Before any full-history compaction, deterministically drop
-        // superseded heavy tool outputs from the projection. The store keeps
-        // the originals; only this request sees the compact markers.
+        // Before any full-history compaction, deterministically shrink the
+        // projection: verbose older observations compress first (0.45), then
+        // superseded heavy tool outputs drop to compact markers (0.65). The
+        // store keeps the originals; only this request sees the summaries.
         let pressure = budget::estimate_budget(&request, self.budget_policy).token_pressure;
+        if pressure >= compressor::COMPRESS_PRESSURE_THRESHOLD {
+            compressor::compress_verbose_observations(
+                &mut request.turns,
+                compressor::COMPRESS_RECENT_PROTECTED_TURNS,
+            );
+        }
         if pressure >= pruner::PRUNE_PRESSURE_THRESHOLD {
             pruner::prune_stale_tool_outputs(&mut request.turns);
         }

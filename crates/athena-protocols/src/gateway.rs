@@ -147,14 +147,14 @@ impl GatewayServer {
             ("GET", "/dashboard") => write_raw(&mut write, 200, "text/html; charset=utf-8", DASHBOARD_HTML.as_bytes()).await?,
             ("POST", "/v1/bench") => self.run_bench(body, &mut write).await?,
             ("POST", route) if route.starts_with("/v1/sessions/") && route.ends_with("/prompt") => {
-                let id = &route["/v1/sessions/".len()..route.len() - "/prompt".len()];
+                let id = percent_decode(&route["/v1/sessions/".len()..route.len() - "/prompt".len()]);
                 if id.is_empty() || id.contains('/') { write_response(&mut write, 404, json!({"error":"session not found"})).await?; }
-                else { self.prompt(id, body, &mut write).await?; }
+                else { self.prompt(&id, body, &mut write).await?; }
             }
             ("POST", route) if route.starts_with("/v1/sessions/") && route.contains("/approvals/") => {
                 let suffix = &route["/v1/sessions/".len()..];
                 if let Some((session_id, request_id)) = suffix.split_once("/approvals/") {
-                    self.resolve_approval(session_id, request_id, body, &mut write).await?;
+                    self.resolve_approval(&percent_decode(session_id), &percent_decode(request_id), body, &mut write).await?;
                 } else { write_response(&mut write, 404, json!({"error":"route not found"})).await?; }
             }
             _ => write_response(&mut write, 404, json!({"error":"route not found"})).await?,
@@ -419,6 +419,62 @@ fn authorized(header: Option<&str>, expected: &str) -> bool {
     let expected = Sha256::digest(expected.as_bytes()); let supplied = Sha256::digest(supplied.as_bytes());
     let difference = expected.iter().zip(supplied.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b));
     difference == 0 && header.is_some_and(|value| value.starts_with("Bearer "))
+}
+
+/// Decode `%XX` escapes in a URL path segment (the dashboard routes ids through
+/// `encodeURIComponent`). Invalid or truncated escapes are preserved verbatim
+/// so ids containing a literal `%` still round-trip unchanged.
+fn percent_decode(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 3 <= bytes.len()
+            && bytes[index + 1..index + 3].iter().all(u8::is_ascii_hexdigit)
+        {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_decodes_escapes_and_preserves_invalid_sequences() {
+        assert_eq!(percent_decode("sess%2F1"), "sess/1");
+        assert_eq!(percent_decode("req%20id"), "req id");
+        assert_eq!(percent_decode("plain-id"), "plain-id");
+        assert_eq!(percent_decode("a%2B"), "a+");
+        assert_eq!(percent_decode("a%2Bb"), "a+b");
+        // Truncated and non-hex escapes stay verbatim so literal `%` ids survive.
+        assert_eq!(percent_decode("trail%2"), "trail%2");
+        assert_eq!(percent_decode("bad%zz"), "bad%zz");
+        assert_eq!(percent_decode("%"), "%");
+        // Multi-byte UTF-8 ids decode from their percent-encoded bytes.
+        assert_eq!(percent_decode("%E6%97%A5%E6%9C%AC"), "日本");
+    }
+
+    #[test]
+    fn percent_decode_does_not_split_route_markers_on_encoded_slashes() {
+        // Encoded separators inside an id must not become new route boundaries:
+        // the route split happens on the raw path, decoding happens afterwards.
+        let route = "/v1/sessions/a%2Fb/approvals/r%2Fc";
+        let suffix = &route["/v1/sessions/".len()..];
+        let (session_id, request_id) = suffix.split_once("/approvals/").unwrap();
+        assert_eq!(percent_decode(session_id), "a/b");
+        assert_eq!(percent_decode(request_id), "r/c");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

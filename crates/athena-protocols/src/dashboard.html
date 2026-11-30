@@ -1,107 +1,341 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="obsidian">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Athena Harness · Live Control Center</title>
+<title>Athena Harness · Protocol Gateway Control Center</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
-  :root { --bg:#0b0e14; --panel:#11151f; --edge:#1e2534; --text:#d7dce6; --dim:#8a93a6;
-          --accent:#5eead4; --accent2:#818cf8; --warn:#fbbf24; --err:#f87171; --ok:#34d399; }
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; }
-  header { padding:14px 20px; border-bottom:1px solid var(--edge); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
-  header h1 { font-size:16px; margin:0; letter-spacing:.4px; }
-  header .tagline { color:var(--dim); font-size:12px; }
-  .pill { font-size:11px; border:1px solid var(--edge); border-radius:99px; padding:2px 10px; color:var(--dim); }
-  main { display:grid; grid-template-columns:340px 1fr; gap:14px; padding:14px 20px; max-width:1440px; margin:0 auto; }
-  @media (max-width:920px){ main { grid-template-columns:1fr; } }
-  section { background:var(--panel); border:1px solid var(--edge); border-radius:10px; padding:12px 14px; margin-bottom:14px; }
-  h2 { font-size:12px; text-transform:uppercase; letter-spacing:1.2px; color:var(--accent); margin:0 0 10px; }
-  label { display:block; color:var(--dim); font-size:12px; margin:8px 0 3px; }
-  input, textarea { width:100%; background:#0d1117; color:var(--text); border:1px solid var(--edge); border-radius:6px; padding:7px 9px; font:inherit; }
-  textarea { min-height:72px; resize:vertical; }
-  button { background:var(--accent2); color:#fff; border:0; border-radius:6px; padding:8px 14px; font:inherit; cursor:pointer; margin-top:8px; }
-  button:disabled { opacity:.5; cursor:default; }
-  button.secondary { background:#243044; }
-  button.allow { background:var(--ok); color:#06281e; }
-  button.prefix { background:var(--warn); color:#221a02; }
-  button.deny { background:var(--err); color:#2d0a0a; }
-  .row { display:flex; gap:8px; } .row > * { flex:1; }
-  .stat { display:inline-block; margin-right:16px; color:var(--dim); font-size:12px; }
-  .stat b { color:var(--text); font-size:13px; font-weight:600; }
-  #stream { min-height:280px; max-height:62vh; overflow:auto; white-space:pre-wrap; word-break:break-word;
-            font:12.5px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; background:#0d1117;
-            border:1px solid var(--edge); border-radius:8px; padding:10px; }
-  .seg-think { color:var(--dim); } .seg-tool { color:var(--warn); }
-  .seg-notice { color:var(--accent); } .seg-err { color:var(--err); } .seg-user { color:var(--accent2); }
-  .approval { border:1px solid var(--warn); border-radius:8px; padding:10px 12px; margin-top:10px; }
-  .approval .cmd { font:12px ui-monospace,Consolas,monospace; color:var(--dim); margin:4px 0 2px; }
-  .approval .btns { display:flex; gap:8px; margin-top:6px; }
-  table { width:100%; border-collapse:collapse; font-size:12.5px; margin-top:8px; }
-  th, td { border-bottom:1px solid var(--edge); padding:6px 8px; text-align:right; }
-  th:first-child, td:first-child { text-align:left; }
-  th { color:var(--dim); font-weight:500; }
-  .status { color:var(--dim); font-size:12px; margin-top:6px; min-height:16px; }
-  .ok { color:var(--ok); } .bad { color:var(--err); }
+  /* Engraved Mythic Atelier tokens. Two warm grounds, one accent, no pure
+     white or black anywhere; derived tones are rgba washes of the ink. */
+  :root,
+  [data-theme="parchment"] {
+    --paper: #f2efe6;
+    --paper-elevated: #ebe6d8;
+    --ink: #16140f;
+    --ink-muted: #5c5649;
+    --rule: rgba(22, 20, 15, 0.16);
+    --rule-strong: rgba(22, 20, 15, 0.34);
+    --accent: #b0501f;
+    --accent-wash: rgba(176, 80, 31, 0.09);
+    --ok: #5e7a4f;
+    --err: #8f3b33;
+    --grain-opacity: 0.03;
+  }
+  [data-theme="obsidian"] {
+    --paper: #16140f;
+    --paper-elevated: #1e1b15;
+    --ink: #e8e2d5;
+    --ink-muted: #9a9180;
+    --rule: rgba(232, 226, 213, 0.16);
+    --rule-strong: rgba(232, 226, 213, 0.34);
+    --accent: #c86d3b;
+    --accent-wash: rgba(200, 109, 59, 0.11);
+    --ok: #7d9c68;
+    --err: #b45a50;
+    --grain-opacity: 0.03;
+  }
+  * { box-sizing: border-box; border-radius: 0; }
+  html, body { margin: 0; }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font: 17px/1.55 "EB Garamond", "Cormorant Garamond", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  }
+  ::selection { background: var(--accent-wash); }
+
+  /* Paper grain: inline feTurbulence noise, barely-there. */
+  .grain { position: fixed; inset: 0; z-index: 70; pointer-events: none; opacity: var(--grain-opacity); }
+  .grain svg { width: 100%; height: 100%; display: block; }
+
+  /* The printed-plate frame around the whole viewport. */
+  .viewport-frame { position: fixed; inset: 12px; border: 3px double var(--rule-strong); pointer-events: none; z-index: 60; }
+
+  .plate { max-width: 1240px; margin: 0 auto; padding: 0 56px 88px; }
+  @media (max-width: 900px) { .plate { padding: 0 20px 64px; } }
+
+  /* Ruled masthead band: cells divided by vertical hairlines. */
+  .masthead {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: stretch;
+    min-height: 84px;
+    border-bottom: 1px solid var(--rule);
+    margin-bottom: 0;
+  }
+  .masthead > * { display: flex; align-items: center; padding: 0 22px; border-left: 1px solid var(--rule); }
+  .masthead > :first-child { border-left: 0; padding-left: 0; }
+  .wordmark { font: 500 24px/1 var(--font-display, "EB Garamond", "Iowan Old Style", Palatino, Georgia, serif); color: var(--ink); text-decoration: none; letter-spacing: 0.02em; }
+  .wordmark em { font-style: italic; color: var(--accent); }
+  .masthead nav { gap: 22px; }
+  .masthead nav a, .theme-toggle {
+    font: 500 12px/1 "IBM Plex Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    letter-spacing: 0.14em;
+    color: var(--ink-muted);
+    text-decoration: none;
+    background: none;
+    border: 0;
+    padding: 10px 2px;
+    cursor: pointer;
+    transition: color 180ms ease;
+  }
+  .masthead nav a:hover { color: var(--ink); }
+  .theme-toggle { border: 1px solid var(--rule); padding: 10px 14px; }
+  .theme-toggle:hover { color: var(--ink); }
+  :root { --font-display: "EB Garamond", "Cormorant Garamond", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; }
+
+  .eyebrow {
+    font: 400 11px/1.6 "IBM Plex Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    text-transform: uppercase;
+    letter-spacing: 0.18em;
+    color: var(--ink-muted);
+    margin: 0;
+  }
+
+  /* Hero: the copperplate astrolabe engraving fades into the paper behind
+     the typography. */
+  .hero { position: relative; padding: 44px 0 34px; border-bottom: 1px solid var(--rule); }
+  .hero h1 { font: 400 44px/1.08 var(--font-display); margin: 12px 0 10px; letter-spacing: 0; }
+  .hero p.epigraph { font: italic 400 21px/1.5 var(--font-display); color: var(--ink-muted); max-width: 34em; margin: 0; }
+  .hero-figure {
+    position: absolute; right: -10px; top: -30px; width: 340px; height: 340px;
+    color: var(--ink); opacity: 0.55; pointer-events: none;
+    -webkit-mask-image: radial-gradient(closest-side, black 42%, transparent 84%);
+    mask-image: radial-gradient(closest-side, black 42%, transparent 84%);
+  }
+  @media (max-width: 900px) { .hero-figure { display: none; } }
+
+  /* Asymmetric console sheet: instruments column and stream plate. */
+  main.sheet { display: grid; grid-template-columns: 380px 1fr; gap: 0; }
+  @media (max-width: 900px) { main.sheet { grid-template-columns: 1fr; } }
+  .instruments { border-right: 1px solid var(--rule); padding: 26px 26px 26px 0; }
+  @media (max-width: 900px) { .instruments { border-right: 0; padding-right: 0; } }
+  .console { padding: 26px 0 26px 30px; }
+  @media (max-width: 900px) { .console { padding-left: 0; } }
+
+  section { margin: 0 0 30px; }
+  section > h2 { font: 400 26px/1.2 var(--font-display); margin: 0 0 4px; }
+  section > .eyebrow { margin-bottom: 14px; }
+
+  label {
+    display: block;
+    font: 400 11px/1.6 "IBM Plex Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    text-transform: uppercase; letter-spacing: 0.14em;
+    color: var(--ink-muted); margin: 14px 0 5px;
+  }
+  input, textarea {
+    width: 100%; background: var(--paper-elevated); color: var(--ink);
+    border: 1px solid var(--rule); padding: 9px 11px;
+    font: 14px/1.5 "IBM Plex Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  textarea { min-height: 76px; resize: vertical; }
+  input:focus, textarea:focus { outline: none; border-color: var(--rule-strong); }
+  button {
+    font: 500 12px/1 "IBM Plex Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    text-transform: uppercase; letter-spacing: 0.14em;
+    color: var(--ink); background: none; border: 1px solid var(--rule);
+    padding: 10px 16px; cursor: pointer; margin-top: 12px;
+    transition: opacity 180ms ease, color 180ms ease;
+  }
+  button:hover { opacity: 0.82; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button.primary { border-color: var(--accent); color: var(--accent); background: var(--accent-wash); }
+  button.quiet { color: var(--ink-muted); }
+  .row { display: flex; gap: 10px; } .row > * { flex: 1; }
+
+  .status { font: 400 12px/1.6 "IBM Plex Mono", SFMono-Regular, Menlo, Consolas, monospace; color: var(--ink-muted); margin-top: 8px; min-height: 16px; }
+  .ok { color: var(--ok); } .bad { color: var(--err); }
+  .livedot { display: inline-block; width: 7px; height: 7px; background: var(--accent); margin-right: 7px; transform: translateY(-1px); }
+
+  /* Approval plates: ruled cards, square, hairline separated. */
+  .approval { border: 1px solid var(--rule); border-left: 2px solid var(--accent); padding: 12px 14px; margin-top: 12px; background: var(--paper-elevated); }
+  .approval .summary { font: 400 17px/1.4 var(--font-display); }
+  .approval .cmd { font: 12px/1.5 "IBM Plex Mono", SFMono-Regular, Consolas, monospace; color: var(--ink-muted); margin: 5px 0 2px; word-break: break-all; }
+  .approval .btns { display: flex; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+  .approval button { margin-top: 0; padding: 8px 12px; }
+
+  /* The terminal stream plate: the second 3px double frame. */
+  .stream-frame { border: 3px double var(--rule-strong); padding: 1px; margin-top: 14px; }
+  #stream {
+    min-height: 320px; max-height: 62vh; overflow: auto;
+    background: var(--paper-elevated); padding: 14px 16px;
+    white-space: pre-wrap; word-break: break-word;
+    font: 12.5px/1.6 "IBM Plex Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  #stream .line { display: block; }
+  .seg-think { color: var(--ink-muted); font-style: italic; }
+  .seg-user { color: var(--ink); }
+  .seg-notice { color: var(--ink-muted); }
+  .seg-err { color: var(--err); }
+  .seg-dim { color: var(--ink-muted); }
+
+  /* Mutable tool cards: collapsible engraved entries. */
+  .tool-card { border: 1px solid var(--rule); margin: 10px 0; background: var(--paper); }
+  .tool-head {
+    display: block; width: 100%; text-align: left; border: 0; background: none;
+    font: 500 12px/1.6 "IBM Plex Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: 0.06em; color: var(--ink-muted); padding: 8px 12px; margin: 0; cursor: pointer;
+  }
+  .tool-head:hover { color: var(--ink); opacity: 1; }
+  .tool-head .mark-ok { color: var(--ok); } .tool-head .mark-run { color: var(--accent); } .tool-head .mark-err { color: var(--err); }
+  .tool-body { padding: 4px 12px 10px; color: var(--ink); }
+  .tool-card.collapsed .tool-body { display: none; }
+  .diff-add { color: var(--ok); }
+  .diff-del { color: var(--err); }
+  .diff-hunk { color: var(--accent); }
+
+  /* Telemetry: a ruled stat band, cells divided by hairlines. */
+  .statband { display: grid; grid-template-columns: repeat(5, 1fr); border: 1px solid var(--rule); margin-top: 12px; }
+  @media (max-width: 720px) { .statband { grid-template-columns: repeat(2, 1fr); } }
+  .statband .cell { padding: 14px 16px; border-left: 1px solid var(--rule); }
+  .statband .cell:first-child { border-left: 0; }
+  .statband .k { font: 400 11px/1.6 "IBM Plex Mono", SFMono-Regular, Menlo, Consolas, monospace; text-transform: uppercase; letter-spacing: 0.14em; color: var(--ink-muted); }
+  .statband .v { font: 500 20px/1.3 var(--font-display); font-variant-numeric: tabular-nums; margin-top: 4px; }
+
+  /* Benchmark table: hairline rules, tabular mono figures. */
+  table { width: 100%; border-collapse: collapse; font: 12.5px/1.6 "IBM Plex Mono", SFMono-Regular, Menlo, Consolas, monospace; margin-top: 14px; }
+  th, td { border-bottom: 1px solid var(--rule); padding: 8px 10px; text-align: right; font-variant-numeric: tabular-nums; }
+  th:first-child, td:first-child { text-align: left; }
+  th { font: 400 11px/1.6 "IBM Plex Mono", SFMono-Regular, Menlo, Consolas, monospace; text-transform: uppercase; letter-spacing: 0.14em; color: var(--ink-muted); }
+  .bench-summary { font: 400 13px/1.6 "IBM Plex Mono", SFMono-Regular, Menlo, Consolas, monospace; color: var(--ink-muted); margin-top: 10px; }
+
+  footer.colophon { border-top: 1px solid var(--rule); margin-top: 26px; padding-top: 16px; }
 </style>
 </head>
 <body>
-<header>
-  <h1>⚡ Athena Harness</h1>
-  <span class="tagline">Live Control Center</span>
-  <span class="pill">POST /v1/sessions · SSE /prompt · /v1/bench · /a2a</span>
-</header>
-<main>
-  <div>
-    <section>
-      <h2>Connection</h2>
-      <label for="token">Bearer token (ATHENA_GATEWAY_TOKEN)</label>
-      <input id="token" type="password" placeholder="empty when gateway runs unauthenticated">
-      <div class="status" id="conn-status">Token is stored in localStorage only.</div>
-    </section>
-    <section>
-      <h2>Session</h2>
-      <label for="cwd">Working directory</label>
-      <input id="cwd" value=".">
-      <button id="launch" class="secondary" onclick="launchSession()">Launch Session</button>
-      <div class="status">Session: <b id="session-id">none</b></div>
-    </section>
-    <section>
-      <h2>Pending Approvals</h2>
-      <div id="approvals"><div class="status">No pending approvals.</div></div>
-    </section>
-    <section>
-      <h2>Benchmark Suite</h2>
-      <label for="suite">Suite JSON — [EvalTaskSpec…] or {"tasks":[…],"k":1}</label>
-      <textarea id="suite" placeholder='[{"id":"t1","prompt":"write tests for main.rs","timeout_secs":300}]'></textarea>
-      <div class="row">
-        <div><label for="k">k</label><input id="k" type="number" value="1" min="1" max="64"></div>
-        <div><label for="conc">Max concurrency</label><input id="conc" type="number" value="4" min="1" max="64"></div>
-      </div>
-      <button id="bench-run" class="secondary" onclick="runBench()">Run Suite</button>
-      <div id="bench-out" class="status"></div>
-    </section>
+<div class="grain" aria-hidden="true">
+  <svg xmlns="http://www.w3.org/2000/svg">
+    <filter id="paper-grain">
+      <feTurbulence type="fractalNoise" baseFrequency="0.82" numOctaves="2" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <rect width="100%" height="100%" filter="url(#paper-grain)"/>
+  </svg>
+</div>
+<div class="viewport-frame" aria-hidden="true"></div>
+
+<div class="plate">
+  <header class="masthead">
+    <a class="wordmark" href="#console">Athena <em>Harness</em></a>
+    <nav aria-label="Sections">
+      <a href="#console">CONSOLE</a>
+      <a href="#approvals">APPROVALS</a>
+      <a href="#benchmarks">BENCHMARKS</a>
+      <a href="#telemetry">TELEMETRY</a>
+    </nav>
+    <button id="theme-toggle" class="theme-toggle" type="button" aria-pressed="false">PARCHMENT</button>
+  </header>
+
+  <div class="hero" id="top">
+    <svg class="hero-figure" viewBox="0 0 400 400" aria-hidden="true">
+      <defs>
+        <pattern id="hatch-a" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1="0" y1="0" x2="0" y2="7" stroke="currentColor" stroke-width="0.7"/>
+        </pattern>
+        <pattern id="hatch-b" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(-38)">
+          <line x1="0" y1="0" x2="0" y2="9" stroke="currentColor" stroke-width="0.55"/>
+        </pattern>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1">
+        <circle cx="200" cy="200" r="176"/>
+        <circle cx="200" cy="200" r="168" stroke-dasharray="1.6 9" stroke-width="2.6"/>
+        <circle cx="200" cy="200" r="150"/>
+        <circle cx="200" cy="200" r="118" stroke-dasharray="1.2 7" stroke-width="2"/>
+        <ellipse cx="200" cy="200" rx="176" ry="62"/>
+        <ellipse cx="200" cy="200" rx="62" ry="176"/>
+        <ellipse cx="200" cy="200" rx="128" ry="118"/>
+        <line x1="24" y1="200" x2="376" y2="200"/>
+        <line x1="200" y1="24" x2="200" y2="376"/>
+        <circle cx="200" cy="200" r="97"/>
+        <circle cx="200" cy="200" r="90" fill="url(#hatch-a)"/>
+        <circle cx="200" cy="200" r="90" fill="url(#hatch-b)"/>
+        <circle cx="200" cy="200" r="34"/>
+        <circle cx="200" cy="200" r="28" stroke-dasharray="1.4 5" stroke-width="1.8"/>
+        <line x1="200" y1="166" x2="200" y2="234"/>
+        <line x1="166" y1="200" x2="234" y2="200"/>
+      </g>
+    </svg>
+    <p class="eyebrow">ATHENA HARNESS • PROTOCOL GATEWAY</p>
+    <h1>Live Control Center</h1>
+    <p class="epigraph">Sessions, approvals, benchmarks, and telemetry for a ten-crate agent harness, served from one printed plate.</p>
   </div>
-  <div>
-    <section>
-      <h2>Live Stream</h2>
-      <label for="prompt">Prompt</label>
-      <textarea id="prompt" placeholder="Ask Athena to implement, fix, or verify something…"></textarea>
-      <div class="row">
-        <button onclick="sendPrompt()">Send Prompt</button>
-        <button class="secondary" onclick="clearStream()">Clear</button>
-      </div>
-      <div style="margin-top:10px;">
-        <span class="stat">In <b id="in-tok">0</b></span>
-        <span class="stat">Out <b id="out-tok">0</b></span>
-        <span class="stat">Cache hit <b id="cache-pct">0.0%</b></span>
-        <span class="stat">Cost <b id="cost">$0.00000</b></span>
-        <span class="stat">Saved <b id="saved">$0.00000</b></span>
-      </div>
-      <div id="stream"></div>
-    </section>
-  </div>
-</main>
+
+  <main class="sheet">
+    <div class="instruments">
+      <section id="connection">
+        <h2>Connection</h2>
+        <p class="eyebrow">BEARER CREDENTIAL</p>
+        <label for="token">Bearer token (ATHENA_GATEWAY_TOKEN)</label>
+        <input id="token" type="password" autocomplete="off" placeholder="empty when the gateway runs unauthenticated">
+        <div class="status" id="conn-status">Stored in localStorage only.</div>
+      </section>
+
+      <section id="approvals">
+        <h2>Pending Approvals</h2>
+        <p class="eyebrow">ONE-CLICK RESOLUTION</p>
+        <div id="approvals-host"><div class="status">No pending approvals.</div></div>
+      </section>
+
+      <section id="session">
+        <h2>Session</h2>
+        <p class="eyebrow">WORKSPACE LAUNCH</p>
+        <label for="cwd">Working directory</label>
+        <input id="cwd" value=".">
+        <button id="launch" type="button" onclick="launchSession()">Launch Session</button>
+        <div class="status" id="session-status">Session: <span id="session-id">none</span></div>
+      </section>
+
+      <section id="benchmarks">
+        <h2>Benchmark Suite</h2>
+        <p class="eyebrow">PASS AT K RUNNER</p>
+        <label for="suite">Suite JSON, array of tasks or {"tasks":[…]}</label>
+        <textarea id="suite" placeholder='[{"id":"t1","prompt":"write tests for main.rs","timeout_secs":300}]'></textarea>
+        <div class="row">
+          <div><label for="k">k</label><input id="k" type="number" value="1" min="1" max="64"></div>
+          <div><label for="conc">Concurrency</label><input id="conc" type="number" value="4" min="1" max="64"></div>
+        </div>
+        <button id="bench-run" type="button" onclick="runBench()">Run Suite</button>
+        <div id="bench-out" class="status"></div>
+        <div id="bench-table"></div>
+      </section>
+    </div>
+
+    <div class="console" id="console">
+      <section>
+        <h2>Console</h2>
+        <p class="eyebrow">PROMPT • SERVER-SENT EVENTS</p>
+        <label for="prompt">Prompt</label>
+        <textarea id="prompt" placeholder="Ask Athena to implement, fix, or verify something."></textarea>
+        <div class="row">
+          <button class="primary" type="button" onclick="sendPrompt()">Send Prompt</button>
+          <button class="quiet" type="button" onclick="clearStream()">Clear</button>
+        </div>
+        <div class="stream-frame">
+          <div id="stream"></div>
+        </div>
+      </section>
+
+      <section id="telemetry">
+        <h2>Telemetry</h2>
+        <p class="eyebrow">SESSION USAGE</p>
+        <div class="statband">
+          <div class="cell"><div class="k">Input</div><div class="v" id="in-tok">0</div></div>
+          <div class="cell"><div class="k">Output</div><div class="v" id="out-tok">0</div></div>
+          <div class="cell"><div class="k">Cache hit</div><div class="v" id="cache-pct">0.0%</div></div>
+          <div class="cell"><div class="k">Cost</div><div class="v" id="cost">$0.00000</div></div>
+          <div class="cell"><div class="k">Saved</div><div class="v" id="saved">$0.00000</div></div>
+        </div>
+      </section>
+
+      <footer class="colophon">
+        <p class="eyebrow">POST /V1/SESSIONS • SSE /PROMPT • POST /V1/BENCH • POST /A2A</p>
+      </footer>
+    </div>
+  </main>
+</div>
+
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -109,9 +343,23 @@ const tokenInput = $("token");
 tokenInput.value = localStorage.getItem("athena-gateway-token") || "";
 tokenInput.addEventListener("input", () => localStorage.setItem("athena-gateway-token", tokenInput.value));
 
+// Dual-plate theme: parchment paper or obsidian vellum, remembered locally.
+const themeButton = $("theme-toggle");
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  themeButton.textContent = theme === "obsidian" ? "PARCHMENT" : "OBSIDIAN";
+  themeButton.setAttribute("aria-pressed", String(theme === "obsidian"));
+  localStorage.setItem("athena-theme", theme);
+}
+themeButton.addEventListener("click", () => {
+  applyTheme(document.documentElement.dataset.theme === "obsidian" ? "parchment" : "obsidian");
+});
+applyTheme(localStorage.getItem("athena-theme") || "obsidian");
+
 let sessionId = null;
 const usage = { in: 0, out: 0, cached: 0, cost: 0, saved: 0 };
-const pending = new Map(); // approval id -> {sessionId, prefixRule}
+const pending = new Map(); // approval id -> {sessionId, prefixRule, summary, commandOrPath}
+let activeToolCard = null; // the card currently receiving tool output
 
 function headers() {
   const h = { "content-type": "application/json" };
@@ -124,15 +372,50 @@ async function api(path, options) {
   if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
   return body;
 }
-function setStatus(el, text, ok) { el.textContent = text; el.className = "status " + (ok === true ? "ok" : ok === false ? "bad" : ""); }
-function segment(text, cls) {
+function setStatus(el, text, ok) { el.textContent = text; el.classList.toggle("ok", ok === true); el.classList.toggle("bad", ok === false); }
+
+function line(text, cls) {
   const div = document.createElement("div");
-  if (cls) div.className = cls;
+  div.className = "line" + (cls ? " " + cls : "");
   div.textContent = text;
-  const stream = $("stream");
-  stream.appendChild(div);
-  stream.scrollTop = stream.scrollHeight;
+  $("stream").appendChild(div);
+  $("stream").scrollTop = $("stream").scrollHeight;
+  return div;
 }
+
+function appendDiff(parent, text) {
+  for (const entry of text.split("\n")) {
+    const div = document.createElement("div");
+    if (entry.startsWith("+")) div.className = "diff-add";
+    else if (entry.startsWith("-")) div.className = "diff-del";
+    else if (entry.startsWith("@@")) div.className = "diff-hunk";
+    div.textContent = entry;
+    parent.appendChild(div);
+  }
+  $("stream").scrollTop = $("stream").scrollHeight;
+}
+
+function toolCard(name, mark, meta) {
+  const card = document.createElement("div");
+  card.className = "tool-card";
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "tool-head";
+  const glyph = document.createElement("span");
+  glyph.className = mark === "✓" ? "mark-ok" : mark === "✗" ? "mark-err" : "mark-run";
+  glyph.textContent = mark + " " + name;
+  head.appendChild(glyph);
+  head.appendChild(document.createTextNode("  ·  " + meta));
+  const body = document.createElement("div");
+  body.className = "tool-body";
+  head.addEventListener("click", () => card.classList.toggle("collapsed"));
+  card.appendChild(head);
+  card.appendChild(body);
+  $("stream").appendChild(card);
+  $("stream").scrollTop = $("stream").scrollHeight;
+  return { card, head, body, glyph };
+}
+
 function renderUsage() {
   $("in-tok").textContent = usage.in;
   $("out-tok").textContent = usage.out;
@@ -140,7 +423,7 @@ function renderUsage() {
   $("cost").textContent = "$" + usage.cost.toFixed(5);
   $("saved").textContent = "$" + usage.saved.toFixed(5);
 }
-function clearStream() { $("stream").textContent = ""; }
+function clearStream() { $("stream").textContent = ""; activeToolCard = null; }
 
 async function launchSession() {
   try {
@@ -152,25 +435,25 @@ async function launchSession() {
 }
 
 function renderApprovals() {
-  const host = $("approvals");
+  const host = $("approvals-host");
   host.textContent = "";
   if (pending.size === 0) { host.innerHTML = '<div class="status">No pending approvals.</div>'; return; }
   for (const [id, item] of pending) {
     const card = document.createElement("div");
     card.className = "approval";
     card.dataset.approval = id;
-    const title = document.createElement("div"); title.textContent = item.summary || id;
+    const title = document.createElement("div"); title.className = "summary"; title.textContent = item.summary || id;
     const cmd = document.createElement("div"); cmd.className = "cmd"; cmd.textContent = item.commandOrPath || "";
     const btns = document.createElement("div"); btns.className = "btns";
-    const once = document.createElement("button"); once.className = "allow"; once.textContent = "Allow Once";
+    const once = document.createElement("button"); once.type = "button"; once.textContent = "Allow Once";
     once.onclick = () => resolveApproval(id, { action: "allow_once" });
     btns.appendChild(once);
     if (item.prefixRule) {
-      const pre = document.createElement("button"); pre.className = "prefix"; pre.textContent = "Allow Prefix";
+      const pre = document.createElement("button"); pre.type = "button"; pre.textContent = "Allow Prefix";
       pre.onclick = () => resolveApproval(id, { action: "allow_prefix", prefix: item.prefixRule });
       btns.appendChild(pre);
     }
-    const deny = document.createElement("button"); deny.className = "deny"; deny.textContent = "Deny";
+    const deny = document.createElement("button"); deny.type = "button"; deny.className = "quiet"; deny.textContent = "Deny";
     deny.onclick = () => resolveApproval(id, { action: "deny", feedback: null });
     btns.appendChild(deny);
     card.appendChild(title); card.appendChild(cmd); card.appendChild(btns);
@@ -185,27 +468,44 @@ async function resolveApproval(id, decision) {
       { method: "POST", body: JSON.stringify({ decision }) });
     pending.delete(id);
     renderApprovals();
-    segment("approval " + id + " → " + decision.action + "\n", "seg-notice");
-  } catch (e) { segment("approval failed: " + e.message + "\n", "seg-err"); }
+    line("approval " + id + " → " + decision.action, "seg-notice");
+  } catch (e) { line("approval failed: " + e.message, "seg-err"); }
 }
 
 function handleEvent(ev) {
   if (ev.type === "stream_delta" && ev.delta) {
     const d = ev.delta;
-    if (d.type === "text_delta") segment(d.delta);
-    else if (d.type === "thinking_delta") segment(d.delta, "seg-think");
-    else if (d.type === "tool_call") segment("[" + d.name + "] " + JSON.stringify(d.args) + "\n", "seg-tool");
+    if (d.type === "text_delta") { line(d.delta, "seg-user"); activeToolCard = null; }
+    else if (d.type === "thinking_delta") line(d.delta, "seg-think");
+    else if (d.type === "tool_call") {
+      if (!activeToolCard) activeToolCard = toolCard(d.name, "●", "call");
+      const text = JSON.stringify(d.args);
+      if (text.startsWith('"diff ') || text.includes("@@")) appendDiff(activeToolCard.body, text.replace(/^"|"$/g, ""));
+      else activeToolCard.body.appendChild(document.createTextNode(text + "\n"));
+      $("stream").scrollTop = $("stream").scrollHeight;
+    }
     else if (d.type === "usage") {
       usage.in += d.input_tokens || 0; usage.out += d.output_tokens || 0;
       usage.cached += d.cached_input_tokens || 0; usage.cost += d.cost_usd || 0;
       usage.saved += (d.cached_input_tokens || 0) * 0.000001;
       renderUsage();
     }
-  } else if (ev.type === "tool_started") segment("[running " + ev.tool_name + "]\n", "seg-tool");
-  else if (ev.type === "tool_completed") segment("[" + (ev.is_error ? "failed " : "done ") + ev.tool_name + " " + ev.duration_ms + "ms]\n", "seg-tool");
-  else if (ev.type === "notice") segment(ev.message + "\n", "seg-notice");
-  else if (ev.type === "verification_failed") segment("Verification blocked: " + ev.reason + "\n", "seg-err");
-  else if (ev.type === "checkpoint_created") segment("checkpoint " + ev.shadow_commit_sha + "\n", "seg-notice");
+  } else if (ev.type === "tool_started") {
+    activeToolCard = toolCard(ev.tool_name, "●", "running");
+  } else if (ev.type === "tool_completed") {
+    const mark = ev.is_error ? "✗" : "✓";
+    if (activeToolCard) {
+      activeToolCard.glyph.textContent = mark + " " + ev.tool_name;
+      activeToolCard.glyph.className = ev.is_error ? "mark-err" : "mark-ok";
+      activeToolCard.head.childNodes[1].textContent = "  ·  " + ev.duration_ms + "ms  ·  click to collapse";
+      activeToolCard = null;
+    } else {
+      const card = toolCard(ev.tool_name, mark, ev.duration_ms + "ms");
+      card.card.classList.add("collapsed");
+    }
+  } else if (ev.type === "notice") line(ev.message, "seg-notice");
+  else if (ev.type === "verification_failed") line("Verification blocked: " + ev.reason, "seg-err");
+  else if (ev.type === "checkpoint_created") line("checkpoint " + ev.shadow_commit_sha, "seg-notice");
   else if (ev.type === "approval_queued" && ev.request) {
     pending.set(ev.request.id, { sessionId: ev.session_id || sessionId, summary: ev.request.summary,
       commandOrPath: ev.request.command_or_path, prefixRule: ev.request.prefix_rule_candidate || null });
@@ -213,7 +513,7 @@ function handleEvent(ev) {
   } else if (ev.type === "approval_resolved" && pending.has(ev.request_id)) {
     pending.delete(ev.request_id); renderApprovals();
   } else if (ev.error) {
-    segment("Error: " + ev.error + "\n", "seg-err");
+    line("Error: " + ev.error, "seg-err");
   }
 }
 
@@ -221,7 +521,7 @@ async function sendPrompt() {
   const prompt = $("prompt").value.trim();
   if (!prompt) return;
   if (!sessionId) { setStatus($("conn-status"), "Launch a session first.", false); return; }
-  segment("> " + prompt + "\n", "seg-user");
+  line("> " + prompt, "seg-user");
   $("prompt").value = "";
   try {
     const res = await fetch("/v1/sessions/" + encodeURIComponent(sessionId) + "/prompt",
@@ -239,14 +539,14 @@ async function sendPrompt() {
       while ((boundary = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, boundary);
         buffer = buffer.slice(boundary + 2);
-        for (const line of frame.split("\n")) {
-          if (!line.startsWith("data: ")) continue;
-          try { handleEvent(JSON.parse(line.slice(6))); }
-          catch (err) { segment("event: error\n", "seg-err"); }
+        for (const entry of frame.split("\n")) {
+          if (!entry.startsWith("data: ")) continue;
+          try { handleEvent(JSON.parse(entry.slice(6))); }
+          catch (err) { line("event parse error", "seg-err"); }
         }
       }
     }
-  } catch (e) { segment("stream error: " + e.message + "\n", "seg-err"); }
+  } catch (e) { line("stream error: " + e.message, "seg-err"); }
 }
 
 async function runBench() {
@@ -260,22 +560,29 @@ async function runBench() {
       body: JSON.stringify(Object.assign({ k: Number($("k").value) || 1, max_concurrency: Number($("conc").value) || 4 },
         Array.isArray(payload) ? { tasks: payload } : payload)) });
     const table = document.createElement("table");
-    table.innerHTML = "<tr><th>task</th><th>trials</th><th>pass@1</th><th>pass@k</th><th>pass^k</th><th>avg ms</th></tr>";
+    table.innerHTML = "<tr><th>task</th><th>trials</th><th>passes</th><th>pass@1</th><th>pass@k</th><th>pass^k</th><th>avg ms</th></tr>";
     for (const c of report.cases || []) {
       const row = document.createElement("tr");
-      row.innerHTML = "<td></td><td>" + c.trials + "</td><td>" + (c.pass_at_1 * 100).toFixed(1) + "%</td><td>" +
-        (c.pass_at_k * 100).toFixed(1) + "%</td><td>" + (c.pass_hat_k * 100).toFixed(1) + "%</td><td>" + c.avg_duration_ms + "</td>";
-      row.firstChild.textContent = c.task_id;
+      row.innerHTML = "<td></td><td></td><td></td><td></td><td></td><td></td><td></td>";
+      const cells = row.children;
+      cells[0].textContent = c.task_id;
+      cells[1].textContent = c.trials;
+      cells[2].textContent = c.successes;
+      cells[3].textContent = (c.pass_at_1 * 100).toFixed(1) + "%";
+      cells[4].textContent = (c.pass_at_k * 100).toFixed(1) + "%";
+      cells[5].textContent = (c.pass_hat_k * 100).toFixed(1) + "%";
+      cells[6].textContent = c.avg_duration_ms;
       table.appendChild(row);
     }
-    const host = $("bench-out");
+    const host = $("bench-table");
     host.textContent = "";
     const summary = document.createElement("div");
-    summary.className = "status ok";
-    summary.textContent = "Suite (k=" + report.k + ") · mean pass@1 " + (report.mean_pass_at_1 * 100).toFixed(1) +
+    summary.className = "bench-summary";
+    summary.textContent = "Suite k=" + report.k + " · mean pass@1 " + (report.mean_pass_at_1 * 100).toFixed(1) +
       "% · pass@k " + (report.mean_pass_at_k * 100).toFixed(1) + "% · pass^k " + (report.mean_pass_hat_k * 100).toFixed(1) + "%";
     host.appendChild(summary);
     host.appendChild(table);
+    setStatus(out, "Suite complete.", true);
   } catch (e) { setStatus(out, e.message, false); }
 }
 </script>

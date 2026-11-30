@@ -1,4 +1,5 @@
 pub mod apply_patch;
+pub mod batch;
 pub mod hashline;
 mod neighborhood;
 pub mod read_file;

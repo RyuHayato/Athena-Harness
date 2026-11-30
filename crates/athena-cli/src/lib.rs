@@ -4,7 +4,7 @@ pub mod commands;
 pub mod config;
 pub mod tui;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 use athena_contract::{ApprovalDecision, HarnessEvent, HarnessKernel, HarnessSession, StreamDelta, TaskPhase};
 use athena_protocols::{AthenaProtocolHub, paths::normalize_canonical_path};
 use clap::{Parser, ValueEnum};
@@ -96,7 +96,13 @@ pub async fn run(args: CliArgs, kernel: Arc<dyn HarnessKernel>, protocols: Arc<A
         let auto_approve = args.yolo
             || args.approval_mode == Some(ApprovalModeArg::Auto)
             || (args.approval_mode.is_none() && config.sandbox == athena_contract::SandboxMode::Bypass);
-        run_headless_with_policy(session, prompt, args.output_format, &mut tokio::io::stdout(), auto_approve).await
+        if args.output_format == OutputFormat::Text && std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+            // Human terminal users get Claude-Code-style tool visibility on
+            // stderr; stdout stays 100% pure assistant text for redirection.
+            run_headless_pretty_tty(session, prompt, &mut tokio::io::stdout(), auto_approve).await
+        } else {
+            run_headless_with_policy(session, prompt, args.output_format, &mut tokio::io::stdout(), auto_approve).await
+        }
     } else { tui::run_with_notice(session, kernel, protocols, cwd, worktree, resume_notice).await }
 }
 
@@ -138,5 +144,51 @@ pub async fn run_headless_with_policy<W: AsyncWrite + Unpin>(session: Arc<dyn Ha
         writer.write_all(b"\n").await?;
     }
     writer.flush().await?;
+    Ok(())
+}
+
+/// Pretty streaming for human terminal users on `-p` runs (text output format,
+/// a TTY stderr, and no `NO_COLOR`): concise dim Claude-Code-style tool status
+/// lines go to stderr while stdout stays 100% pure assistant text, so
+/// `athena -p "..." > out.md` remains pipe-clean.
+pub async fn run_headless_pretty_tty<W: AsyncWrite + Unpin>(session: Arc<dyn HarnessSession>, prompt: String, writer: &mut W, auto_approve: bool) -> anyhow::Result<()> {
+    run_headless_pretty_with_status(session, prompt, writer, &mut tokio::io::stderr(), auto_approve).await
+}
+
+/// Same event loop as [`run_headless_with_policy`] in text mode with dim tool
+/// status lines written to `status` instead of the pure assistant-text writer.
+pub async fn run_headless_pretty_with_status<W: AsyncWrite + Unpin, S: AsyncWrite + Unpin>(session: Arc<dyn HarnessSession>, prompt: String, writer: &mut W, status: &mut S, auto_approve: bool) -> anyhow::Result<()> {
+    let mut events = session.submit_prompt(prompt, TaskPhase::Implement).await?;
+    while let Some(event) = events.next().await {
+        let event = event?;
+        match &event {
+            HarnessEvent::ApprovalQueued { request, .. } => {
+                status.write_all(format!("\x1b[2m● approval {} · {}\x1b[0m\n", request.tool_name, request.summary).as_bytes()).await?;
+                let decision = if auto_approve {
+                    ApprovalDecision::AllowOnce
+                } else {
+                    ApprovalDecision::Deny { feedback: Some("headless non-interactive mode; pass --yolo to approve".into()) }
+                };
+                session.resolve_approval(&request.id, decision).await?;
+            }
+            HarnessEvent::ToolStarted { tool_name, .. } => {
+                status.write_all(format!("\x1b[2m● {tool_name} …\x1b[0m\n").as_bytes()).await?;
+            }
+            HarnessEvent::ToolCompleted { tool_name, is_error, duration_ms, .. } => {
+                let mark = if *is_error { "✗" } else { "✓" };
+                status.write_all(format!("\x1b[2m{mark} {tool_name} ({duration_ms}ms)\x1b[0m\n").as_bytes()).await?;
+            }
+            HarnessEvent::VerificationFailed { reason, .. } => {
+                status.write_all(format!("\x1b[2m✗ verification blocked: {reason}\x1b[0m\n").as_bytes()).await?;
+            }
+            _ => {}
+        }
+        if let HarnessEvent::StreamDelta { delta: StreamDelta::TextDelta { delta }, .. } = &event {
+            writer.write_all(delta.as_bytes()).await?;
+            writer.flush().await?;
+        }
+    }
+    writer.flush().await?;
+    status.flush().await?;
     Ok(())
 }

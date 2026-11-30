@@ -17,16 +17,26 @@ pub fn render_changes(
     let root = crate::paths::strip_verbatim(root);
     let mut output = String::new();
     for (path, after) in changes {
-        let before = match std::fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
         let label = path
             .strip_prefix(&root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
+        let before = match std::fs::read(path) {
+            Ok(bytes) if crate::text::is_binary(&bytes) => {
+                output.push_str(&format!(
+                    "[binary file: {label} ({} bytes) — skipped text diff]\n",
+                    bytes.len()
+                ));
+                if output.len() > max_bytes {
+                    return Ok(truncate_diff(&output, max_bytes));
+                }
+                continue;
+            }
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         output.push_str(&unified_diff(&label, before.as_deref(), after.as_deref()));
         if output.len() > max_bytes {
             return Ok(truncate_diff(&output, max_bytes));
@@ -227,5 +237,17 @@ mod tests {
                 assert!(diff.starts_with(prefix));
             }
         }
+    }
+
+    #[test]
+    fn binary_live_files_render_a_skip_notice_instead_of_failing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = crate::paths::strip_verbatim(&directory.path().canonicalize().unwrap());
+        let path = root.join("blob.bin");
+        std::fs::write(&path, b"abc\x00def").unwrap();
+        let changes = std::collections::BTreeMap::from([(path, Some("new\n".to_owned()))]);
+        let rendered = render_changes(&root, &changes, 4096).unwrap();
+        assert!(rendered.contains("binary file") && rendered.contains("blob.bin"));
+        assert!(rendered.contains("skipped text diff"));
     }
 }

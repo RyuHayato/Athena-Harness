@@ -990,6 +990,8 @@ fn inspect(state: &SessionState) -> Value {
         "turns_since_compaction":turns_since_compaction,
         "compaction_interval_turns":DEFAULT_COMPACTION_INTERVAL,
         "compaction_due":turns_since_compaction >= DEFAULT_COMPACTION_INTERVAL,
+        "estimated_turns_until_compaction":DEFAULT_COMPACTION_INTERVAL
+            .saturating_sub(turns_since_compaction),
         "cache_health":{
             "cache_hit_percent":cache_hit_fraction * 100.0,
             "cached_input_fraction":cache_hit_fraction,

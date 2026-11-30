@@ -149,6 +149,7 @@ fn build_full_stack(
     let vault = AuthVault::new();
     vault.register("openai", "sk-test-openai-key");
     vault.register("anthropic", "sk-ant-test-key");
+    vault.register("zhipu", "sk-zhipu-test-key");
     let provider = Arc::new(MultiProtocolRouter::with_vault(Arc::new(vault)));
     let context = Arc::new(AthenaContextEngine::new().with_budget_policy(budget));
     let toolset = Arc::new(AthenaToolset::new());
@@ -682,4 +683,104 @@ async fn full_stack_session_cancel_releases_submit_lock_while_approval_pending()
         }
     }
     assert_eq!(reply, "RECOVERED_AFTER_CANCEL");
+}
+
+#[tokio::test]
+async fn full_stack_glm_53_flash_json_repair_and_wave5_outline_tool() {
+    let data_dir = TempDirGuard::new("glm-data");
+    let workspace = TempDirGuard::new("glm-ws");
+    std::fs::write(
+        workspace.path().join("lib.rs"),
+        "pub fn compute_orbit(x: f64) -> f64 {\n    x * 2.0\n}\n",
+    )
+    .unwrap();
+
+    let (kernel, _) = build_full_stack(
+        data_dir.path(),
+        BudgetPolicy::default(),
+        SandboxMode::Restricted,
+        false,
+    );
+
+    let (base_url, recorded) = spawn_mock_http_server(vec![
+        // Turn 1: verify GLM-5.3-Flash dialect fields, stream reasoning_content +
+        // malformed trailing-comma tool call for the Wave-5 `outline_file` tool.
+        Box::new(|body| {
+            assert!(
+                body.contains(r#""model":"glm-5.3-flash""#),
+                "request must target glm-5.3-flash: {body}"
+            );
+            assert!(
+                body.contains(r#""thinking":{"type":"enabled"}"#),
+                "request must enable Z.ai GLM thinking mode: {body}"
+            );
+            let sse = concat!(
+                "data: {\"id\":\"cmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Inspecting lib.rs outline.\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_glm_1\",\"type\":\"function\",\"function\":{\"name\":\"outline_file\",\"arguments\":\"{\\\"path\\\":\\\"lib.rs\\\",}\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":18}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            (200, "text/event-stream", sse.to_owned())
+        }),
+        // Turn 2: assert reasoning_content replay AND real `outline_file` symbol output.
+        Box::new(|body| {
+            assert!(
+                body.contains("Inspecting lib.rs outline."),
+                "GLM reasoning_content must replay on Turn 2: {body}"
+            );
+            assert!(
+                body.contains("compute_orbit"),
+                "repaired outline_file tool output must reach Turn 2: {body}"
+            );
+            let sse = concat!(
+                "data: {\"id\":\"cmpl_2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"GLM_WAVE5_OK\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":8}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            (200, "text/event-stream", sse.to_owned())
+        }),
+    ])
+    .await;
+
+    let target = ModelTarget {
+        provider_id: "zhipu".into(),
+        model_id: "glm-5.3-flash".into(),
+        base_url: Some(format!("{base_url}/api/paas/v4")),
+        wire_protocol: WireProtocol::OpenaiChatCompletions,
+        reasoning_effort: Some(ReasoningEffort::High),
+        service_tier: Some(ServiceTier::Standard),
+        preferred_edit_strategy: EditStrategy::Hashline,
+        max_context_tokens: 1_000_000,
+        max_output_tokens: 32_768,
+        supports_deferred_tools: false,
+        supports_model_context_api: false,
+        custom_headers: BTreeMap::new(),
+    };
+
+    let session = kernel
+        .create_session(workspace.path().to_path_buf(), target)
+        .await
+        .expect("create glm session");
+    let mut stream = session
+        .submit_prompt("Outline lib.rs".into(), TaskPhase::Implement)
+        .await
+        .expect("submit glm prompt");
+    let mut text = String::new();
+    let mut thinking = String::new();
+    while let Some(ev) = next_event(&mut stream).await {
+        match ev.expect("glm roundtrip must succeed") {
+            HarnessEvent::StreamDelta {
+                delta: StreamDelta::TextDelta { delta },
+                ..
+            } => text.push_str(&delta),
+            HarnessEvent::StreamDelta {
+                delta: StreamDelta::ThinkingDelta { delta, .. },
+                ..
+            } => thinking.push_str(&delta),
+            _ => {}
+        }
+    }
+    assert_eq!(thinking, "Inspecting lib.rs outline.");
+    assert_eq!(text, "GLM_WAVE5_OK");
+    assert_eq!(recorded.lock().unwrap().len(), 2);
 }

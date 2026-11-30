@@ -60,6 +60,8 @@ fn provider_for_env(prefix: &str) -> Option<String> {
 }
 
 /// Environment variable names for a provider pool, most specific first.
+/// Z.ai and Zhipu publish the same GLM models under both pool names, so
+/// setting either credential variable authenticates both target pools.
 fn env_names(provider: &str) -> Vec<String> {
     if provider == "custom" {
         return ["CUSTOM_OPENAI_API_KEYS", "CUSTOM_OPENAI_API_KEY"]
@@ -78,7 +80,19 @@ fn env_names(provider: &str) -> Vec<String> {
     {
         return Vec::new();
     }
-    vec![format!("{prefix}_API_KEYS"), format!("{prefix}_API_KEY")]
+    let mut names = vec![format!("{prefix}_API_KEYS"), format!("{prefix}_API_KEY")];
+    match prefix.as_str() {
+        "ZAI" => {
+            names.push("ZHIPU_API_KEYS".into());
+            names.push("ZHIPU_API_KEY".into());
+        }
+        "ZHIPU" => {
+            names.push("ZAI_API_KEYS".into());
+            names.push("ZAI_API_KEY".into());
+        }
+        _ => {}
+    }
+    names
 }
 
 impl AuthVault {
@@ -279,6 +293,21 @@ impl TokenPricing {
         cache_write: 1_250_000,
         output: 5_000_000,
     };
+    /// Z.ai / Zhipu GLM-5 family list pricing (per million tokens, in
+    /// microdollars): $0.60 input, $0.11 cached input, $2.20 output.
+    pub const GLM_FLASH: Self = Self {
+        input: 600_000,
+        cached_input: 110_000,
+        cache_write: 0,
+        output: 2_200_000,
+    };
+    /// DeepSeek list pricing: $0.27 input, $0.07 cache read, $1.10 output.
+    pub const DEEPSEEK: Self = Self {
+        input: 270_000,
+        cached_input: 70_000,
+        cache_write: 0,
+        output: 1_100_000,
+    };
 
     /// Published per-family list pricing for the sanctioned model catalog.
     pub fn for_model(model_id: &str) -> Option<Self> {
@@ -305,6 +334,12 @@ impl TokenPricing {
         }
         if family("claude-haiku") {
             return Some(Self::CLAUDE_HAIKU);
+        }
+        if family("glm-5") {
+            return Some(Self::GLM_FLASH);
+        }
+        if model.starts_with("deepseek") {
+            return Some(Self::DEEPSEEK);
         }
         None
     }
@@ -427,6 +462,24 @@ mod tests {
         assert_eq!(TokenPricing::for_model("o30"), None);
         assert_eq!(TokenPricing::for_model("CLAUDE-SONNETISH"), None);
         assert_eq!(
+            TokenPricing::for_model("glm-5.3-flash"),
+            Some(TokenPricing::GLM_FLASH)
+        );
+        assert_eq!(
+            TokenPricing::for_model("GLM-5.3-Flash-Preview"),
+            Some(TokenPricing::GLM_FLASH)
+        );
+        assert_eq!(TokenPricing::for_model("glm-50"), None);
+        assert_eq!(TokenPricing::for_model("glm-4.6"), None);
+        assert_eq!(
+            TokenPricing::for_model("deepseek-chat"),
+            Some(TokenPricing::DEEPSEEK)
+        );
+        assert_eq!(
+            TokenPricing::for_model("DeepSeek-R2"),
+            Some(TokenPricing::DEEPSEEK)
+        );
+        assert_eq!(
             TokenPricing::for_model("GPT-5.1"),
             Some(TokenPricing::GPT_5)
         );
@@ -511,6 +564,69 @@ mod tests {
         assert!(env_names("custom-openai").is_empty());
         assert!(env_names("custom_openai").is_empty());
         assert_eq!(split_keys(" , a,, b,  ").collect::<Vec<_>>(), ["a", "b"]);
+        // Z.ai and Zhipu pools share both credential namespaces.
+        assert_eq!(
+            env_names("zai"),
+            [
+                "ZAI_API_KEYS",
+                "ZAI_API_KEY",
+                "ZHIPU_API_KEYS",
+                "ZHIPU_API_KEY"
+            ]
+        );
+        assert_eq!(
+            env_names("zhipu"),
+            [
+                "ZHIPU_API_KEYS",
+                "ZHIPU_API_KEY",
+                "ZAI_API_KEYS",
+                "ZAI_API_KEY"
+            ]
+        );
+    }
+
+    #[test]
+    fn zai_and_zhipu_credentials_alias_both_pools() {
+        // Isolate synthetic credentials in a child instead of mutating a
+        // multithreaded test process's environment.
+        const CHILD: &str = "ATHENA_TEST_VAULT_ZAI_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "vault::tests::zai_and_zhipu_credentials_alias_both_pools"])
+                .env(CHILD, "1")
+                .env("ZAI_API_KEY", "zai-secret")
+                .env("ZHIPU_API_KEYS", "zhipu-one, zhipu-two")
+                .env_remove("ZAI_API_KEYS")
+                .env_remove("ZHIPU_API_KEY")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "zai child failed: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        for vault in [AuthVault::new(), AuthVault::from_env()] {
+            for provider in ["zai", "zhipu"] {
+                let mut secrets = Vec::new();
+                for _ in 0..3 {
+                    secrets.push(
+                        vault
+                            .acquire(provider)
+                            .unwrap()
+                            .expect("aliased pool has keys")
+                            .secret()
+                            .to_owned(),
+                    );
+                }
+                secrets.sort();
+                assert_eq!(secrets, ["zai-secret", "zhipu-one", "zhipu-two"]);
+            }
+            // Both pools materialize with the full aliased key set.
+            assert_eq!(vault.key_count("zai"), 3);
+            assert_eq!(vault.key_count("zhipu"), 3);
+        }
     }
 
     #[test]

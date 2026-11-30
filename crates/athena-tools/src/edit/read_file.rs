@@ -1,6 +1,6 @@
 use athena_contract::{AthenaError, EditStrategy, SandboxMode, ToolExecutionContext};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -50,7 +50,26 @@ pub fn read_file(
     if options.max_bytes == 0 || end < start {
         return Ok(out);
     }
-    let mut reader = BufReader::new(File::open(&path)?);
+    let mut file = File::open(&path)?;
+    let total_bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let mut header = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while header.len() < 8192 {
+        let count = file.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        let take = count.min(8192 - header.len());
+        header.extend_from_slice(&chunk[..take]);
+    }
+    if crate::text::is_binary(&header) {
+        return Ok(format!(
+            "[binary file: {} ({} bytes) — skipped text rendering]",
+            path.display(),
+            total_bytes
+        ));
+    }
+    let mut reader = BufReader::new(std::io::Cursor::new(header).chain(file));
     let mut n = 0usize;
     loop {
         let selected = n.saturating_add(1) >= start && n.saturating_add(1) <= end;
@@ -241,5 +260,33 @@ mod tests {
         .unwrap();
         assert!(rendered.starts_with(&format!("1:{}| hello", line_hash("hello"))));
         assert!(!rendered.contains('\u{feff}'));
+    }
+
+    #[test]
+    fn binary_files_render_a_descriptive_header_instead_of_utf8_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("blob.bin");
+        let mut bytes = b"PK\x03\x04 archive".to_vec();
+        bytes.extend_from_slice(&[0u8; 64]);
+        std::fs::write(&path, &bytes).unwrap();
+        let rendered = read_file_unchecked(&path, &ReadFileOptions::default()).unwrap();
+        assert!(rendered.starts_with("[binary file:"));
+        assert!(rendered.contains(&path.display().to_string()));
+        assert!(rendered.contains(&format!("({} bytes)", bytes.len())));
+        assert!(rendered.contains("skipped text rendering"));
+        // NUL bytes only after the first 8 KiB are not treated as binary.
+        let mut late_nul = vec![b'a'; 9000];
+        late_nul.push(0);
+        std::fs::write(&path, &late_nul).unwrap();
+        let rendered = read_file_unchecked(
+            &path,
+            &ReadFileOptions {
+                max_bytes: 256,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rendered.contains("binary file"));
+        assert!(rendered.contains("truncated at max_bytes"));
     }
 }

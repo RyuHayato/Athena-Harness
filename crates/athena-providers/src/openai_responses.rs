@@ -451,14 +451,21 @@ impl ResponsesParser {
                     });
                 let args = match explicit {
                     Some(obj @ Value::Object(_)) => Some(obj.clone()),
-                    Some(Value::String(raw)) => serde_json::from_str(raw).ok(),
+                    // A zero-argument call may stream the literal `null`; it
+                    // dispatches as an empty object instead of failing the
+                    // whole stream with a protocol error.
+                    Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                        .map(|value| if value.is_null() { json!({}) } else { value })
+                        .ok(),
                     Some(_) => None,
                     None => match self
                         .call_args
                         .get(&item_id)
                         .filter(|s| !s.trim().is_empty())
                     {
-                        Some(raw) => serde_json::from_str(raw).ok(),
+                        Some(raw) => serde_json::from_str::<Value>(raw)
+                            .map(|value| if value.is_null() { json!({}) } else { value })
+                            .ok(),
                         None if !partial => Some(json!({})),
                         None => None,
                     },
@@ -1412,6 +1419,31 @@ mod tests {
         assert!(
             matches!(events.as_slice(), [StreamDelta::TextDelta { .. }, StreamDelta::Usage { output_tokens: 99, .. }, StreamDelta::ResponseMeta { stop_reason, .. }] if stop_reason == "max_output_tokens")
         );
+    }
+
+    #[test]
+    fn null_argument_strings_dispatch_empty_objects_instead_of_stream_errors() {
+        let mut parser = ResponsesParser::new("gpt-6.1-sol".into(), None);
+        let events = parser
+            .parse(json!({"type":"response.completed","response":{"id":"r","status":"completed",
+                "output":[{"type":"function_call","call_id":"c1","name":"ping","arguments":"null"}]}}))
+            .unwrap();
+        assert!(events.contains(&StreamDelta::ToolCall {
+            id: "c1".into(),
+            name: "ping".into(),
+            args: json!({})
+        }));
+        // Truncated fragments still never dispatch (the empty-string case).
+        let mut parser = ResponsesParser::new("gpt-6.1-sol".into(), None);
+        let events = parser
+            .parse(json!({"type":"response.completed","response":{"id":"r","status":"completed",
+                "output":[{"type":"function_call","call_id":"c2","name":"ping","arguments":""}]}}))
+            .unwrap();
+        assert!(events.contains(&StreamDelta::ToolCall {
+            id: "c2".into(),
+            name: "ping".into(),
+            args: json!({})
+        }));
     }
 
     #[test]

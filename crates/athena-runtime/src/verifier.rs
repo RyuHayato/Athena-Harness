@@ -210,6 +210,35 @@ mod tests {
     }
 
     #[test]
+    fn verify_flags_deleted_protected_files_as_tampered() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::write(root.join("tests/sample_test.rs"), "assert!(true);").unwrap();
+        std::fs::write(root.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+        let v = ProtectedFileVerifier::snapshot(root).unwrap();
+        // Deleting a protected file (not just editing it) must surface in both
+        // the difference listing and the hard verification gate.
+        std::fs::remove_file(root.join("tests/sample_test.rs")).unwrap();
+        let deleted = v.differences(root, &[]).unwrap();
+        assert_eq!(deleted, vec!["tests/sample_test.rs"]);
+        let error = v.verify(root, &[]).unwrap_err();
+        let AthenaError::VerificationBlocked {
+            reason,
+            tampered_files,
+        } = error
+        else {
+            panic!("expected a verification block, got a different error");
+        };
+        assert!(reason.contains("protected tests or CI files changed"));
+        assert_eq!(tampered_files, vec!["tests/sample_test.rs"]);
+        // An explicit approval for the deleted path clears the gate.
+        v.verify(root, &[PathBuf::from("tests/sample_test.rs")])
+            .unwrap();
+    }
+
+    #[test]
     fn normalizes_extended_length_windows_paths() {
         assert_eq!(
             normalize_windows_prefix(Path::new(r"\\?\C:\repo\workspace")),

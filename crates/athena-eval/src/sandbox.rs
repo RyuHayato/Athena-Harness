@@ -29,7 +29,12 @@ const SANDBOX_TOOL: &str = "eval-sandbox";
 /// A fresh, hermetic sandbox directory for exactly one `(task, trial_idx)` run.
 ///
 /// The underlying [`TempDir`] is deleted when this value is dropped, so every
-/// trial cleans up after itself even on failure.
+/// trial cleans up after itself even on failure. Before the guard drops, the
+/// [`Drop`] implementation clears Windows `FILE_ATTRIBUTE_READONLY` bits from
+/// everything inside `root`: git marks loose objects and pack files
+/// read-only, and on Windows a plain `TempDir` drop would otherwise fail its
+/// `remove_dir_all` and strand the whole `.git` directory in the system temp
+/// folder (leaking disk space per trial until a manual sweep).
 pub struct TrialSandbox {
     root: PathBuf,
     /// Canonicalized, verbatim-prefix-stripped root used for containment checks.
@@ -37,6 +42,45 @@ pub struct TrialSandbox {
     _guard: TempDir,
     git_baseline: AtomicBool,
 }
+
+impl Drop for TrialSandbox {
+    fn drop(&mut self) {
+        // Runs BEFORE the struct fields (and therefore `_guard`) drop, so the
+        // read-only bits are gone by the time `TempDir::drop` calls
+        // `remove_dir_all`. Best effort: any attribute that cannot be cleared
+        // only risks the pre-existing leak, never a panic.
+        clear_readonly_attributes(&self.root);
+    }
+}
+
+/// Clear the read-only permission bit on every file (and directory) under
+/// `root` so `remove_dir_all` can delete them on Windows. Symlinks are never
+/// followed (`WalkDir` default) and errors are swallowed: cleanup must stay
+/// best-effort. Unix needs no fix-up — read-only file bits never block
+/// directory removal there — so the helper compiles to a no-op.
+// The lint's rationale (`set_readonly(false)` chmods files world-writable on
+// Unix) cannot apply: this helper only exists on Windows targets, where it
+// clears exactly `FILE_ATTRIBUTE_READONLY` — the attribute git marks loose
+// objects and pack files with — on disposable temp files about to be deleted.
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_attributes(root: &Path) {
+    for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let perms = meta.permissions();
+        if !perms.readonly() {
+            continue;
+        }
+        let mut perms = perms;
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(entry.path(), perms);
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_readonly_attributes(_root: &Path) {}
 
 /// Reject any seed/assertion relative path that is absolute, contains a `..`
 /// component, contains a colon (Windows drive letters and NTFS alternate
@@ -222,7 +266,10 @@ impl TrialSandbox {
     }
 
     /// Best-effort local git baseline (`init -q`, local user config, initial
-    /// commit) so worktree/diff tools work inside the trial sandbox.
+    /// `--allow-empty` commit) so worktree/diff tools work inside the trial
+    /// sandbox — including seed-less tasks, where a plain commit would fail
+    /// with "nothing to commit" and silently disable git tooling for the
+    /// whole trial.
     ///
     /// The baseline is **hermetic and hang-proof**: `GIT_TERMINAL_PROMPT=0`
     /// and `GIT_CONFIG_NOSYSTEM=1` keep credential/system config out of the
@@ -248,7 +295,7 @@ impl TrialSandbox {
             format!("{git_env}git add -A"),
             format!(
                 "{git_env}git -c commit.gpgsign=false -c core.autocrlf=false commit \
-                 --no-gpg-sign --no-verify -q -m athena-eval-baseline"
+                 --allow-empty --no-gpg-sign --no-verify -q -m athena-eval-baseline"
             ),
         ];
         let mut ok = true;
@@ -312,6 +359,50 @@ impl TrialSandbox {
             });
         }
         Ok(joined)
+    }
+
+    /// Stage every worktree change (`git add -A`) and capture
+    /// `git diff HEAD` inside the sandbox — the full workspace patch
+    /// (tracked edits **and** new files) for the artifact recorder.
+    ///
+    /// Runs strictly inside the sandbox `TempDir`, bounded by
+    /// [`GIT_STEP_TIMEOUT`] per step, hang-proof like [`Self::init_git_baseline`].
+    /// Returns `None` when the baseline was never initialized (git missing)
+    /// or either step fails; an empty-but-valid diff returns `Some("")`.
+    pub async fn capture_workspace_patch(&self) -> Option<String> {
+        if !self.git_baseline_ready() {
+            return None;
+        }
+        let git_env = if cfg!(windows) {
+            r#"set "GIT_TERMINAL_PROMPT=0"&& set "GIT_CONFIG_NOSYSTEM=1"&& "#
+        } else {
+            "GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 "
+        };
+        let add = run_shell_bounded(
+            &format!("{git_env}git add -A"),
+            &self.root,
+            GIT_STEP_TIMEOUT,
+        )
+        .await
+        .ok()?;
+        if add.timed_out || add.exit_code != Some(0) {
+            tracing::debug!(?add, "git add -A failed while capturing workspace patch");
+            return None;
+        }
+        // `diff HEAD` covers staged + unstaged worktree state vs the
+        // baseline commit, so freshly created files appear in the patch.
+        let diff = run_shell_bounded(
+            &format!("{git_env}git -c core.autocrlf=false diff HEAD"),
+            &self.root,
+            GIT_STEP_TIMEOUT,
+        )
+        .await
+        .ok()?;
+        if diff.timed_out || diff.exit_code != Some(0) {
+            tracing::debug!(?diff, "git diff HEAD failed while capturing workspace patch");
+            return None;
+        }
+        Some(diff.stdout)
     }
 
     /// Sorted list of files present in the sandbox (relative, forward-slash
@@ -595,6 +686,78 @@ mod tests {
         );
         // Missing paths under a clean (non-symlink) prefix still resolve.
         assert!(sandbox.resolve_confined("fresh/dir/leaf.txt").is_ok());
+    }
+
+    #[tokio::test]
+    async fn readonly_git_files_are_cleared_on_drop() {
+        // Git on Windows marks loose objects and pack files read-only; a
+        // plain TempDir drop would leave the `.git` tree stranded in the
+        // system temp dir. Simulate the exact layout deterministically.
+        let root_to_watch;
+        {
+            let sandbox = TrialSandbox::create().await.expect("sandbox");
+            root_to_watch = sandbox.root().to_path_buf();
+            let pack_dir = root_to_watch.join(".git").join("objects").join("pack");
+            tokio::fs::create_dir_all(&pack_dir).await.expect("pack dir");
+            let pack_file = pack_dir.join("pack-abc123.pack");
+            tokio::fs::write(&pack_file, b"PACK...").await.expect("pack file");
+            make_readonly(&pack_file);
+            assert!(pack_file.metadata().expect("meta").permissions().readonly());
+
+            let config = root_to_watch.join(".git").join("config");
+            tokio::fs::write(&config, b"[core]").await.expect("config");
+            make_readonly(&config);
+
+            let plain = root_to_watch.join("out.txt");
+            tokio::fs::write(&plain, "x").await.expect("plain");
+            make_readonly(&plain);
+        }
+        // Sandbox dropped: the read-only bits were cleared and the whole
+        // tree (`.git` included) must be gone.
+        assert!(
+            !root_to_watch.exists(),
+            "read-only files must not strand the sandbox on drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_baseline_readonly_artifacts_do_not_block_cleanup() {
+        let root_to_watch;
+        {
+            let sandbox = TrialSandbox::create().await.expect("sandbox");
+            root_to_watch = sandbox.root().to_path_buf();
+            sandbox
+                .materialize_seeds(&BTreeMap::from([(
+                    "hello.txt".to_string(),
+                    "world".to_string(),
+                )]))
+                .await
+                .expect("seed");
+            let ready = sandbox.init_git_baseline().await.expect("never errors");
+            if ready {
+                // Whatever git wrote, force the read-only bit on every file
+                // under `.git` (objects are commonly read-only already) and
+                // prove cleanup still succeeds.
+                for entry in WalkDir::new(root_to_watch.join(".git"))
+                    .into_iter()
+                    .filter_map(Result::ok)
+                {
+                    if entry.file_type().is_file() {
+                        make_readonly(entry.path());
+                    }
+                }
+            }
+        }
+        assert!(
+            !root_to_watch.exists(),
+            "a git-initialized sandbox must be fully removed on drop"
+        );
+    }
+
+    fn make_readonly(path: &Path) {
+        let mut perms = std::fs::metadata(path).expect("meta").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(path, perms).expect("set readonly");
     }
 
     #[tokio::test]

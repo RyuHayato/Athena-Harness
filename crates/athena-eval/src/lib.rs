@@ -22,8 +22,11 @@
 //!   capture, report aggregation, Markdown leaderboard rendering and JSON
 //!   suite loading.
 
+pub mod arena;
+pub mod extended_grader;
 pub mod grader;
 pub mod metrics;
+pub mod recorder;
 pub mod runner;
 pub mod sandbox;
 pub mod shell;
@@ -36,15 +39,25 @@ use athena_contract::{
     HarnessKernel,
 };
 
+pub use crate::arena::{
+    compare_suites, flake_index, render_arena_markdown, SuiteComparisonReport, TaskComparison,
+    DEFAULT_FLAKY_THRESHOLD,
+};
+pub use crate::extended_grader::{
+    describe_extended_assertion, execute_extended_suite, grade_extended_assertions,
+    parse_extended_assertion, parse_extended_suite_json, ExtendedAssertion, ExtendedTaskSpec,
+};
 pub use crate::grader::{
     describe_assertion, grade_assertions, grade_assertions_with_timeout, AssertionOutcome,
     DEFAULT_GRADER_COMMAND_TIMEOUT, MAX_GRADED_FILE_BYTES,
 };
+pub use crate::recorder::{execute_suite_with_artifacts, sanitize_task_id, EvalArtifactConfig};
 pub use crate::metrics::{mean, pass_hat_k, unbiased_pass_at_k};
 pub use crate::runner::{
     execute_suite, execute_suite_with_options, parse_suite_json, render_markdown_report,
     run_single_trial, run_single_trial_with_options, EvalRunOptions, TranscriptCapture,
-    TrialOutcome, MAX_CONCURRENCY_CAP, MAX_FAILURE_REASONS,
+    TrialOutcome, TrialTelemetry, DEFAULT_TASK_TIMEOUT_SECS, MAX_CONCURRENCY_CAP,
+    MAX_FAILURE_REASONS, MIN_TRIAL_TIMEOUT_SECS,
 };
 pub use crate::sandbox::{
     seed_manifest_digest, strip_verbatim_prefix, validate_rel_path, TrialSandbox, GIT_STEP_TIMEOUT,
@@ -72,6 +85,32 @@ impl AthenaEvalRunner {
         options: EvalRunOptions,
     ) -> Result<EvalSuiteReport, AthenaError> {
         runner::execute_suite_with_options(kernel, tasks, options).await
+    }
+
+    /// Execute an extended suite ([`ExtendedTaskSpec`]s): contract assertions
+    /// grade as usual, extended assertions additionally see the live
+    /// [`TrialSandbox`] (git worktree, JSON pointers, regex files) and the
+    /// per-trial [`TrialTelemetry`] (tool-call, cost and error budgets).
+    pub async fn execute_extended_suite(
+        &self,
+        kernel: Arc<dyn HarnessKernel>,
+        tasks: Vec<ExtendedTaskSpec>,
+        options: EvalRunOptions,
+    ) -> Result<EvalSuiteReport, AthenaError> {
+        extended_grader::execute_extended_suite(kernel, tasks, options).await
+    }
+
+    /// Execute a suite with per-trial artifact recording (see
+    /// [`recorder`]): `summary.json`, `transcript.txt` and `workspace.patch`
+    /// bundles under `artifacts.artifact_dir`, one per `(task, trial)`.
+    pub async fn execute_suite_with_artifacts(
+        &self,
+        kernel: Arc<dyn HarnessKernel>,
+        tasks: Vec<EvalTaskSpec>,
+        options: EvalRunOptions,
+        artifacts: &EvalArtifactConfig,
+    ) -> Result<EvalSuiteReport, AthenaError> {
+        recorder::execute_suite_with_artifacts(kernel, tasks, options, artifacts).await
     }
 }
 

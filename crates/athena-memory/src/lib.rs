@@ -2,9 +2,13 @@
 
 mod curator;
 mod digest;
+pub mod graph;
+pub mod hygiene;
 mod ranking;
 mod store;
 mod tools;
+
+pub use store::normalize_workspace;
 
 use std::path::Path;
 use std::sync::Arc;

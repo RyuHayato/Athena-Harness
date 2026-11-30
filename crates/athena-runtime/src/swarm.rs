@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use athena_contract::{
     ApprovalDecision, AthenaError, ContentBlock, HarnessEvent, HarnessKernel, ModelTarget,
     StreamDelta, SubagentResult, SubagentSpec, TaskPhase, Tool, ToolExecutionContext, ToolOutput,
-    ToolSchema, TurnRole,
+    ToolSchema, ToolsetProvider, TurnRole,
 };
 use futures::{future::join_all, StreamExt};
 use serde::Deserialize;
@@ -215,7 +215,7 @@ async fn diff_summary(path: &Path) -> Result<String, AthenaError> {
     Ok(out)
 }
 
-async fn git(cwd: &Path, args: &[&str]) -> Result<String, AthenaError> {
+pub(crate) async fn git(cwd: &Path, args: &[&str]) -> Result<String, AthenaError> {
     let output = Command::new("git")
         .current_dir(git_path(cwd))
         .args(args)
@@ -234,7 +234,7 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<String, AthenaError> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn git_path(path: &Path) -> PathBuf {
+pub(crate) fn git_path(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{unc}"))
@@ -268,9 +268,12 @@ fn safe_slug(slug: &str) -> String {
 pub(crate) fn tools(
     kernel: Arc<dyn HarnessKernel>,
     store: EventStore,
+    toolset: Arc<dyn ToolsetProvider>,
     swarm_depth: usize,
 ) -> Vec<Arc<dyn Tool>> {
-    let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(SessionRecallTool { store })];
+    let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(SessionRecallTool {
+        store: store.clone(),
+    })];
     if swarm_depth == 0 {
         tools.extend([
             Arc::new(DelegateTool {
@@ -281,7 +284,12 @@ pub(crate) fn tools(
                 kernel,
                 fanout: true,
             }) as Arc<dyn Tool>,
+            Arc::new(crate::swarm_merge::SwarmMergeTool {
+                toolset: toolset.clone(),
+                store: store.clone(),
+            }) as Arc<dyn Tool>,
         ]);
+        tools.extend(crate::checkpoints::tools(store, toolset));
     }
     tools
 }
@@ -921,10 +929,15 @@ mod tests {
         ));
         let kernel: Arc<dyn HarnessKernel> = kernel;
         let store = EventStore::open(dir.path().join("recall.sqlite")).unwrap();
-        let schemas: Vec<_> = tools(kernel, store, 1)
-            .into_iter()
-            .map(|tool| tool.schema().name)
-            .collect();
+        let schemas: Vec<_> = tools(
+            kernel,
+            store,
+            Arc::new(WorkerToolset::default()),
+            1,
+        )
+        .into_iter()
+        .map(|tool| tool.schema().name)
+        .collect();
         assert_eq!(schemas, vec!["session_recall"]);
     }
 

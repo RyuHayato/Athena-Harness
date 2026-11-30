@@ -925,6 +925,32 @@ mod tests {
             .contains("exceeded"));
     }
 
+    #[tokio::test]
+    async fn framing_counts_bytes_not_chars_for_multibyte_chunked_bodies() {
+        let body = serde_json::to_vec(&json!({"message":"λ🦀λ tail"})).unwrap();
+        // Split inside a multi-byte UTF-8 sequence so a char-count frame would
+        // truncate the body mid-character.
+        let split = body
+            .iter()
+            .position(|byte| byte & 0xc0 == 0xc0)
+            .expect("body contains multi-byte UTF-8")
+            + 1;
+        let (mut writer, mut reader) = tokio::io::duplex(8);
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
+        let producer = tokio::spawn(async move {
+            writer.write_all(header.as_bytes()).await.unwrap();
+            writer.write_all(&body[..split]).await.unwrap();
+            writer.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            writer.write_all(&body[split..]).await.unwrap();
+            writer.flush().await.unwrap();
+        });
+        let parsed = read_frame(&mut reader).await.unwrap();
+        producer.await.unwrap();
+        assert!(parsed["message"].as_str().unwrap().contains("λ🦀λ"));
+        assert_eq!(parsed, json!({"message":"λ🦀λ tail"}));
+    }
+
     #[test]
     fn compiler_process_fixture() {
         use std::io::{Read, Write};

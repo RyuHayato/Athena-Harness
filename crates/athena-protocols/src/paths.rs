@@ -55,11 +55,12 @@ pub fn apply_protocol_defaults(
     target.supports_model_context_api = target.wire_protocol == WireProtocol::OpenaiResponses;
 }
 
-/// Resolve a raw model id or built-in alias (`claude-*`, `anthropic`, `agy`,
-/// `claude-cli`, `codex-cli`, `custom`, or OpenAI models) into a fully
+/// Resolve a raw model id or built-in alias (`claude-*`, `glm-*`, `anthropic`,
+/// `agy`, `claude-cli`, `codex-cli`, `custom`, or OpenAI models) into a fully
 /// populated [`ModelTarget`] with protocol-appropriate defaults.
 pub fn resolve_model_target(model: Option<&str>) -> ModelTarget {
     let mut target = ModelTarget::gpt_6_1_sol_default();
+    let mut zhipu_glm = false;
     if let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) {
         let lower = raw.to_ascii_lowercase();
         match lower.as_str() {
@@ -89,6 +90,15 @@ pub fn resolve_model_target(model: Option<&str>) -> ModelTarget {
                 target.base_url = Some("http://localhost:8000/v1".into());
                 target.wire_protocol = WireProtocol::OpenaiChatCompletions;
             }
+            _ if lower == "glm" || lower.starts_with("glm-") => {
+                // Zhipu GLM speaks the OpenAI-compatible /v4 chat completions
+                // surface and ships a ~1M-token context window.
+                target.provider_id = "zhipu".into();
+                target.model_id = raw.to_owned();
+                target.base_url = Some("https://open.bigmodel.cn/api/paas/v4".into());
+                target.wire_protocol = WireProtocol::OpenaiChatCompletions;
+                zhipu_glm = true;
+            }
             _ if lower.starts_with("claude-") => {
                 target.provider_id = "anthropic".into();
                 target.model_id = raw.to_owned();
@@ -100,7 +110,53 @@ pub fn resolve_model_target(model: Option<&str>) -> ModelTarget {
         }
     }
     apply_protocol_defaults(&mut target, None, None);
+    if zhipu_glm {
+        target.max_context_tokens = 1_000_000;
+        target.max_output_tokens = 32_768;
+    }
     target
+}
+
+/// Collect workspace-relative file paths for the TUI `@file` mention picker.
+///
+/// Walks `root` with `ignore::WalkBuilder` (honors .gitignore, skips hidden
+/// entries and prunes the vendored `.git` / `.harness` / `target` trees) and
+/// returns at most `cap` paths joined with `/`, sorted for stable display.
+/// Per-entry walk errors are skipped; this never fails the caller.
+pub fn workspace_relative_files(root: &Path, cap: usize) -> Vec<String> {
+    let mut files = Vec::new();
+    if cap == 0 {
+        return files;
+    }
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(true)
+        .filter_entry(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !matches!(name, ".git" | ".harness" | "target"))
+        })
+        .build();
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let Some(text) = relative.to_str() else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
+        }
+        files.push(text.replace('\\', "/"));
+        if files.len() >= cap {
+            break;
+        }
+    }
+    files.sort();
+    files
 }
 
 #[cfg(test)]
@@ -113,6 +169,26 @@ mod tests {
         assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share")), PathBuf::from(r"\\server\share"));
         assert_eq!(strip_verbatim_prefix(Path::new(r"C:\plain\path")), PathBuf::from(r"C:\plain\path"));
         assert_eq!(strip_verbatim_prefix(Path::new("/unix/path")), PathBuf::from("/unix/path"));
+    }
+
+    #[test]
+    fn workspace_relative_files_are_capped_sorted_and_pruned() {
+        let temp = std::env::temp_dir().join(format!("athena-picker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(temp.join("src/nested")).unwrap();
+        std::fs::create_dir_all(temp.join("target/debug")).unwrap();
+        std::fs::create_dir_all(temp.join(".harness")).unwrap();
+        std::fs::create_dir_all(temp.join(".git")).unwrap();
+        for relative in ["src/nested/deep.rs", "src/main.rs", "readme.md", "target/debug/junk.rs", ".harness/state.json", ".git/config"] {
+            let path = temp.join(relative);
+            if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).unwrap(); }
+            std::fs::write(path, "x").unwrap();
+        }
+        let files = workspace_relative_files(&temp, 2000);
+        assert_eq!(files, vec!["readme.md", "src/main.rs", "src/nested/deep.rs"], "vendored trees are pruned and output is sorted: {files:?}");
+
+        let capped = workspace_relative_files(&temp, 2);
+        assert_eq!(capped.len(), 2);
+        std::fs::remove_dir_all(&temp).unwrap();
     }
 
     #[test]
@@ -145,5 +221,25 @@ mod tests {
         assert_eq!(sol.wire_protocol, WireProtocol::OpenaiResponses);
         assert_eq!(sol.max_context_tokens, 1_050_000);
         assert_eq!(sol.max_output_tokens, 128_000);
+    }
+
+    #[test]
+    fn resolves_glm_models_to_the_zhipu_openai_compatible_surface() {
+        let glm = resolve_model_target(Some("glm-5.3-flash"));
+        assert_eq!(glm.provider_id, "zhipu");
+        assert_eq!(glm.model_id, "glm-5.3-flash");
+        assert_eq!(glm.wire_protocol, WireProtocol::OpenaiChatCompletions);
+        assert_eq!(glm.base_url.as_deref(), Some("https://open.bigmodel.cn/api/paas/v4"));
+        assert_eq!(glm.max_context_tokens, 1_000_000);
+        assert_eq!(glm.max_output_tokens, 32_768);
+        assert_eq!(glm.preferred_edit_strategy, EditStrategy::Hashline);
+
+        let bare = resolve_model_target(Some("GLM-5.3-Flash"));
+        assert_eq!(bare.provider_id, "zhipu");
+        assert_eq!(bare.model_id, "GLM-5.3-Flash", "the raw id is preserved verbatim");
+        assert_eq!(bare.base_url.as_deref(), Some("https://open.bigmodel.cn/api/paas/v4"));
+
+        let sol_default = resolve_model_target(None);
+        assert_eq!(sol_default.provider_id, "openai", "None keeps the gpt-6.1-sol default");
     }
 }

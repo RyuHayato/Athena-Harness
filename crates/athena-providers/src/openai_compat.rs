@@ -1,11 +1,12 @@
 //! Configurable Chat Completions adapter for local and hosted compatible servers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use async_trait::async_trait;
 use athena_contract::{
     AthenaError, CompactionResult, ContentBlock, DeltaStream, DiscoveredModel,
-    ModelInvocationRequest, ProviderAdapter, StreamDelta, TurnRole, WireProtocol,
+    ModelInvocationRequest, ModelTarget, ProviderAdapter, ReasoningEffort, StreamDelta, TurnRole,
+    WireProtocol,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -25,10 +26,40 @@ impl Default for CompatCapabilities {
     }
 }
 
+/// Provider-specific wire dialect for Chat Completions targets, detected from
+/// the request target so a shared adapter speaks each server's native options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompatDialect {
+    /// Generic OpenAI-compatible server; no provider-specific fields emitted.
+    #[default]
+    Auto,
+    /// Z.ai / Zhipu GLM (e.g. `glm-5.3-flash`): native `thinking` switch,
+    /// recommended sampling defaults, and `reasoning_content` replay.
+    GlmFlash,
+}
+
+impl CompatDialect {
+    /// Z.ai / Zhipu GLM endpoints: a `zhipu`/`zai`/`glm` provider id, or a
+    /// GLM-4/GLM-5 model family id (case-insensitive).
+    pub fn from_target(target: &ModelTarget) -> Self {
+        let provider = target.provider_id.to_ascii_lowercase();
+        let model = target.model_id.to_ascii_lowercase();
+        if matches!(provider.as_str(), "zhipu" | "zai" | "glm")
+            || model.starts_with("glm-5")
+            || model.starts_with("glm-4")
+        {
+            Self::GlmFlash
+        } else {
+            Self::Auto
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OpenaiCompatAdapter {
     client: Client,
     capabilities: CompatCapabilities,
+    sampling: crate::openai_responses::SamplingOptions,
 }
 
 impl OpenaiCompatAdapter {
@@ -36,6 +67,7 @@ impl OpenaiCompatAdapter {
         Self {
             client,
             capabilities: CompatCapabilities::default(),
+            sampling: crate::openai_responses::SamplingOptions::default(),
         }
     }
 
@@ -44,23 +76,37 @@ impl OpenaiCompatAdapter {
         self
     }
 
+    /// Optional sampling overrides. For GLM targets these replace Z.ai's
+    /// recommended defaults; unset fields keep the dialect defaults.
+    pub fn with_sampling(
+        mut self,
+        sampling: crate::openai_responses::SamplingOptions,
+    ) -> Self {
+        self.sampling = sampling;
+        self
+    }
+
     pub fn capabilities(&self) -> CompatCapabilities {
         self.capabilities
     }
 
     pub fn payload(&self, req: &ModelInvocationRequest) -> Result<Value, AthenaError> {
-        payload(req, self.capabilities)
+        let body = payload(req, self.capabilities)?;
+        Ok(apply_glm_thinking_and_sampling(body, req, &self.sampling))
     }
 
     pub async fn stream_with_key(
         &self,
-        req: ModelInvocationRequest,
+        mut req: ModelInvocationRequest,
         key: Option<&str>,
     ) -> Result<DeltaStream, AthenaError> {
         if req.target.wire_protocol != self.wire_protocol() {
             return Err(AthenaError::Config(
                 "Chat Completions adapter requires a Chat Completions target".into(),
             ));
+        }
+        if req.target.base_url.is_none() {
+            req.target.base_url = glm_env_base_url(&req.target);
         }
         let body = self.payload(&req)?;
         let response = crate::transport::post(
@@ -285,10 +331,78 @@ fn normalize_tool_transactions(messages: &mut [Value]) {
     }
 }
 
+/// Apply the GLM-5.x wire defaults onto a built Chat Completions body:
+/// `reasoning_effort` maps onto the native `thinking` switch (`Medium` and up
+/// enable it, `Low` disables it), and Z.ai's recommended sampling defaults
+/// (`temperature: 1.0`, `top_p: 0.95`) ride along whenever reasoning is active,
+/// unless the adapter was configured with explicit overrides.
+fn apply_glm_thinking_and_sampling(
+    mut body: Value,
+    req: &ModelInvocationRequest,
+    sampling: &crate::openai_responses::SamplingOptions,
+) -> Value {
+    if CompatDialect::from_target(&req.target) != CompatDialect::GlmFlash {
+        return body;
+    }
+    match req.target.reasoning_effort {
+        Some(ReasoningEffort::Low) => {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        Some(_) => {
+            body["thinking"] = json!({"type": "enabled"});
+            body["temperature"] = json!(sampling.temperature.unwrap_or(1.0));
+            body["top_p"] = json!(sampling.top_p.unwrap_or(0.95));
+        }
+        None => {}
+    }
+    body
+}
+
+/// Resolve the endpoint for a GLM target without an explicit base URL:
+/// `ZAI_BASE_URL` / `ZHIPU_BASE_URL` first, then the aggregate Chat
+/// Completions override, then Z.ai's official endpoint for zhipu-family
+/// providers so `zai:glm-5.3-flash` works out of the box.
+fn glm_env_base_url(target: &ModelTarget) -> Option<String> {
+    resolve_glm_base_url(target, |name| std::env::var(name).ok())
+}
+
+fn resolve_glm_base_url(
+    target: &ModelTarget,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if CompatDialect::from_target(target) != CompatDialect::GlmFlash {
+        return None;
+    }
+    let configured = |name: &str| {
+        env(name)
+            .map(|base| base.trim().to_owned())
+            .filter(|base| !base.is_empty())
+    };
+    ["ZAI_BASE_URL", "ZHIPU_BASE_URL"]
+        .iter()
+        .find_map(|name| configured(name))
+        .or_else(|| configured("CUSTOM_OPENAI_BASE_URL"))
+        .or_else(|| {
+            match target.provider_id.to_ascii_lowercase().as_str() {
+                "zhipu" | "zai" | "glm" => {
+                    Some("https://open.bigmodel.cn/api/paas/v4".to_owned())
+                }
+                _ => None,
+            }
+        })
+}
+
 pub fn payload(
     req: &ModelInvocationRequest,
     capabilities: CompatCapabilities,
 ) -> Result<Value, AthenaError> {
+    let mut capabilities = capabilities;
+    // GLM replays unsigned reasoning natively through `reasoning_content`, so
+    // multi-turn GLM-5.3-Flash tool chains keep their reasoning continuity
+    // regardless of the adapter-wide capability flags.
+    if CompatDialect::from_target(&req.target) == CompatDialect::GlmFlash {
+        capabilities.supports_reasoning_content = true;
+    }
     let mut messages = Vec::new();
     if !req.static_system_blocks.is_empty() {
         messages.push(json!({"role":"system","content":req.static_system_blocks.iter().map(portable_text).collect::<Vec<_>>().join("\n")}));
@@ -546,7 +660,13 @@ fn tool_from_value(value: &Value, fallback_id: String) -> Option<StreamDelta> {
         .cloned()
         .unwrap_or_else(|| json!({}));
     if let Some(encoded) = args.as_str() {
-        args = serde_json::from_str(encoded).ok()?;
+        // Zero-argument tools from Flash-class servers arrive as "" or "null"
+        // instead of "{}"; repairable near-JSON is fixed deterministically,
+        // and unrepairable text keeps the whole call lossless (ordinary text,
+        // never a tool invocation).
+        args = crate::json_repair::parse_or_repair_tool_json(encoded)
+            .ok()
+            .map(|value| if value.is_null() { json!({}) } else { value })?;
     }
     if !args.is_object() {
         return None;
@@ -580,6 +700,9 @@ pub struct CompatEventParser {
     capabilities: CompatCapabilities,
     fallback: ToolCallFallbackParser,
     calls: BTreeMap<u64, NativeCall>,
+    /// Maps fragment ids to call slots for providers that stream parallel
+    /// `tool_calls` without the OpenAI `index` field.
+    call_slots: HashMap<String, u64>,
     response_id: Option<String>,
     finished: bool,
     finish_reason: Option<String>,
@@ -594,6 +717,7 @@ impl CompatEventParser {
             capabilities,
             fallback: ToolCallFallbackParser::default(),
             calls: BTreeMap::new(),
+            call_slots: HashMap::new(),
             response_id: None,
             finished: false,
             finish_reason: None,
@@ -613,6 +737,49 @@ impl CompatEventParser {
     pub fn with_model(mut self, model_id: &str) -> Self {
         self.pricing = crate::vault::TokenPricing::for_model(model_id);
         self
+    }
+
+    /// Resolve the accumulation slot for one streamed `tool_calls` fragment.
+    ///
+    /// Fragments normally key on the OpenAI `index` field. Some compatible
+    /// servers stream parallel calls without any index: an id-bearing fragment
+    /// without one must open a fresh slot (or resume the id's existing slot)
+    /// instead of silently concatenating its arguments onto call 0. When an
+    /// authoritative index arrives for an id that previously occupied an
+    /// index-less slot, the accumulated state migrates only into an untouched
+    /// index slot, so neither partial state nor a duplicate call survives.
+    fn call_slot_for(&mut self, fragment: &Value) -> u64 {
+        let index = fragment["index"].as_u64();
+        let id = fragment["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if let Some(index) = index {
+            if let Some(id) = &id {
+                if let Some(previous) = self.call_slots.insert(id.clone(), index) {
+                    if previous != index {
+                        if let Some(state) = self.calls.remove(&previous) {
+                            let target = self.calls.entry(index).or_default();
+                            if target.id.is_empty()
+                                && target.name.is_empty()
+                                && target.arguments.is_empty()
+                            {
+                                *target = state;
+                            }
+                        }
+                    }
+                }
+            }
+            return index;
+        }
+        if let Some(slot) = id.as_deref().and_then(|id| self.call_slots.get(id).copied()) {
+            return slot;
+        }
+        let slot = self.calls.keys().next_back().map_or(0, |last| last + 1);
+        if let Some(id) = id {
+            self.call_slots.insert(id, slot);
+        }
+        slot
     }
 
     pub fn parse(&mut self, value: Value) -> Result<Vec<StreamDelta>, AthenaError> {
@@ -716,10 +883,8 @@ impl CompatEventParser {
             }
             if let Some(calls) = delta["tool_calls"].as_array() {
                 for fragment in calls {
-                    let call = self
-                        .calls
-                        .entry(fragment["index"].as_u64().unwrap_or(0))
-                        .or_default();
+                    let key = self.call_slot_for(fragment);
+                    let call = self.calls.entry(key).or_default();
                     // Gemini/LiteLLM/Azure/vLLM resend the complete id and
                     // function name on every chunk; only genuinely new
                     // fragments may append.
@@ -752,6 +917,7 @@ impl CompatEventParser {
                 if !self.finished {
                     self.finished = true;
                     output.extend(self.fallback.finish()?);
+                    self.call_slots.clear();
                     for (index, call) in std::mem::take(&mut self.calls) {
                         if call.name.is_empty() {
                             return Err(AthenaError::Protocol(format!(
@@ -768,7 +934,7 @@ impl CompatEventParser {
                             args: if call.arguments.trim().is_empty() {
                                 json!({})
                             } else {
-                                serde_json::from_str(&call.arguments)?
+                                crate::json_repair::parse_or_repair_tool_json(&call.arguments)?
                             },
                         });
                     }
@@ -1158,6 +1324,326 @@ mod tests {
             name: "lookup".into(),
             args: json!({})
         }));
+    }
+
+    #[test]
+    fn index_less_parallel_tool_calls_never_collapse_into_one_slot() {
+        let mut parser = CompatEventParser::new(CompatCapabilities::default());
+        for (id, name, prefix) in [
+            ("call_a", "fa", "{\"x\":"),
+            ("call_b", "fb", "{\"y\":"),
+        ] {
+            parser
+                .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                    {"id":id,"function":{"name":name,"arguments":prefix}}
+                ]}}]}))
+                .unwrap();
+        }
+        // Interleaved index-less continuations resume their own slot.
+        parser
+            .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"id":"call_b","function":{"arguments":"2}"}}]}}]}))
+            .unwrap();
+        parser
+            .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"id":"call_a","function":{"arguments":"1}"}}]}}]}))
+            .unwrap();
+        let end = parser
+            .parse(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+            .unwrap();
+        assert!(end.contains(&StreamDelta::ToolCall {
+            id: "call_a".into(),
+            name: "fa".into(),
+            args: json!({"x":1})
+        }));
+        assert!(end.contains(&StreamDelta::ToolCall {
+            id: "call_b".into(),
+            name: "fb".into(),
+            args: json!({"y":2})
+        }));
+    }
+
+    #[test]
+    fn late_index_binds_the_id_slot_without_duplicating_state() {
+        let mut parser = CompatEventParser::new(CompatCapabilities::default());
+        parser
+            .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"id":"call_a","function":{"name":"fa","arguments":"{\"x\":"}}]}}]}))
+            .unwrap();
+        parser
+            .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"index":0,"id":"call_a","function":{"arguments":"1}"}}]}}]}))
+            .unwrap();
+        let end = parser
+            .parse(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+            .unwrap();
+        assert!(end.contains(&StreamDelta::ToolCall {
+            id: "call_a".into(),
+            name: "fa".into(),
+            args: json!({"x":1})
+        }));
+    }
+
+    #[test]
+    fn fallback_parser_repairs_flash_class_near_json_arguments() {
+        // A fenced payload with a trailing comma inside the arguments string
+        // dispatches instead of degrading the whole call to plain text.
+        let fenced = "<tool_call>{\"name\":\"write\",\"arguments\":\"```json\\n{\\\"path\\\":\\\"a.rs\\\",}\\n```\"}</tool_call>";
+        let output = parse_tool_calls(fenced).unwrap();
+        assert_eq!(
+            output,
+            vec![StreamDelta::ToolCall {
+                id: "fallback_call_0".into(),
+                name: "write".into(),
+                args: json!({"path":"a.rs"})
+            }]
+        );
+    }
+
+    #[test]
+    fn native_truncated_and_raw_newline_arguments_repair_on_finish() {
+        let mut parser = CompatEventParser::new(CompatCapabilities::default());
+        // The fragment is valid JSON, but the decoded arguments carry a raw
+        // newline inside the string literal — invalid on re-parse.
+        parser
+            .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"index":0,"id":"c1","function":{"name":"write","arguments":"{\"path\":\"a.rs\",\"content\":\"line1\nline2\"}"}}
+            ]}}]}))
+            .unwrap();
+        let end = parser
+            .parse(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+            .unwrap();
+        assert!(end.contains(&StreamDelta::ToolCall {
+            id: "c1".into(),
+            name: "write".into(),
+            args: json!({"path":"a.rs","content":"line1\nline2"})
+        }));
+
+        // Truncation of one closing delimiter balances deterministically.
+        let mut parser = CompatEventParser::new(CompatCapabilities::default());
+        parser
+            .parse(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"index":0,"id":"c2","function":{"name":"read","arguments":"{\"path\":\"a.rs\",\"start_line\":1"}}
+            ]}}]}))
+            .unwrap();
+        let end = parser
+            .parse(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+            .unwrap();
+        assert!(end.contains(&StreamDelta::ToolCall {
+            id: "c2".into(),
+            name: "read".into(),
+            args: json!({"path":"a.rs","start_line":1})
+        }));
+    }
+
+    #[test]
+    fn empty_and_null_argument_strings_dispatch_empty_objects() {
+        let text = concat!(
+            "<tool_call>{\"name\":\"ping\",\"arguments\":\"\"}</tool_call>",
+            "<tool_call>{\"name\":\"pong\",\"arguments\":\"   \"}</tool_call>",
+            "<tool_call>{\"name\":\"pang\",\"arguments\":\"null\"}</tool_call>"
+        );
+        let calls: Vec<_> = parse_tool_calls(text)
+            .unwrap()
+            .into_iter()
+            .filter_map(|delta| match delta {
+                StreamDelta::ToolCall { name, args, .. } => Some((name, args)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("ping".to_owned(), json!({})),
+                ("pong".to_owned(), json!({})),
+                ("pang".to_owned(), json!({})),
+            ]
+        );
+    }
+
+    #[test]
+    fn glm_dialect_detection_covers_providers_and_model_families() {
+        let mut target = ModelTarget::gpt_6_1_sol_default();
+        target.wire_protocol = WireProtocol::OpenaiChatCompletions;
+        for (provider, model, expected) in [
+            ("zhipu", "glm-5.3-flash", CompatDialect::GlmFlash),
+            ("zai", "glm-5.3-flash", CompatDialect::GlmFlash),
+            ("GLM", "glm-5.3-flash", CompatDialect::GlmFlash),
+            ("custom", "glm-5.3-flash", CompatDialect::GlmFlash),
+            ("custom", "GLM-4.6-Air", CompatDialect::GlmFlash),
+            ("custom", "qwen3-32b", CompatDialect::Auto),
+            ("custom", "glmfoo", CompatDialect::Auto),
+        ] {
+            target.provider_id = provider.into();
+            target.model_id = model.into();
+            assert_eq!(CompatDialect::from_target(&target), expected, "{provider}:{model}");
+        }
+    }
+
+    #[test]
+    fn glm_flash_maps_thinking_sampling_and_replays_reasoning() {
+        let turn = |id: &str, role, blocks| ConversationTurn {
+            id: id.into(),
+            parent_id: None,
+            role,
+            blocks,
+            created_at: Utc::now(),
+            pinned: false,
+            folded_into_turn_id: None,
+        };
+        let assistant_thinking = || {
+            turn(
+                "a1",
+                TurnRole::Assistant,
+                vec![
+                    ContentBlock::Thinking {
+                        text: "why".into(),
+                        signature: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "c1".into(),
+                        name: "search".into(),
+                        args: json!({"q":"rust"}),
+                    },
+                ],
+            )
+        };
+        let request = |target: ModelTarget| ModelInvocationRequest {
+            session_id: "glm".into(),
+            target,
+            static_system_blocks: vec![],
+            tools: vec![],
+            turns: vec![
+                assistant_thinking(),
+                // The paired result keeps the tool transaction native.
+                turn(
+                    "r1",
+                    TurnRole::Tool,
+                    vec![ContentBlock::ToolResult {
+                        tool_call_id: "c1".into(),
+                        tool_name: "search".into(),
+                        content: "found".into(),
+                        is_error: false,
+                        cache_control: None,
+                    }],
+                ),
+            ],
+            previous_response_id: None,
+            store: false,
+        };
+        let mut target = ModelTarget::gpt_6_1_sol_default();
+        target.provider_id = "zhipu".into();
+        target.model_id = "glm-5.3-flash".into();
+        target.wire_protocol = WireProtocol::OpenaiChatCompletions;
+
+        // Reasoning active: native thinking switch plus Z.ai sampling defaults.
+        target.reasoning_effort = Some(ReasoningEffort::High);
+        let body = OpenaiCompatAdapter::default().payload(&request(target.clone())).unwrap();
+        assert_eq!(body["thinking"], json!({"type":"enabled"}));
+        assert_eq!(body["temperature"], 1.0);
+        assert_eq!(body["top_p"], 0.95);
+        // Unsigned assistant reasoning replays natively for continuity.
+        assert_eq!(body["messages"][0]["reasoning_content"], "why");
+        assert_eq!(body["messages"][0]["tool_calls"][0]["id"], "c1");
+        assert_eq!(body["messages"][1]["role"], "tool");
+        // Effort maps Xhigh/Max the same way.
+        for effort in [
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::Max,
+        ] {
+            target.reasoning_effort = Some(effort);
+            let body = OpenaiCompatAdapter::default().payload(&request(target.clone())).unwrap();
+            assert_eq!(body["thinking"], json!({"type":"enabled"}), "{effort:?}");
+        }
+
+        // Low effort disables thinking and emits no sampling defaults.
+        target.reasoning_effort = Some(ReasoningEffort::Low);
+        let body = OpenaiCompatAdapter::default().payload(&request(target.clone())).unwrap();
+        assert_eq!(body["thinking"], json!({"type":"disabled"}));
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
+
+        // No effort configured: no GLM-specific fields at all.
+        target.reasoning_effort = None;
+        let body = OpenaiCompatAdapter::default().payload(&request(target.clone())).unwrap();
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("temperature").is_none());
+        // Replay still works: reasoning continuity is effort-independent.
+        assert_eq!(body["messages"][0]["reasoning_content"], "why");
+
+        // Explicit sampling overrides replace the dialect defaults.
+        target.reasoning_effort = Some(ReasoningEffort::High);
+        let body = OpenaiCompatAdapter::default()
+            .with_sampling(crate::openai_responses::SamplingOptions {
+                temperature: Some(0.2),
+                top_p: None,
+                logprobs: None,
+            })
+            .payload(&request(target.clone()))
+            .unwrap();
+        assert_eq!(body["temperature"], 0.2);
+        assert_eq!(body["top_p"], 0.95);
+    }
+
+    /// Test double for the environment lookup: explicit overrides only.
+    fn env_lookup(
+        overrides: Vec<(&'static str, &'static str)>,
+    ) -> impl Fn(&str) -> Option<String> {
+        move |name: &str| {
+            overrides
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    #[test]
+    fn glm_base_url_resolution_prefers_specific_env_then_custom_then_official() {
+        let env = env_lookup;
+        let mut target = ModelTarget::gpt_6_1_sol_default();
+        target.provider_id = "zai".into();
+        target.model_id = "glm-5.3-flash".into();
+        target.wire_protocol = WireProtocol::OpenaiChatCompletions;
+        assert_eq!(
+            resolve_glm_base_url(&target, env(vec![])),
+            Some("https://open.bigmodel.cn/api/paas/v4".to_owned())
+        );
+        assert_eq!(
+            resolve_glm_base_url(&target, env(vec![("ZAI_BASE_URL", "https://api.z.ai/api/paas/v4")])),
+            Some("https://api.z.ai/api/paas/v4".to_owned())
+        );
+        assert_eq!(
+            resolve_glm_base_url(&target, env(vec![("ZHIPU_BASE_URL", "  ")])),
+            Some("https://open.bigmodel.cn/api/paas/v4".to_owned()),
+            "blank ZHIPU_BASE_URL falls through"
+        );
+        // The GLM-specific variables outrank the aggregate custom override.
+        assert_eq!(
+            resolve_glm_base_url(
+                &target,
+                env(vec![
+                    ("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"),
+                    ("CUSTOM_OPENAI_BASE_URL", "http://localhost:8000/v1")
+                ])
+            ),
+            Some("https://open.bigmodel.cn/api/paas/v4".to_owned())
+        );
+        // A GLM model id under a generic provider keeps aggregate behavior
+        // and no implicit official endpoint.
+        target.provider_id = "custom".into();
+        assert_eq!(resolve_glm_base_url(&target, env(vec![])), None);
+        assert_eq!(
+            resolve_glm_base_url(&target, env(vec![("CUSTOM_OPENAI_BASE_URL", "http://localhost:8000/v1")])),
+            Some("http://localhost:8000/v1".to_owned())
+        );
+        // Non-GLM targets never receive a GLM endpoint.
+        target.model_id = "qwen3-32b".into();
+        assert_eq!(
+            resolve_glm_base_url(&target, env(vec![("ZAI_BASE_URL", "https://api.z.ai")])),
+            None
+        );
     }
 
     #[tokio::test]

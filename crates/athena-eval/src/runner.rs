@@ -25,6 +25,13 @@ pub const MAX_CONCURRENCY_CAP: usize = 64;
 /// Maximum distinct failure reasons retained per `EvalCaseReport`.
 pub const MAX_FAILURE_REASONS: usize = 10;
 
+/// Per-task wall-clock budget applied when a suite omits `timeout_secs`.
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 300;
+
+/// Safe floor for a trial's wall-clock budget: a `0s` timeout must never
+/// expire before `create_session` even starts running.
+pub const MIN_TRIAL_TIMEOUT_SECS: u64 = 1;
+
 /// Tunables for [`execute_suite_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvalRunOptions {
@@ -58,11 +65,61 @@ pub struct TrialOutcome {
     pub passed: bool,
     pub duration_ms: u64,
     pub failure_reason: Option<String>,
+    /// Cumulative model usage telemetry reported by the session stream.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+    /// Number of `ToolStarted` tool invocations observed in the trial.
+    pub tool_calls: u64,
+    /// Number of `ToolCompleted` invocations that reported `is_error`.
+    pub tool_errors: u64,
 }
 
 impl TrialOutcome {
-    fn failed(reason: String, duration_ms: u64) -> Self {
-        Self { passed: false, duration_ms, failure_reason: Some(reason) }
+    pub(crate) fn failed(reason: String, duration_ms: u64) -> Self {
+        Self {
+            passed: false,
+            duration_ms,
+            failure_reason: Some(reason),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+            tool_calls: 0,
+            tool_errors: 0,
+        }
+    }
+
+    /// Elapsed milliseconds since `started`, saturating at `u64::MAX`.
+    fn elapsed_ms(started: Instant) -> u64 {
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Per-trial usage/tool telemetry snapshot extracted from a
+/// [`TranscriptCapture`]. Consumed by the extended graders (`MaxToolCalls`,
+/// `MaxCostUsd`, `ZeroToolErrors`) and by artifact summaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TrialTelemetry {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+    pub tool_calls: u64,
+    pub tool_errors: u64,
+}
+
+impl From<&TranscriptCapture> for TrialTelemetry {
+    fn from(capture: &TranscriptCapture) -> Self {
+        Self {
+            input_tokens: capture.input_tokens,
+            output_tokens: capture.output_tokens,
+            cached_tokens: capture.cached_input_tokens,
+            cost_usd: capture.cost_usd,
+            tool_calls: capture.tool_calls,
+            tool_errors: capture.tool_errors,
+        }
     }
 }
 
@@ -80,12 +137,23 @@ impl TrialOutcome {
 /// * delta-only kernels (`Respond`) and turn-only kernels
 ///   (`RespondViaTurn`) each degrade to exactly their own channel.
 ///
+/// Usage and tool telemetry (`StreamDelta::Usage`, `ToolStarted`,
+/// `ToolCompleted`) are **not** dropped: they accumulate into the per-trial
+/// counters surfaced on [`TrialOutcome`] (input/output/cached tokens, cost,
+/// tool calls and tool errors).
+///
 /// [`TranscriptCapture::transcript`] renders completed turns joined by
 /// newlines plus any trailing streamed deltas that no turn consumed.
 #[derive(Default)]
 pub struct TranscriptCapture {
     streaming_buffer: String,
     completed_turns: Vec<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+    cost_usd: f64,
+    tool_calls: u64,
+    tool_errors: u64,
 }
 
 impl TranscriptCapture {
@@ -95,6 +163,32 @@ impl TranscriptCapture {
                 delta: StreamDelta::TextDelta { delta },
                 ..
             } => self.streaming_buffer.push_str(delta),
+            HarnessEvent::StreamDelta {
+                delta:
+                    StreamDelta::Usage {
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                        cost_usd,
+                    },
+                ..
+            } => {
+                // Providers report usage per response; a multi-response trial
+                // therefore sums its per-response reports into trial totals.
+                self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
+                self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
+                self.cached_input_tokens =
+                    self.cached_input_tokens.saturating_add(*cached_input_tokens);
+                self.cost_usd += *cost_usd;
+            }
+            HarnessEvent::ToolStarted { .. } => {
+                self.tool_calls = self.tool_calls.saturating_add(1);
+            }
+            HarnessEvent::ToolCompleted { is_error, .. } => {
+                if *is_error {
+                    self.tool_errors = self.tool_errors.saturating_add(1);
+                }
+            }
             HarnessEvent::TurnAppended { turn, .. } if turn.role == TurnRole::Assistant => {
                 let mut turn_text = String::new();
                 for block in &turn.blocks {
@@ -136,13 +230,54 @@ impl TranscriptCapture {
     pub fn is_empty(&self) -> bool {
         self.completed_turns.is_empty() && self.streaming_buffer.is_empty()
     }
+
+    /// Cumulative `StreamDelta::Usage` input tokens.
+    pub fn input_tokens(&self) -> u64 {
+        self.input_tokens
+    }
+
+    /// Cumulative `StreamDelta::Usage` output tokens.
+    pub fn output_tokens(&self) -> u64 {
+        self.output_tokens
+    }
+
+    /// Cumulative `StreamDelta::Usage` cached input tokens.
+    pub fn cached_input_tokens(&self) -> u64 {
+        self.cached_input_tokens
+    }
+
+    /// Cumulative `StreamDelta::Usage` cost in USD.
+    pub fn cost_usd(&self) -> f64 {
+        self.cost_usd
+    }
+
+    /// Number of `ToolStarted` tool invocations observed.
+    pub fn tool_calls(&self) -> u64 {
+        self.tool_calls
+    }
+
+    /// Number of `ToolCompleted` invocations that reported `is_error`.
+    pub fn tool_errors(&self) -> u64 {
+        self.tool_errors
+    }
 }
 
-fn outcome(started: Instant, failure: Option<String>) -> TrialOutcome {
+fn outcome(
+    started: Instant,
+    failure: Option<String>,
+    capture: Option<&TranscriptCapture>,
+) -> TrialOutcome {
+    let telemetry = capture.map_or_else(TrialTelemetry::default, TrialTelemetry::from);
     TrialOutcome {
         passed: failure.is_none(),
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        duration_ms: TrialOutcome::elapsed_ms(started),
         failure_reason: failure,
+        input_tokens: telemetry.input_tokens,
+        output_tokens: telemetry.output_tokens,
+        cached_tokens: telemetry.cached_tokens,
+        cost_usd: telemetry.cost_usd,
+        tool_calls: telemetry.tool_calls,
+        tool_errors: telemetry.tool_errors,
     }
 }
 
@@ -174,17 +309,62 @@ pub async fn run_single_trial_with_options(
     trial_idx: usize,
     auto_approve: bool,
 ) -> TrialOutcome {
+    run_single_trial_recorded(kernel, &task, trial_idx, auto_approve, &[], false)
+        .await
+        .outcome
+}
+
+/// Rich-result internal trial record: everything the extended graders and
+/// the artifact recorder need beyond the plain [`TrialOutcome`].
+pub(crate) struct RecordedTrial {
+    /// Pass/fail + duration + telemetry (base **and** extended assertions
+    /// folded into the verdict).
+    pub outcome: TrialOutcome,
+    /// Deduplicated assistant transcript.
+    pub transcript: String,
+    /// Per-assertion results: contract assertions first (spec order), then
+    /// every extended assertion (spec order).
+    pub assertion_outcomes: Vec<grader::AssertionOutcome>,
+    /// `git add -A` + `git diff HEAD` captured inside the sandbox before
+    /// cleanup. `None` when not requested, the baseline is unavailable, or a
+    /// git step failed.
+    pub patch: Option<String>,
+}
+
+fn failed_record(started: Instant, reason: String) -> RecordedTrial {
+    RecordedTrial {
+        outcome: TrialOutcome::failed(reason, TrialOutcome::elapsed_ms(started)),
+        transcript: String::new(),
+        assertion_outcomes: Vec::new(),
+        patch: None,
+    }
+}
+
+/// Execute one isolated trial and record everything about it: the plain
+/// [`run_single_trial_with_options`] pipeline plus, optionally, extended
+/// assertion grading (with live sandbox + telemetry context) and a
+/// `git diff HEAD` workspace patch captured before sandbox cleanup.
+pub(crate) async fn run_single_trial_recorded(
+    kernel: Arc<dyn HarnessKernel>,
+    task: &EvalTaskSpec,
+    trial_idx: usize,
+    auto_approve: bool,
+    extra_assertions: &[crate::extended_grader::ExtendedAssertion],
+    capture_patch: bool,
+) -> RecordedTrial {
     let started = Instant::now();
     let trial_id = format!("{}::trial-{trial_idx}-{}", task.id, uuid::Uuid::new_v4().simple());
     tracing::debug!(trial_id = %trial_id, "trial starting");
 
     let sandbox = match TrialSandbox::create().await {
         Ok(sandbox) => sandbox,
-        Err(err) => return outcome(started, Some(format!("sandbox creation failed: {err}"))),
+        Err(err) => {
+            return failed_record(started, format!("sandbox creation failed: {err}"));
+        }
     };
 
     if let Err(err) = sandbox.materialize_seeds(&task.seed_files).await {
-        return outcome(started, Some(format!("seed materialization failed: {err}")));
+        return failed_record(started, format!("seed materialization failed: {err}"));
     }
     // Baseline is best-effort; a missing git binary never fails the trial.
     let _ = sandbox.init_git_baseline().await;
@@ -193,7 +373,7 @@ pub async fn run_single_trial_with_options(
         .target
         .clone()
         .unwrap_or_else(ModelTarget::gpt_6_1_sol_default);
-    let timeout = Duration::from_secs(task.timeout_secs.max(1));
+    let timeout = Duration::from_secs(task.timeout_secs.max(MIN_TRIAL_TIMEOUT_SECS));
 
     // The session handle is retained OUTSIDE the timed future through this
     // slot: when the timeout fires, the dropped future closes the stream (the
@@ -236,7 +416,7 @@ pub async fn run_single_trial_with_options(
             // Clean, explicit close: the `EventStream` is finished before the
             // session handle and the sandbox are released.
             drop(stream);
-            Ok(capture.into_transcript())
+            Ok(capture)
         }
     };
 
@@ -244,30 +424,53 @@ pub async fn run_single_trial_with_options(
         *slot.lock().expect("session slot mutex poisoned") = None;
     };
 
-    let transcript = match tokio::time::timeout(timeout, run).await {
+    let capture = match tokio::time::timeout(timeout, run).await {
         Err(_elapsed) => {
             release_session(&session_slot);
-            return outcome(
+            return failed_record(
                 started,
-                Some(format!("trial timed out after {}s", timeout.as_secs())),
+                format!("trial timed out after {}s", timeout.as_secs()),
             );
         }
         Ok(Err(err)) => {
             release_session(&session_slot);
-            return outcome(started, Some(format!("session error: {err}")));
+            return failed_record(started, format!("session error: {err}"));
         }
-        Ok(Ok(transcript)) => transcript,
+        Ok(Ok(capture)) => capture,
     };
     release_session(&session_slot);
+    let transcript = capture.transcript();
 
     // A task that budgets T seconds overall cannot afford a 30s verification
     // command: bound grader commands by the tighter of the default grader
     // timeout and the task's own timeout budget.
     let grader_command_timeout = grader::DEFAULT_GRADER_COMMAND_TIMEOUT
-        .min(Duration::from_secs(task.timeout_secs.max(1)));
-    let outcomes =
-        grader::grade_assertions_with_timeout(&sandbox, &transcript, &task.assertions, grader_command_timeout)
-            .await;
+        .min(Duration::from_secs(task.timeout_secs.max(MIN_TRIAL_TIMEOUT_SECS)));
+    let mut outcomes = grader::grade_assertions_with_timeout(
+        &sandbox,
+        &transcript,
+        &task.assertions,
+        grader_command_timeout,
+    )
+    .await;
+    if !extra_assertions.is_empty() {
+        let telemetry = TrialTelemetry::from(&capture);
+        outcomes.extend(
+            crate::extended_grader::grade_extended_assertions(
+                &sandbox,
+                &transcript,
+                &telemetry,
+                extra_assertions,
+                grader_command_timeout,
+            )
+            .await,
+        );
+    }
+    let patch = if capture_patch {
+        sandbox.capture_workspace_patch().await
+    } else {
+        None
+    };
     let failures: Vec<String> = outcomes
         .iter()
         .filter(|o| !o.passed)
@@ -279,7 +482,12 @@ pub async fn run_single_trial_with_options(
     } else {
         Some(failures.join("; "))
     };
-    outcome(started, failure)
+    RecordedTrial {
+        outcome: outcome(started, failure, Some(&capture)),
+        transcript,
+        assertion_outcomes: outcomes,
+        patch,
+    }
 }
 
 fn aggregate_case(task_id: &str, outcomes: &[TrialOutcome], k: usize) -> EvalCaseReport {
@@ -354,9 +562,8 @@ pub async fn execute_suite_with_options(
     let semaphore = Arc::new(Semaphore::new(max_concurrency));
 
     let task_ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
-    let task_count = tasks.len();
 
-    let mut handles = Vec::with_capacity(task_count * trials);
+    let mut handles = Vec::with_capacity(task_ids.len() * trials);
     for task in tasks {
         let task = Arc::new(task);
         for trial_idx in 0..trials {
@@ -374,7 +581,19 @@ pub async fn execute_suite_with_options(
         }
     }
 
-    let mut per_task: Vec<Vec<TrialOutcome>> = (0..task_count).map(|_| Vec::new()).collect();
+    Ok(aggregate_joined_handles(&task_ids, handles, trials, k).await)
+}
+
+/// Join per-trial handles (spawn order: `trials` consecutive outcomes per
+/// task) and aggregate them into a suite report. Shared by the plain and
+/// extended suite runners.
+pub(crate) async fn aggregate_joined_handles(
+    task_ids: &[String],
+    handles: Vec<tokio::task::JoinHandle<TrialOutcome>>,
+    trials: usize,
+    k: usize,
+) -> EvalSuiteReport {
+    let mut per_task: Vec<Vec<TrialOutcome>> = (0..task_ids.len()).map(|_| Vec::new()).collect();
     for (idx, handle) in handles.into_iter().enumerate() {
         let task_idx = idx / trials;
         let outcome = match handle.await {
@@ -394,13 +613,13 @@ pub async fn execute_suite_with_options(
     let mean_pass_at_k = mean(&cases.iter().map(|c| c.pass_at_k).collect::<Vec<_>>());
     let mean_pass_hat_k = mean(&cases.iter().map(|c| c.pass_hat_k).collect::<Vec<_>>());
 
-    Ok(EvalSuiteReport {
+    EvalSuiteReport {
         k,
         cases,
         mean_pass_at_1,
         mean_pass_at_k,
         mean_pass_hat_k,
-    })
+    }
 }
 
 fn fmt_pct(value: f64) -> String {
@@ -492,7 +711,38 @@ pub fn render_markdown_report(report: &EvalSuiteReport) -> String {
 ///
 /// Assertion tags follow the contract's serde `type` tags: `exit_code_zero`,
 /// `file_contains`, `file_exists`, `response_contains`.
+///
+/// `timeout_secs` defaults to [`DEFAULT_TASK_TIMEOUT_SECS`] when absent; an
+/// explicit `timeout_secs: 0` is treated as *unset* (a mistyped budget) and
+/// normalized to the same default — a 0s wall clock would expire before
+/// `create_session` even starts. The runtime additionally clamps every
+/// budget to [`MIN_TRIAL_TIMEOUT_SECS`].
 pub fn parse_suite_json(raw: &str) -> Result<Vec<EvalTaskSpec>, AthenaError> {
+    let task_items = suite_task_items(raw)?;
+    let mut tasks = Vec::with_capacity(task_items.len());
+    for (idx, item) in task_items.into_iter().enumerate() {
+        let Value::Object(mut map) = item else {
+            return Err(AthenaError::Config(format!(
+                "task at index {idx} must be a JSON object"
+            )));
+        };
+        map.entry("id".to_string())
+            .or_insert_with(|| Value::String(format!("task-{}", idx + 1)));
+        map.entry("timeout_secs".to_string())
+            .or_insert(Value::from(DEFAULT_TASK_TIMEOUT_SECS));
+        let mut task: EvalTaskSpec = serde_json::from_value(Value::Object(map))?;
+        if task.timeout_secs == 0 {
+            task.timeout_secs = DEFAULT_TASK_TIMEOUT_SECS;
+        }
+        tasks.push(task);
+    }
+    Ok(tasks)
+}
+
+/// Extract the raw task JSON items from a suite document: either a bare
+/// array or an object `{"tasks": [...]}`. Empty suites are rejected. Shared
+/// by [`parse_suite_json`] and the extended suite parser.
+pub(crate) fn suite_task_items(raw: &str) -> Result<Vec<Value>, AthenaError> {
     let mut value: Value = serde_json::from_str(raw)?;
     let task_items = match value {
         Value::Array(items) => items,
@@ -513,21 +763,7 @@ pub fn parse_suite_json(raw: &str) -> Result<Vec<EvalTaskSpec>, AthenaError> {
     if task_items.is_empty() {
         return Err(AthenaError::Config("suite JSON contains no tasks".to_string()));
     }
-    let mut tasks = Vec::with_capacity(task_items.len());
-    for (idx, item) in task_items.into_iter().enumerate() {
-        let Value::Object(mut map) = item else {
-            return Err(AthenaError::Config(format!(
-                "task at index {idx} must be a JSON object"
-            )));
-        };
-        map.entry("id".to_string())
-            .or_insert_with(|| Value::String(format!("task-{}", idx + 1)));
-        map.entry("timeout_secs".to_string())
-            .or_insert(Value::from(300u64));
-        let task: EvalTaskSpec = serde_json::from_value(Value::Object(map))?;
-        tasks.push(task);
-    }
-    Ok(tasks)
+    Ok(task_items)
 }
 
 #[cfg(test)]
@@ -540,6 +776,12 @@ mod tests {
             passed,
             duration_ms,
             failure_reason: reason.map(str::to_string),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+            tool_calls: 0,
+            tool_errors: 0,
         }
     }
 
@@ -680,6 +922,112 @@ mod tests {
         let capture = TranscriptCapture::default();
         assert!(capture.is_empty());
         assert_eq!(capture.transcript(), "");
+        assert_eq!(capture.input_tokens(), 0);
+        assert_eq!(capture.output_tokens(), 0);
+        assert_eq!(capture.cached_input_tokens(), 0);
+        assert_eq!(capture.cost_usd(), 0.0);
+        assert_eq!(capture.tool_calls(), 0);
+        assert_eq!(capture.tool_errors(), 0);
+    }
+
+    fn usage_delta(input: u64, output: u64, cached: u64, cost: f64) -> HarnessEvent {
+        HarnessEvent::StreamDelta {
+            session_id: "t".to_string(),
+            delta: StreamDelta::Usage {
+                input_tokens: input,
+                output_tokens: output,
+                cached_input_tokens: cached,
+                cost_usd: cost,
+            },
+            timestamp: Utc::now(),
+        }
+    }
+
+    fn tool_started_event(call_id: &str) -> HarnessEvent {
+        HarnessEvent::ToolStarted {
+            session_id: "t".to_string(),
+            call_id: call_id.to_string(),
+            tool_name: "shell".to_string(),
+            timestamp: Utc::now(),
+        }
+    }
+
+    fn tool_completed_event(call_id: &str, is_error: bool) -> HarnessEvent {
+        HarnessEvent::ToolCompleted {
+            session_id: "t".to_string(),
+            call_id: call_id.to_string(),
+            tool_name: "shell".to_string(),
+            is_error,
+            duration_ms: 5,
+            timestamp: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn transcript_capture_accumulates_usage_and_tool_telemetry() {
+        // Usage deltas are per-response reports: totals accumulate across the
+        // trial. Tool calls count `ToolStarted`; errors count only
+        // `ToolCompleted` events flagged `is_error`.
+        let mut capture = TranscriptCapture::default();
+        capture.record(&usage_delta(100, 20, 60, 0.01));
+        capture.record(&usage_delta(50, 30, 10, 0.005));
+        capture.record(&tool_started_event("call-1"));
+        capture.record(&tool_started_event("call-2"));
+        capture.record(&tool_started_event("call-3"));
+        capture.record(&tool_completed_event("call-1", false));
+        capture.record(&tool_completed_event("call-2", true));
+        capture.record(&tool_started_event("call-4"));
+        capture.record(&text_delta("done"));
+
+        assert_eq!(capture.input_tokens(), 150);
+        assert_eq!(capture.output_tokens(), 50);
+        assert_eq!(capture.cached_input_tokens(), 70);
+        assert!((capture.cost_usd() - 0.015).abs() < 1e-12);
+        assert_eq!(capture.tool_calls(), 4);
+        assert_eq!(capture.tool_errors(), 1);
+
+        let telemetry = TrialTelemetry::from(&capture);
+        assert_eq!(telemetry.input_tokens, 150);
+        assert_eq!(telemetry.cached_tokens, 70);
+        assert_eq!(telemetry.tool_calls, 4);
+        assert_eq!(telemetry.tool_errors, 1);
+    }
+
+    #[test]
+    fn outcome_carries_capture_telemetry_into_trial_outcome() {
+        let started = Instant::now();
+        let mut capture = TranscriptCapture::default();
+        capture.record(&usage_delta(7, 3, 2, 0.25));
+        capture.record(&tool_started_event("call-1"));
+        capture.record(&tool_completed_event("call-1", true));
+
+        let passed = outcome(started, None, Some(&capture));
+        assert!(passed.passed);
+        assert_eq!(passed.input_tokens, 7);
+        assert_eq!(passed.output_tokens, 3);
+        assert_eq!(passed.cached_tokens, 2);
+        assert!((passed.cost_usd - 0.25).abs() < 1e-12);
+        assert_eq!(passed.tool_calls, 1);
+        assert_eq!(passed.tool_errors, 1);
+
+        // Early failure paths (no capture) must still carry zeroed telemetry.
+        let failed = outcome(started, Some("boom".to_string()), None);
+        assert!(!failed.passed);
+        assert_eq!(failed.tool_calls, 0);
+        assert_eq!(failed.cost_usd, 0.0);
+    }
+
+    #[test]
+    fn parse_suite_json_normalizes_zero_timeout_to_default() {
+        let raw = r#"[
+            {"id": "zero-budget", "prompt": "p", "timeout_secs": 0},
+            {"id": "explicit", "prompt": "p", "timeout_secs": 7}
+        ]"#;
+        let tasks = parse_suite_json(raw).expect("parse");
+        // `timeout_secs: 0` would expire before create_session even starts;
+        // it is treated as unset and normalized to the default budget.
+        assert_eq!(tasks[0].timeout_secs, DEFAULT_TASK_TIMEOUT_SECS);
+        assert_eq!(tasks[1].timeout_secs, 7);
     }
 
     #[test]

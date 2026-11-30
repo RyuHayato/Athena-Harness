@@ -1,4 +1,5 @@
-//! Deterministic extraction of explicit preferences and verified recoveries.
+//! Deterministic extraction of explicit preferences, repository architecture
+//! conventions, and verified compiler-diagnostic recoveries.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -9,6 +10,7 @@ use athena_contract::{
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 
+use crate::graph::extract_file_paths;
 use crate::store::validate_entry;
 use crate::AthenaMemoryStore;
 
@@ -42,8 +44,33 @@ fn entry(
     }
 }
 
+/// Split on sentence punctuation only when it ends a word, so versions like
+/// `cargo clippy 0.29` or `rust 1.75.0` stay inside a single statement.
+fn sentences(line: &str) -> Vec<&str> {
+    let mut statements = Vec::new();
+    let mut start = 0;
+    for (index, ch) in line.char_indices() {
+        if matches!(ch, '.' | '!' | '?') {
+            let after = index + ch.len_utf8();
+            if line[after..].is_empty() || line[after..].starts_with(char::is_whitespace) {
+                statements.push(&line[start..=index]);
+                start = after;
+            }
+        }
+    }
+    if start < line.len() {
+        statements.push(&line[start..]);
+    }
+    statements
+}
+
 fn preference(statement: &str) -> Option<(String, String)> {
     let normalized = statement.trim().trim_matches(['-', '*', '+', ' ']);
+    let normalized = normalized.strip_suffix(['.', '!', '?']).unwrap_or(normalized);
+    let normalized = normalized.trim_end();
+    if normalized.is_empty() {
+        return None;
+    }
     let lower = normalized.to_ascii_lowercase();
     let directive = ["always use ", "prefer ", "never run "]
         .into_iter()
@@ -57,6 +84,49 @@ fn preference(statement: &str) -> Option<(String, String)> {
         format!("preference/{}", key_subject.to_lowercase()),
         normalized.to_owned(),
     ))
+}
+
+/// Explicit repository architecture conventions, e.g. `"In this repo, …"`,
+/// `"Architecture rule: …"`, `"Never modify …"`, `"Protected path: …"`.
+fn architecture_rule(statement: &str) -> Option<(String, String)> {
+    let normalized = statement.trim().trim_matches(['-', '*', '+', ' ']);
+    let normalized = normalized.strip_suffix(['.', '!', '?']).unwrap_or(normalized);
+    let normalized = normalized.trim_end();
+    if normalized.is_empty() {
+        return None;
+    }
+    let lower = normalized.to_ascii_lowercase();
+    const DIRECTIVES: [(&str, &str); 4] = [
+        ("in this repo, ", "architecture/"),
+        ("architecture rule: ", "architecture/"),
+        ("never modify ", "architecture/never modify "),
+        ("protected path: ", "protected/"),
+    ];
+    let (directive, prefix) = DIRECTIVES
+        .into_iter()
+        .find(|(directive, _)| lower.starts_with(directive))?;
+    let subject = normalized[directive.len()..].trim();
+    if subject.is_empty() || subject.chars().count() > 240 {
+        return None;
+    }
+    let key_subject = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some((format!("{prefix}{key_subject}"), normalized.to_owned()))
+}
+
+/// One typed fact extracted from a user statement, preference rules first.
+fn explicit_rule(statement: &str) -> Option<(MemoryCategory, String, String)> {
+    if let Some((key, content)) = preference(statement) {
+        return Some((MemoryCategory::UserPreference, key, content));
+    }
+    let (key, content) = architecture_rule(statement)?;
+    Some((MemoryCategory::ArchitectureFact, key, content))
+}
+
+fn is_edit_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["edit", "write", "patch", "apply", "replace"]
+        .into_iter()
+        .any(|marker| lower.contains(marker))
 }
 
 fn tool_text(block: &ContentBlock) -> Option<(&str, bool, &str)> {
@@ -80,17 +150,11 @@ fn curate_entries(
     for turn in turns.iter().filter(|turn| turn.role == TurnRole::User) {
         for block in &turn.blocks {
             if let ContentBlock::Text { text, .. } = block {
-                for statement in text.lines().flat_map(|line| line.split(['.', '!', '?'])) {
-                    if let Some((key, content)) = preference(statement) {
-                        let candidate = entry(
-                            workspace,
-                            session_id,
-                            MemoryCategory::UserPreference,
-                            key.clone(),
-                            content,
-                        );
+                for statement in text.lines().flat_map(|line| sentences(line)) {
+                    if let Some((category, key, content)) = explicit_rule(statement) {
+                        let candidate = entry(workspace, session_id, category, key.clone(), content);
                         if validate_entry(&candidate).is_ok() {
-                            entries.insert((MemoryCategory::UserPreference as u8, key), candidate);
+                            entries.insert((category as u8, key), candidate);
                         }
                     }
                 }
@@ -128,11 +192,6 @@ fn curate_entries(
                     _ => None,
                 })
                 .next_back();
-            let category = if command.is_some() {
-                MemoryCategory::CommandRecipe
-            } else {
-                MemoryCategory::BugPostmortem
-            };
             let summarize = |text: &str, max_chars: usize| {
                 let mut result = text.chars().take(max_chars).collect::<String>();
                 if text.chars().count() > max_chars {
@@ -140,11 +199,66 @@ fn curate_entries(
                 }
                 result
             };
-            let key = command.as_ref().map_or_else(
-                || format!("recovery/{tool_name}/{}", summarize(error_text.trim(), 64)),
-                |command| format!("recipe/{tool_name}/{}", summarize(command.trim(), 120)),
-            );
-            let content = if let Some(command) = command {
+            // A compiler-diagnostic chain is a postmortem keyed to the file it
+            // concerns, even when the recovery happened to run a command.
+            let diagnostic = error_text.contains("Diagnostic error:");
+            let diagnostic_file = if diagnostic {
+                extract_file_paths(error_text).into_iter().next()
+            } else {
+                None
+            };
+            let category = if diagnostic {
+                MemoryCategory::BugPostmortem
+            } else if command.is_some() {
+                MemoryCategory::CommandRecipe
+            } else {
+                MemoryCategory::BugPostmortem
+            };
+            let key = if let Some(path) = &diagnostic_file {
+                format!("postmortem/{path}")
+            } else if diagnostic {
+                format!("postmortem/{tool_name}")
+            } else {
+                command.as_ref().map_or_else(
+                    || format!("recovery/{tool_name}/{}", summarize(error_text.trim(), 64)),
+                    |command| format!("recipe/{tool_name}/{}", summarize(command.trim(), 120)),
+                )
+            };
+            let content = if diagnostic {
+                let edit_tool = turns[error_index + 1..=success_index]
+                    .iter()
+                    .flat_map(|turn| turn.blocks.iter())
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolUse { name, .. } if is_edit_tool(name) => {
+                            Some(name.as_str())
+                        }
+                        _ => None,
+                    })
+                    .next_back();
+                let location = diagnostic_file.as_deref().unwrap_or(tool_name);
+                match (edit_tool, command) {
+                    (Some(edit_tool), Some(command)) => format!(
+                        "Diagnostic error in {location}: {}\nRecovered after a {edit_tool} edit, verified with: {command}\nSuccessful result: {}",
+                        summarize(error_text.trim(), 400),
+                        summarize(success_text.trim(), 500)
+                    ),
+                    (Some(edit_tool), None) => format!(
+                        "Diagnostic error in {location}: {}\nRecovered after a {edit_tool} edit; a later {tool_name} invocation succeeded: {}",
+                        summarize(error_text.trim(), 400),
+                        summarize(success_text.trim(), 500)
+                    ),
+                    (None, Some(command)) => format!(
+                        "Diagnostic error in {location}: {}\nThe verified recovery was: {command}\nSuccessful result: {}",
+                        summarize(error_text.trim(), 400),
+                        summarize(success_text.trim(), 500)
+                    ),
+                    (None, None) => format!(
+                        "Diagnostic error in {location}: {}\nA later invocation succeeded: {}",
+                        summarize(error_text.trim(), 400),
+                        summarize(success_text.trim(), 500)
+                    ),
+                }
+            } else if let Some(command) = command {
                 format!(
                     "After {tool_name} failed with: {}\nThe verified recovery was: {command}\nSuccessful result: {}",
                     summarize(error_text.trim(), 400),
@@ -169,8 +283,11 @@ fn curate_entries(
 }
 
 impl AthenaMemoryStore {
-    /// Extract explicit user preferences and tool recoveries from a completed
-    /// conversation. Identical inputs produce stable IDs and atomic updates.
+    /// Extract explicit user preferences, repository architecture conventions,
+    /// and tool recoveries (including compiler-diagnostic postmortems) from a
+    /// completed conversation. Identical inputs produce stable IDs and atomic
+    /// updates; postmortems gain `fixes` edges to recovered recipes and
+    /// `relates_to` edges to entries referencing the same files.
     pub async fn curate_from_turns(
         &self,
         workspace: Option<&Path>,
@@ -179,7 +296,32 @@ impl AthenaMemoryStore {
     ) -> Result<Vec<String>, AthenaError> {
         let entries = curate_entries(workspace, session_id, turns);
         let ids = entries.iter().map(|entry| entry.id.clone()).collect();
-        self.import_entries(entries).await?;
+        self.import_entries(entries.clone()).await?;
+        for postmortem in entries
+            .iter()
+            .filter(|entry| entry.category == MemoryCategory::BugPostmortem)
+        {
+            // Content-only extraction: keys like `postmortem/<path>` are
+            // labels and would corrupt the referenced-path set.
+            let paths = extract_file_paths(&postmortem.content);
+            if paths.is_empty() {
+                continue;
+            }
+            for other in entries.iter().filter(|entry| entry.id != postmortem.id) {
+                let shared = extract_file_paths(&other.content)
+                    .into_iter()
+                    .any(|path| paths.contains(&path));
+                if shared {
+                    let relation = if other.category == MemoryCategory::CommandRecipe {
+                        "fixes"
+                    } else {
+                        "relates_to"
+                    };
+                    self.link_entries(&postmortem.id, &other.id, relation, 1.0)
+                        .await?;
+                }
+            }
+        }
         Ok(ids)
     }
 }
@@ -199,6 +341,32 @@ mod tests {
             pinned: false,
             folded_into_turn_id: None,
         }
+    }
+
+    #[test]
+    fn version_numbers_stay_inside_single_preferences() {
+        let entries = curate_entries(
+            None,
+            "session-split",
+            &[turn(
+                TurnRole::User,
+                vec![ContentBlock::Text {
+                    text: "Always use rustfmt. Prefer cargo clippy 0.29 on this workspace."
+                        .into(),
+                    cache_control: None,
+                }],
+            )],
+        );
+        let preferred = entries
+            .iter()
+            .find(|entry| entry.key.starts_with("preference/cargo"))
+            .unwrap();
+        assert!(preferred.content.contains("0.29"), "{}", preferred.content);
+        assert!(!entries.iter().any(|entry| entry.content.trim() == "29"));
+        // Punctuation that ends a word still splits statements.
+        assert_eq!(sentences("Stop. Start").len(), 2);
+        assert_eq!(sentences("rust 1.75.0 and clippy 0.29").len(), 1);
+        assert_eq!(sentences("Just a period. Another! Third? Done").len(), 4);
     }
 
     #[tokio::test]

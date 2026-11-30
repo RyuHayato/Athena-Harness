@@ -5,13 +5,38 @@ use reqwest::{Client, Response};
 use serde_json::Value;
 use std::time::Duration;
 
+/// `Some(skip)` when `path` starts with a `/vN/` version prefix; `skip` is the
+/// length of the stripped `/vN` head, so the remainder keeps its leading `/`.
+fn version_prefix_len(path: &str) -> Option<usize> {
+    let rest = path.strip_prefix('/')?;
+    let digits = rest.strip_prefix('v')?;
+    let end = digits
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(digits.len());
+    if end == 0 || !rest[1 + end..].starts_with('/') {
+        return None;
+    }
+    Some(2 + end)
+}
+
 pub fn endpoint(base: &str, path: &str) -> String {
     let base = base.trim_end_matches('/');
-    if base.ends_with("/v1") && path.starts_with("/v1/") {
-        format!("{base}{}", &path[3..])
-    } else {
-        format!("{base}{path}")
+    // When the base already carries a version segment (`/v1`, `/v4`), the
+    // leading `/vN` of the wire path would duplicate it: `{base}/v1` plus
+    // `/v1/chat/completions` and `{base}/api/paas/v4` plus
+    // `/v1/chat/completions` must both join to `.../chat/completions`, while
+    // a bare host still keeps the full path.
+    let versioned_base = base.rsplit('/').next().is_some_and(|segment| {
+        segment.len() > 1
+            && segment.starts_with('v')
+            && segment[1..].bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if versioned_base {
+        if let Some(skip) = version_prefix_len(path) {
+            return format!("{base}{}", &path[skip..]);
+        }
     }
+    format!("{base}{path}")
 }
 
 /// Shared client defaults: bounded connect/read-idle latency and keepalive,
@@ -40,18 +65,32 @@ pub(crate) fn env_base_url(protocol: WireProtocol) -> Option<String> {
         .filter(|base| !base.is_empty())
 }
 
-/// Accept both RFC 9110 HTTP dates and integer delay seconds.
+/// A hostile or misconfigured `Retry-After` never parks a credential pool
+/// longer than one hour; the rotating retry loop re-probes sooner anyway.
+const MAX_RETRY_AFTER_SECS: u64 = 3_600;
+const MAX_RETRY_AFTER_SECS_F64: f64 = 3_600.0;
+
+/// Accept RFC 9110 HTTP dates and integer or decimal delay seconds. Surrounding
+/// whitespace is ignored, a positive fractional second rounds up (truncating it
+/// would authorize a retry too soon), and absurd values clamp safely.
 pub fn retry_after(value: &str) -> Option<u64> {
-    value.trim().parse().ok().or_else(|| {
-        // An HTTP date denotes the earliest retry instant. Truncating a
-        // positive fractional second would authorize a retry too soon.
-        DateTime::parse_from_rfc2822(value.trim()).ok().map(|date| {
-            (date.with_timezone(&Utc) - Utc::now())
-                .to_std()
-                .map_or(0, |delay| {
-                    delay.as_secs() + u64::from(delay.subsec_nanos() > 0)
-                })
-        })
+    let trimmed = value.trim();
+    if let Ok(seconds) = trimmed.parse::<f64>() {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return None;
+        }
+        let clamped = seconds.ceil().min(MAX_RETRY_AFTER_SECS_F64);
+        return Some(clamped as u64);
+    }
+    // An HTTP date denotes the earliest retry instant. Truncating a
+    // positive fractional second would authorize a retry too soon.
+    DateTime::parse_from_rfc2822(trimmed).ok().map(|date| {
+        (date.with_timezone(&Utc) - Utc::now())
+            .to_std()
+            .map_or(0, |delay| {
+                let secs = delay.as_secs() + u64::from(delay.subsec_nanos() > 0);
+                secs.min(MAX_RETRY_AFTER_SECS)
+            })
     })
 }
 
@@ -211,8 +250,41 @@ mod tests {
             endpoint("http://localhost/v1/", "/v1/responses"),
             "http://localhost/v1/responses"
         );
+        // A versioned base never duplicates its version prefix, whatever
+        // version the wire path uses; bare hosts keep the full path.
+        assert_eq!(
+            endpoint("https://open.bigmodel.cn/api/paas/v4", "/v1/chat/completions"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://api.z.ai/api/paas/v4/", "/v1/chat/completions"),
+            "https://api.z.ai/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            endpoint("http://127.0.0.1:8000", "/v1/chat/completions"),
+            "http://127.0.0.1:8000/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://api.openai.com", "/v1/responses"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(endpoint("http://localhost/v1", "/v1/responses"), "http://localhost/v1/responses");
         assert_eq!(retry_after("12"), Some(12));
+        assert_eq!(retry_after("  12  "), Some(12));
+        assert_eq!(retry_after("1.5"), Some(2));
+        assert_eq!(retry_after("0.1"), Some(1));
+        assert_eq!(retry_after("0"), Some(0));
+        assert_eq!(retry_after("4200"), Some(3_600));
+        assert_eq!(retry_after("1e9"), Some(3_600));
+        assert_eq!(retry_after("-3"), None);
+        assert_eq!(retry_after("NaN"), None);
+        assert_eq!(retry_after("inf"), None);
         assert_eq!(retry_after("Sun, 06 Nov 1994 08:49:37 GMT"), Some(0));
+        // HTTP dates clamp to the same one-hour ceiling.
+        let far = (Utc::now() + chrono::TimeDelta::seconds(100_000))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        assert_eq!(retry_after(&far), Some(3_600));
         assert_eq!(retry_after("nonsense"), None);
         assert!(is_auth_header("X-Api-Key"));
         assert!(is_auth_header("AUTHORIZATION"));

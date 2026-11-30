@@ -1,14 +1,17 @@
 //! Polymorphic editing and workspace tools.
 pub mod diagnostics;
 pub mod edit;
+pub mod git_inspect;
 pub mod list_dir;
 pub mod paths;
 pub mod preview_diff;
 pub mod repomap;
 pub mod shadow_git;
+pub mod symbols;
 pub mod shell;
 #[cfg(test)]
 mod tests;
+pub mod text;
 pub mod truncator;
 pub mod worktree;
 use async_trait::async_trait;
@@ -122,6 +125,11 @@ struct TodoWriteTool(Arc<Mutex<HashMap<String, Vec<TodoItem>>>>);
 struct TodoReadTool(Arc<Mutex<HashMap<String, Vec<TodoItem>>>>);
 struct WorktreeApplyTool;
 struct WorktreeRemoveTool;
+struct OutlineFileTool;
+struct FindReferencesTool;
+struct BatchEditTool;
+struct ReadManyFilesTool;
+struct GitInspectTool;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1022,6 +1030,344 @@ impl Tool for WorktreePruneTool {
 }
 
 #[async_trait]
+impl Tool for OutlineFileTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "outline_file".into(),
+            description: "Hierarchical symbol outline for a source file (Rust, TypeScript/JavaScript, Python, Go) with line:hash anchors for hashline edits".into(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let path = path_in_ctx(argstr(&args, "path")?, ctx, true)?;
+        let rendered = tokio::task::spawn_blocking(move || -> Result<String, AthenaError> {
+            let bytes = std::fs::read(&path)?;
+            if crate::text::is_binary(&bytes) {
+                return Ok(format!(
+                    "[binary file: {} ({} bytes) — skipped text rendering]",
+                    path.display(),
+                    bytes.len()
+                ));
+            }
+            let text = String::from_utf8(bytes).map_err(|error| AthenaError::Tool {
+                tool: "outline_file".into(),
+                message: error.to_string(),
+            })?;
+            let Some(language) = crate::symbols::language_of(&path) else {
+                return Ok("(no symbols: unsupported language)".into());
+            };
+            let rendered = crate::symbols::render_outline(language, &text);
+            if rendered.is_empty() {
+                return Ok("(no symbols found)".into());
+            }
+            Ok(rendered)
+        })
+        .await
+        .map_err(|error| AthenaError::Tool {
+            tool: "outline_file".into(),
+            message: error.to_string(),
+        })??;
+        output(rendered)
+    }
+}
+
+#[async_trait]
+impl Tool for FindReferencesTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "find_references".into(),
+            description: "Word-boundary identifier search across the workspace classifying hits into [definition], [import], and [reference] with file:line context".into(),
+            input_schema: json!({"type":"object","properties":{"identifier":{"type":"string","description":"Bare identifier to search for"},"path":{"type":"string"},"max_results":{"type":"integer","minimum":0}},"required":["identifier"],"additionalProperties":false}),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let identifier = argstr(&args, "identifier")?.to_owned();
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|p| path_in_ctx(p, ctx, true))
+            .transpose()?;
+        let max_results = bounded_usize(&args, "max_results", 200, 2000)?;
+        let root = ctx.cwd.clone();
+        let hits = tokio::task::spawn_blocking(move || {
+            repomap::find_references(&root, path.as_deref(), &identifier, max_results)
+        })
+        .await
+        .map_err(|error| AthenaError::Tool {
+            tool: "find_references".into(),
+            message: error.to_string(),
+        })?
+        .map_err(|message| AthenaError::Tool {
+            tool: "find_references".into(),
+            message,
+        })?;
+        let rendered = hits
+            .iter()
+            .map(|hit| format!("{}:{}: [{}] {}", hit.path, hit.line, hit.kind, hit.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        output(rendered)
+    }
+}
+
+#[async_trait]
+impl Tool for BatchEditTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "batch_edit".into(),
+            description: "Multi-file atomic edit transaction: every operation is computed in memory first (chained operations on one file compose); if any operation fails nothing is written. Supports str_replace, hashline, and write operations plus dry_run previews".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "operations": {
+                        "type": "array", "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "kind": { "type": "string", "enum": ["str_replace", "hashline", "write"] },
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" },
+                                "content": { "type": "string" },
+                                "overwrite": { "type": "boolean" },
+                                "operation": { "type": "string", "enum": ["replace_range", "insert_after", "delete_range"] },
+                                "start_line": { "type": "integer" },
+                                "start_hash": { "type": "string" },
+                                "end_line": { "type": "integer" },
+                                "end_hash": { "type": "string" },
+                                "replacement": { "type": "string" },
+                                "edits": { "type": "array" }
+                            },
+                            "required": ["path", "kind"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["operations"],
+                "additionalProperties": false
+            }),
+            defer_loading: false,
+            read_only: false,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let operations = args
+            .get("operations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AthenaError::Tool {
+                tool: "batch_edit".into(),
+                message: "operations must be an array".into(),
+            })?
+            .clone();
+        if operations.is_empty() {
+            return Err(AthenaError::Tool {
+                tool: "batch_edit".into(),
+                message: "operations must not be empty".into(),
+            });
+        }
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let root = ctx.cwd.clone();
+        let restricted = ctx.sandbox_mode == SandboxMode::Restricted;
+        let result = tokio::task::spawn_blocking(move || -> Result<String, AthenaError> {
+            let plan = edit::batch::plan_batch(&root, &operations, restricted)?;
+            if dry_run {
+                let canonical = crate::paths::strip_verbatim(&root.canonicalize()?);
+                return preview_diff::render_changes(&canonical, &plan.staged, 262_144);
+            }
+            let count = edit::batch::apply_plan(plan)?;
+            Ok(format!("batch edit applied to {count} file(s)"))
+        })
+        .await
+        .map_err(|error| AthenaError::Tool {
+            tool: "batch_edit".into(),
+            message: error.to_string(),
+        })??;
+        output(result)
+    }
+}
+
+#[async_trait]
+impl Tool for ReadManyFilesTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "read_many_files".into(),
+            description: "Batch reader: read up to 20 workspace-confined files in one turn with optional per-file start_line/end_line, a shared max_total_bytes cap (default 128 KiB), and line:hash anchors".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array", "minItems": 1,
+                        "items": {
+                            "oneOf": [
+                                {"type": "string"},
+                                {"type": "object",
+                                 "properties": {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}},
+                                 "required": ["path"], "additionalProperties": false}
+                            ]
+                        }
+                    },
+                    "max_total_bytes": { "type": "integer", "minimum": 0 },
+                    "include_hashes": { "type": "boolean" }
+                },
+                "required": ["paths"],
+                "additionalProperties": false
+            }),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        const MAX_ENTRIES: usize = 20;
+        let entries = args
+            .get("paths")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AthenaError::Tool {
+                tool: "read_many_files".into(),
+                message: "paths must be an array".into(),
+            })?;
+        if entries.is_empty() {
+            return Err(AthenaError::Tool {
+                tool: "read_many_files".into(),
+                message: "paths must not be empty".into(),
+            });
+        }
+        if entries.len() > MAX_ENTRIES {
+            return Err(AthenaError::Tool {
+                tool: "read_many_files".into(),
+                message: format!("read_many_files accepts at most {MAX_ENTRIES} paths per call"),
+            });
+        }
+        let max_total = bounded_usize(&args, "max_total_bytes", 131_072, 524_288)?;
+        let include_hashes = args
+            .get("include_hashes")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let mut parsed: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
+        for entry in entries {
+            match entry {
+                Value::String(raw) => parsed.push((raw.clone(), None, None)),
+                Value::Object(map) => {
+                    let path = map
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AthenaError::Tool {
+                            tool: "read_many_files".into(),
+                            message: "each path entry requires a path".into(),
+                        })?
+                        .to_owned();
+                    let start = map
+                        .get("start_line")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize);
+                    let end = map.get("end_line").and_then(Value::as_u64).map(|n| n as usize);
+                    parsed.push((path, start, end));
+                }
+                _ => {
+                    return Err(AthenaError::Tool {
+                        tool: "read_many_files".into(),
+                        message: "path entries must be strings or objects".into(),
+                    })
+                }
+            }
+        }
+        let cwd = crate::paths::strip_verbatim(&ctx.cwd);
+        let mut out = String::new();
+        for (index, (raw, start, end)) in parsed.iter().enumerate() {
+            if out.len() >= max_total {
+                out.push_str("[byte budget exhausted; remaining files skipped]\n");
+                break;
+            }
+            let resolved = path_in_ctx(raw, ctx, false)?;
+            let relative = crate::paths::strip_verbatim(&resolved)
+                .strip_prefix(&cwd)
+                .unwrap_or(resolved.as_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            let range = match (start, end) {
+                (Some(s), Some(e)) => format!(" [{s}..={e}]"),
+                (Some(s), None) => format!(" [{s}..]"),
+                _ => String::new(),
+            };
+            let header = format!("===== {relative}{range} =====\n");
+            let remaining = max_total.saturating_sub(out.len());
+            let options = edit::read_file::ReadFileOptions {
+                start_line: *start,
+                end_line: *end,
+                max_bytes: remaining,
+                include_hashes,
+            };
+            let rendered = match edit::read_file::read_file(&resolved, &options, ctx) {
+                Ok(text) => text,
+                Err(error) => format!("[error reading {relative}: {error}]"),
+            };
+            let mut block = format!("{header}{rendered}\n");
+            if out.len() + block.len() > max_total {
+                block = crate::truncator::smart_truncate(&block, max_total - out.len());
+                out.push_str(&block);
+                if index + 1 < parsed.len() {
+                    out.push_str("[byte budget exhausted; remaining files skipped]\n");
+                }
+                break;
+            }
+            out.push_str(&block);
+        }
+        output(out)
+    }
+}
+
+#[async_trait]
+impl Tool for GitInspectTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "git_inspect".into(),
+            description: "Read-only git inspection (status, diff, log, show, blame) executed as argument-array argv with no shell, --no-pager/--no-ext-diff, and no approval prompts in Restricted mode".into(),
+            input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["status","diff","log","show","blame"]},"path":{"type":"string"},"rev":{"type":"string"},"max_count":{"type":"integer","minimum":1,"maximum":50}},"required":["action"],"additionalProperties":false}),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, AthenaError> {
+        let action = argstr(&args, "action")?;
+        let path = args.get("path").and_then(Value::as_str);
+        let rev = args.get("rev").and_then(Value::as_str);
+        let max_count = args
+            .get("max_count")
+            .and_then(Value::as_u64)
+            .map(|count| count.min(50) as usize);
+        let root = ctx.cwd.clone();
+        output(crate::git_inspect::git_inspect(&root, action, path, rev, max_count).await?)
+    }
+}
+
+#[async_trait]
 impl ToolsetProvider for AthenaToolset {
     fn tools_for_strategy(&self, strategy: EditStrategy) -> Vec<Arc<dyn Tool>> {
         vec![
@@ -1044,6 +1390,11 @@ impl ToolsetProvider for AthenaToolset {
             Arc::new(WorktreePruneTool),
             Arc::new(WorktreeApplyTool),
             Arc::new(WorktreeRemoveTool),
+            Arc::new(OutlineFileTool),
+            Arc::new(FindReferencesTool),
+            Arc::new(BatchEditTool),
+            Arc::new(ReadManyFilesTool),
+            Arc::new(GitInspectTool),
         ]
     }
     async fn snapshot_workspace(&self, cwd: &Path, label: &str) -> Result<String, AthenaError> {

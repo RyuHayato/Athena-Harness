@@ -42,6 +42,113 @@ pub(crate) async fn export(
     }
 }
 
+/// Like [`export`], but with high-confidence credentials redacted so the
+/// export is safe to share outside the workspace audit trail.
+pub(crate) async fn export_redacted(
+    store: &EventStore,
+    session_id: &str,
+    format: TrajectoryFormat,
+) -> Result<String, AthenaError> {
+    let exported = export(store, session_id, format).await?;
+    Ok(redact_high_confidence_secrets(&exported))
+}
+
+/// Regex replacements for high-confidence credential shapes: `sk-…` API keys,
+/// `ant-api…` tokens, GitHub `ghp_…` personal access tokens, and `AKIA…`
+/// AWS access key ids.
+fn secret_patterns() -> &'static [regex::Regex] {
+    static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            r"\bsk-[A-Za-z0-9_-]{8,}",
+            r"\bant-api[A-Za-z0-9_-]{6,}",
+            r"\bghp_[A-Za-z0-9]{16,}\b",
+            r"\bAKIA[A-Z0-9]{16}\b",
+        ]
+        .iter()
+        .map(|pattern| {
+            regex::Regex::new(pattern).expect("static credential pattern compiles")
+        })
+        .collect()
+    })
+}
+
+/// Replace high-confidence credential tokens with `[REDACTED]`.
+pub(crate) fn redact_high_confidence_secrets(text: &str) -> String {
+    let mut out = text.to_owned();
+    for pattern in secret_patterns() {
+        out = pattern.replace_all(&out, "[REDACTED]").into_owned();
+    }
+    out
+}
+
+/// Step-level latency, cache, recovery, and checkpoint analytics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Analytics {
+    pub tool_calls: usize,
+    /// Tool calls that errored and were later followed by a successful call of
+    /// the same tool — the failed->recovered chains.
+    pub recovered_chains: usize,
+    pub total_duration_ms: u64,
+    pub cache_hit_percent: f64,
+    pub checkpoint_count: usize,
+}
+
+fn analytics(events: &[HarnessEvent]) -> Analytics {
+    let mut tool_calls = 0usize;
+    let mut recovered_chains = 0usize;
+    let mut total_duration_ms = 0u64;
+    let mut checkpoint_count = 0usize;
+    let mut errored_tools: HashMap<&str, bool> = HashMap::new();
+    let (mut input, mut cached) = (0u64, 0u64);
+    for event in events {
+        match event {
+            HarnessEvent::ToolCompleted {
+                tool_name,
+                is_error,
+                duration_ms,
+                ..
+            } => {
+                tool_calls += 1;
+                total_duration_ms = total_duration_ms.saturating_add(*duration_ms);
+                let seen_error = errored_tools.entry(tool_name.as_str()).or_default();
+                if *is_error {
+                    *seen_error = true;
+                } else if *seen_error {
+                    recovered_chains += 1;
+                    *seen_error = false;
+                }
+            }
+            HarnessEvent::CheckpointCreated { .. } => checkpoint_count += 1,
+            HarnessEvent::StreamDelta {
+                delta:
+                    StreamDelta::Usage {
+                        input_tokens,
+                        cached_input_tokens,
+                        ..
+                    },
+                ..
+            } => {
+                input = input.saturating_add(*input_tokens);
+                cached = cached.saturating_add(*cached_input_tokens);
+            }
+            _ => {}
+        }
+    }
+    let cache_hit_percent = if input == 0 {
+        0.0
+    } else {
+        ((cached as f64 / input as f64) * 100.0 * 10.0).round() / 10.0
+    };
+    Analytics {
+        tool_calls,
+        recovered_chains,
+        total_duration_ms,
+        cache_hit_percent,
+        checkpoint_count,
+    }
+}
+
 /// A rollout is one JSONL record containing the complete active conversation.
 /// Tool result blocks become separate OpenAI messages, preserving each call ID.
 fn atropos(
@@ -385,7 +492,8 @@ fn markdown(
     turns: &[ConversationTurn],
     events: &[HarnessEvent],
 ) -> String {
-    let mut out = format!("# Engineering trajectory audit\n\nSession: {session_id}\n\nTitle: {title}\n\nWorkspace: {cwd}\n\nVerification status: {}\n\nVerification scope: protected file integrity\n\n## Turns\n", verification_label(verification_status(turns, events)));
+    let stats = analytics(events);
+    let mut out = format!("# Engineering trajectory audit\n\nSession: {session_id}\n\nTitle: {title}\n\nWorkspace: {cwd}\n\nVerification status: {}\n\nVerification scope: protected file integrity\n\nTool calls: {}\nFailed-then-recovered tool chains: {}\nTotal tool duration ms: {}\nCache hit percent: {:.1}\nCheckpoint count: {}\n\n## Turns\n", verification_label(verification_status(turns, events)), stats.tool_calls, stats.recovered_chains, stats.total_duration_ms, stats.cache_hit_percent, stats.checkpoint_count);
     for (index, turn) in turns.iter().enumerate() {
         out.push_str(&format!(
             "\n### Turn {}: {}\n\nID: {} | {}\n",
@@ -1115,5 +1223,124 @@ mod tests {
             .iter()
             .any(|e| e["extras"]["tool_call_id"] == "call-write"));
         assert_eq!(events.last().unwrap()["args"]["content"], "fork followup");
+    }
+
+    #[tokio::test]
+    async fn markdown_header_reports_step_level_analytics() {
+        let (_dir, store) = fixture().await;
+        let report = export(&store, "s", TrajectoryFormat::Markdown)
+            .await
+            .unwrap();
+        // Fixture: 2 tool completions (12 ms each), write_file never recovers,
+        // usage input 300 / cached 150, 1 checkpoint.
+        assert!(report.contains("Tool calls: 2"), "{report}");
+        assert!(report.contains("Failed-then-recovered tool chains: 0"), "{report}");
+        assert!(report.contains("Total tool duration ms: 24"), "{report}");
+        assert!(report.contains("Cache hit percent: 50.0"), "{report}");
+        assert!(report.contains("Checkpoint count: 1"), "{report}");
+        // The pre-existing header sections must survive intact.
+        assert!(report.contains("# Engineering trajectory audit"));
+        assert!(report.contains("Verification status: passed"));
+        assert!(report.contains("## Turns"));
+    }
+
+    #[tokio::test]
+    async fn recovered_chains_count_error_then_later_success_of_the_same_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path().join("recovery.sqlite")).unwrap();
+        store
+            .create_session("s", dir.path(), "recovery")
+            .await
+            .unwrap();
+        append_turn(&store, turn("u", None, TurnRole::User, vec![text("fix it")])).await;
+        for (index, is_error) in [true, false].into_iter().enumerate() {
+            let call_id = format!("call-{index}");
+            store
+                .append_event(HarnessEvent::ToolStarted {
+                    session_id: "s".into(),
+                    call_id: call_id.clone(),
+                    tool_name: "write_file".into(),
+                    timestamp: Utc::now(),
+                })
+                .await
+                .unwrap();
+            store
+                .append_event(HarnessEvent::ToolCompleted {
+                    session_id: "s".into(),
+                    call_id,
+                    tool_name: "write_file".into(),
+                    is_error,
+                    duration_ms: 5,
+                    timestamp: Utc::now(),
+                })
+                .await
+                .unwrap();
+        }
+        let report = export(&store, "s", TrajectoryFormat::Markdown)
+            .await
+            .unwrap();
+        assert!(report.contains("Tool calls: 2"), "{report}");
+        assert!(report.contains("Failed-then-recovered tool chains: 1"), "{report}");
+        assert!(report.contains("Total tool duration ms: 10"), "{report}");
+        assert!(report.contains("Cache hit percent: 0.0"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn export_redacted_redacts_high_confidence_credentials_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path().join("secrets.sqlite")).unwrap();
+        store
+            .create_session("s", dir.path(), "secret export")
+            .await
+            .unwrap();
+        let secrets = "key sk-proj-abc123DEFghi_jkl-987 and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ12 plus AKIAIOSFODNN7EXAMPLE and ant-api-1234567890abcdef";
+        append_turn(
+            &store,
+            turn("u", None, TurnRole::User, vec![text(secrets)]),
+        )
+        .await;
+        let plain = export(&store, "s", TrajectoryFormat::Markdown)
+            .await
+            .unwrap();
+        for token in [
+            "sk-proj-abc123DEFghi_jkl-987",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ12",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ant-api-1234567890abcdef",
+        ] {
+            assert!(plain.contains(token), "default export must stay unredacted");
+        }
+        let redacted = export_redacted(&store, "s", TrajectoryFormat::Markdown)
+            .await
+            .unwrap();
+        for token in [
+            "sk-proj-abc123DEFghi_jkl-987",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ12",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ant-api-1234567890abcdef",
+        ] {
+            assert!(!redacted.contains(token), "{token} leaked into redacted export");
+        }
+        assert_eq!(redacted.matches("[REDACTED]").count(), 4);
+        assert!(redacted.contains("# Engineering trajectory audit"));
+        assert!(redacted.contains("key [REDACTED] and [REDACTED] plus [REDACTED] and [REDACTED]"));
+    }
+
+    #[test]
+    fn secret_redaction_matches_only_high_confidence_tokens() {
+        let safe = redact_high_confidence_secrets(
+            "sk- short, the word sk- alone, git skunkworks, and ant-api stays",
+        );
+        assert_eq!(
+            safe,
+            "sk- short, the word sk- alone, git skunkworks, and ant-api stays"
+        );
+        let redacted =
+            redact_high_confidence_secrets("Bearer sk-abcdefgh12345678 ends here");
+        assert_eq!(redacted, "Bearer [REDACTED] ends here");
+        assert_eq!(
+            redact_high_confidence_secrets("aws=AKIAIOSFODNN7EXAMPLE;"),
+            "aws=[REDACTED];"
+        );
     }
 }

@@ -26,6 +26,8 @@ enum Operation {
     Forget,
     Profile,
     Curate,
+    Link,
+    Related,
 }
 
 impl Operation {
@@ -36,11 +38,13 @@ impl Operation {
             Self::Forget => "memory_forget",
             Self::Profile => "memory_profile",
             Self::Curate => "memory_curate",
+            Self::Link => "memory_link",
+            Self::Related => "memory_related",
         }
     }
 
     fn read_only(self) -> bool {
-        matches!(self, Self::Recall | Self::Profile)
+        matches!(self, Self::Recall | Self::Profile | Self::Related)
     }
 }
 
@@ -56,6 +60,8 @@ pub(crate) fn memory_tools(store: &AthenaMemoryStore) -> Vec<Arc<dyn Tool>> {
         Operation::Forget,
         Operation::Profile,
         Operation::Curate,
+        Operation::Link,
+        Operation::Related,
     ]
     .into_iter()
     .map(|operation| {
@@ -113,6 +119,38 @@ struct CurateArgs {
     turns: Vec<ConversationTurn>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkArgs {
+    source_id: String,
+    target_id: String,
+    relation: String,
+    #[serde(default = "default_edge_weight")]
+    weight: f64,
+}
+
+fn default_edge_weight() -> f64 {
+    1.0
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelatedArgs {
+    id: String,
+    #[serde(default = "default_max_hops")]
+    max_hops: usize,
+    #[serde(default = "default_related_limit")]
+    limit: usize,
+}
+
+fn default_max_hops() -> usize {
+    1
+}
+
+fn default_related_limit() -> usize {
+    10
+}
+
 fn tool_error(name: &str, message: &str) -> AthenaError {
     AthenaError::Tool {
         tool: name.to_owned(),
@@ -142,6 +180,13 @@ fn category_schema() -> Value {
     json!({
         "type": "string",
         "enum": ["architecture_fact", "user_preference", "bug_postmortem", "command_recipe"]
+    })
+}
+
+fn relation_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": crate::graph::RELATIONS
     })
 }
 
@@ -209,6 +254,33 @@ impl Tool for MemoryTool {
                     "type": "object",
                     "properties": {"turns": {"type": "array", "items": {"type": "object"}}},
                     "required": ["turns"],
+                    "additionalProperties": false
+                }),
+            ),
+            Operation::Link => (
+                "Create or refresh a typed knowledge-graph edge between two memory ids so recall can propagate across the link.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "source_id": {"type": "string", "minLength": 1},
+                        "target_id": {"type": "string", "minLength": 1},
+                        "relation": relation_schema(),
+                        "weight": {"type": "number", "minimum": 0, "maximum": 1, "default": 1}
+                    },
+                    "required": ["source_id", "target_id", "relation"],
+                    "additionalProperties": false
+                }),
+            ),
+            Operation::Related => (
+                "Traverse the memory knowledge graph from one id, up to 1 or 2 hops, returning active linked memories.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "minLength": 1},
+                        "max_hops": {"type": "integer", "enum": [1, 2], "default": 1},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10}
+                    },
+                    "required": ["id"],
                     "additionalProperties": false
                 }),
             ),
@@ -307,6 +379,38 @@ impl Tool for MemoryTool {
                     .curate_from_turns(Some(&ctx.cwd), &ctx.session_id, &args.turns)
                     .await?;
                 Ok(output(json!({"ids": ids})))
+            }
+            Operation::Link => {
+                let args: LinkArgs = decode(args, name)?;
+                if args.source_id.trim().is_empty() || args.target_id.trim().is_empty() {
+                    return Err(tool_error(name, "source_id and target_id must not be blank"));
+                }
+                if !args.weight.is_finite() || !(0.0..=1.0).contains(&args.weight) {
+                    return Err(tool_error(name, "weight must be finite and between 0 and 1"));
+                }
+                self.store
+                    .link_entries(&args.source_id, &args.target_id, &args.relation, args.weight)
+                    .await?;
+                Ok(output(json!({
+                    "source_id": args.source_id,
+                    "target_id": args.target_id,
+                    "relation": args.relation,
+                    "weight": args.weight
+                })))
+            }
+            Operation::Related => {
+                let args: RelatedArgs = decode(args, name)?;
+                if args.id.trim().is_empty() {
+                    return Err(tool_error(name, "id must not be blank"));
+                }
+                if !matches!(args.max_hops, 1..=2) {
+                    return Err(tool_error(name, "max_hops must be 1 or 2"));
+                }
+                if args.limit == 0 || args.limit > 100 {
+                    return Err(tool_error(name, "limit must be between 1 and 100"));
+                }
+                let related = self.store.related(&args.id, args.max_hops, args.limit).await?;
+                Ok(output(serde_json::to_value(related)?))
             }
         }
     }

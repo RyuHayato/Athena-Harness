@@ -3,9 +3,11 @@
 //! Keep `AthenaKernel::open` public for `athena-app` linkage.
 
 pub mod approvals;
+pub mod checkpoints;
 pub mod session;
 pub mod store;
 pub mod swarm;
+pub mod swarm_merge;
 pub mod trajectory;
 pub mod verifier;
 
@@ -206,6 +208,34 @@ impl AthenaKernel {
             live.remove(id);
         }
         session
+    }
+
+    /// Three-way merge of managed `.athena-swarm/*` worktrees into the main
+    /// workspace, with pre-apply conflict detection and snapshot rollback.
+    pub async fn merge_swarm_worktrees(
+        &self,
+        cwd: &Path,
+        worktrees: &[String],
+        dry_run: bool,
+        cleanup_on_success: bool,
+    ) -> Result<swarm_merge::SwarmMergeReport, AthenaError> {
+        swarm_merge::merge(
+            self.toolset.as_ref(),
+            cwd,
+            worktrees,
+            dry_run,
+            cleanup_on_success,
+        )
+        .await
+    }
+
+    /// Trajectory export with high-confidence credentials redacted for sharing.
+    pub async fn export_trajectory_redacted(
+        &self,
+        session_id: &str,
+        format: TrajectoryFormat,
+    ) -> Result<String, AthenaError> {
+        trajectory::export_redacted(&self.store, session_id, format).await
     }
 }
 

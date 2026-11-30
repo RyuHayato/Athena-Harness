@@ -98,8 +98,12 @@ pub fn preview_replace(text: &str, old: &str, new: &str) -> Result<String, Athen
     }
     let exact = occurrences(text, old);
     if exact.len() == 1 {
+        // A multi-line replacement inserted verbatim would corrupt the file's
+        // dominant line ending, so re-encode its line feeds first.
+        let newline = crate::text::detect_dominant_newline(text);
+        let replacement = new.replace("\r\n", "\n").replace('\n', newline);
         let mut result = text.to_owned();
-        result.replace_range(exact[0]..exact[0] + old.len(), new);
+        result.replace_range(exact[0]..exact[0] + old.len(), &replacement);
         return Ok(format!("{bom}{result}"));
     }
     if exact.len() > 1 {
@@ -197,12 +201,7 @@ pub fn preview_replace(text: &str, old: &str, new: &str) -> Result<String, Athen
     };
     let start = offsets[candidate.start];
     let end = offsets[candidate.end];
-    let matched = &text[start..end];
-    let newline = if matched.contains("\r\n") || !matched.contains('\n') && text.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = crate::text::detect_dominant_newline(text);
     let replacement = replacement.replace('\n', newline);
     let mut result = text.to_owned();
     result.replace_range(start..end, &replacement);
@@ -223,6 +222,13 @@ fn match_error(text: &str, positions: &[usize]) -> AthenaError {
 pub fn str_replace(path: impl AsRef<Path>, old: &str, new: &str) -> Result<(), AthenaError> {
     let path = path.as_ref();
     let bytes = fs::read(path)?;
+    if crate::text::is_binary(&bytes) {
+        return Err(error(format!(
+            "refusing to edit binary file: {} ({} bytes)",
+            path.display(),
+            bytes.len()
+        )));
+    }
     let text = String::from_utf8(bytes).map_err(|error| {
         neighborhood::attach(
             self::error(error.to_string()),
@@ -318,5 +324,35 @@ mod tests {
         fs::write(&path, "\u{feff}old\n").unwrap();
         str_replace(&path, "old", "new").unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), "\u{feff}new\n");
+    }
+
+    #[test]
+    fn exact_match_replacement_reencodes_to_the_dominant_ending() {
+        // A single-line anchor in a CRLF file previously inserted raw `\n`
+        // lines, producing mixed line endings.
+        assert_eq!(
+            preview_replace("a\r\nb\r\n", "a", "x\ny").unwrap(),
+            "x\r\ny\r\nb\r\n"
+        );
+        // And the reverse: CRLF replacements in LF files are normalized down.
+        assert_eq!(
+            preview_replace("a\nb\n", "a", "x\r\ny").unwrap(),
+            "x\ny\nb\n"
+        );
+        // A CRLF-dominant mixed file keeps CRLF for the inserted lines.
+        assert_eq!(
+            preview_replace("p\r\nq\r\nr\n", "q", "q1\nq2").unwrap(),
+            "p\r\nq1\r\nq2\r\nr\n"
+        );
+    }
+
+    #[test]
+    fn binary_files_are_refused_with_a_clear_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("blob.bin");
+        fs::write(&path, b"abc\x00def").unwrap();
+        let error = str_replace(&path, "abc", "xyz").unwrap_err().to_string();
+        assert!(error.contains("binary file") && error.contains("blob.bin"));
+        assert_eq!(fs::read(path).unwrap(), b"abc\x00def");
     }
 }
