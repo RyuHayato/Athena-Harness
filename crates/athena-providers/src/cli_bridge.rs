@@ -338,6 +338,14 @@ impl CliBridge {
         &self,
         mut req: ModelInvocationRequest,
     ) -> Result<(Command, Option<String>), AthenaError> {
+        // This adapter can be called directly, with an explicitly configured
+        // dialect and even a misleading HTTP target. Enforce policy before
+        // choosing a dialect, serializing input, or constructing a command.
+        if req.research_mode {
+            return Err(AthenaError::Config(
+                "native CLI/SDK transport is unavailable in research mode".into(),
+            ));
+        }
         let kind = self
             .kind
             .or_else(|| req.target.base_url.as_deref().and_then(CliKind::parse))
@@ -1230,6 +1238,7 @@ mod tests {
         target.wire_protocol = WireProtocol::CliBridge;
         target.provider_id = provider.into();
         ModelInvocationRequest {
+            research_mode: false,
             session_id: "session".into(),
             target,
             static_system_blocks: Vec::new(),
@@ -1237,6 +1246,54 @@ mod tests {
             turns: Vec::new(),
             previous_response_id: None,
             store: false,
+        }
+    }
+
+    fn required_parameter_tool() -> athena_contract::ToolSchema {
+        athena_contract::ToolSchema {
+            name: "scoped_lookup".into(),
+            description: "Inspect an authorized target".into(),
+            input_schema: json!({
+                "type":"object","properties":{
+                    "target":{"type":"string"},
+                    "scope_token":{"type":"string","enum":["workspace_only"]}
+                },
+                "required":["target","scope_token"],"additionalProperties":false
+            }),
+            defer_loading: false,
+            read_only: true,
+        }
+    }
+
+    #[test]
+    fn every_cli_dialect_receives_full_schemas_once_over_argv_or_stdin() {
+        for kind in [CliKind::Antigravity, CliKind::Claude, CliKind::Codex, CliKind::AntigravitySdk] {
+            for count in [2, 100] {
+                let mut req = request("fixture");
+                req.static_system_blocks.push(athena_contract::ContentBlock::Text {
+                    text: "Project rule: inspect before editing.".into(),
+                    cache_control: None,
+                });
+                req.tools = (0..count).map(|index| {
+                    let mut tool = required_parameter_tool();
+                    tool.name = format!("scoped_lookup_{index:03}");
+                    tool
+                }).collect();
+                let (command, pipe) = CliBridge::new().with_kind(kind).command(req.clone()).unwrap();
+                let args: Vec<_> = command.as_std().get_args().map(|v| v.to_str().unwrap()).collect();
+                let payload = pipe.as_deref().unwrap_or_else(|| match kind {
+                    CliKind::Antigravity | CliKind::Claude => args[1],
+                    CliKind::Codex => args[2],
+                    CliKind::AntigravitySdk => args[3],
+                });
+                let body: Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(body["tools"], json!(req.tools));
+                let system = if kind == CliKind::AntigravitySdk { &body["static_system_blocks"] } else { &body["system"] };
+                assert_eq!(system, &json!(req.static_system_blocks));
+                assert!(!system.to_string().contains("scope_token"));
+                assert_eq!(payload.matches("workspace_only").count(), count);
+                assert_eq!(pipe.is_some(), count == 100);
+            }
         }
     }
 
@@ -1504,9 +1561,21 @@ class Agent:
     async def chat(self, prompt):
         assert self.config.model == "gpt-6.1-sol"
         assert "[user]" in prompt and "preserved turn" in prompt
-        assert json.loads(self.config.system_instructions) == {
+        system_parts = self.config.system_instructions.split("\n\n")
+        assert json.loads(system_parts[0]) == {
             "type":"thinking", "text":"system thought", "signature":"system-signature"
         }
+        assert system_parts[1] == "Project rule: inspect before editing."
+        schema_prefix = "Harness tool schemas (report matching calls through the SDK tool-call stream):\n"
+        assert len(system_parts) == 3 and system_parts[2].startswith(schema_prefix)
+        schemas = json.loads(system_parts[2][len(schema_prefix):])
+        assert len(schemas) == 1 and schemas[0]["name"] == "scoped_lookup"
+        schema = schemas[0]["input_schema"]
+        assert schema["required"] == ["target", "scope_token"]
+        assert schema["properties"]["scope_token"]["enum"] == ["workspace_only"]
+        assert schema["additionalProperties"] is False
+        assert self.config.system_instructions.count("workspace_only") == 1
+        assert "Core tool digest" not in self.config.system_instructions
         blocks = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
         assert blocks == [
             {"type":"thinking", "text":"prior thought\nretained", "signature":"thinking-signature"},
@@ -1534,6 +1603,11 @@ class Agent:
                 text: "system thought".into(),
                 signature: Some("system-signature".into()),
             });
+        req.static_system_blocks.push(athena_contract::ContentBlock::Text {
+            text: "Project rule: inspect before editing.".into(),
+            cache_control: None,
+        });
+        req.tools.push(required_parameter_tool());
         req.turns.push(athena_contract::ConversationTurn {
             id: "turn-1".into(),
             parent_id: None,

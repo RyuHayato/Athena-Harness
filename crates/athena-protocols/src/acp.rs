@@ -28,10 +28,15 @@ use tokio::{
 };
 
 use super::mcp::rpc::{self, RpcReader};
-use crate::paths::{normalize_canonical_path, resolve_model_target};
+use crate::{clarify, paths::{builtin_target_resolver, normalize_canonical_path, TargetResolver}};
 
 pub async fn serve_stdio(kernel: Arc<dyn HarnessKernel>) -> Result<(), AthenaError> {
     serve(tokio::io::stdin(), tokio::io::stdout(), kernel).await
+}
+
+/// [`serve_stdio`] resolving `session/new` model names through `resolver`.
+pub async fn serve_stdio_with_resolver(kernel: Arc<dyn HarnessKernel>, resolver: Arc<dyn TargetResolver>) -> Result<(), AthenaError> {
+    serve_with_resolver(tokio::io::stdin(), tokio::io::stdout(), kernel, resolver).await
 }
 
 struct ActivePrompt {
@@ -58,8 +63,17 @@ async fn deny_pending(session: &Arc<dyn HarnessSession>, pending: &Arc<Mutex<Vec
 
 pub async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: R,
+    writer: W,
+    kernel: Arc<dyn HarnessKernel>,
+) -> Result<(), AthenaError> {
+    serve_with_resolver(reader, writer, kernel, builtin_target_resolver()).await
+}
+
+pub async fn serve_with_resolver<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: R,
     mut writer: W,
     kernel: Arc<dyn HarnessKernel>,
+    resolver: Arc<dyn TargetResolver>,
 ) -> Result<(), AthenaError> {
     let mut input = RpcReader::new(reader);
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
@@ -139,8 +153,11 @@ pub async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         let cwd = params.get("cwd").or_else(|| params.get("workingDirectory")).and_then(Value::as_str)
                             .map(|raw| normalize_canonical_path(PathBuf::from(raw).as_path()).unwrap_or_else(|_| PathBuf::from(raw)))
                             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-                        let target = resolve_model_target(params.get("model").and_then(Value::as_str));
-                        match kernel.create_session(cwd, target).await {
+                        let created = match resolver.resolve(params.get("model").and_then(Value::as_str), &cwd) {
+                            Ok(target) => kernel.create_session(cwd, target).await,
+                            Err(error) => Err(error),
+                        };
+                        match created {
                             Ok(session) => {
                                 let sid = session.session_id().to_owned();
                                 sessions.insert(sid.clone(), session);
@@ -301,6 +318,9 @@ async fn cancel_session(active: &Arc<Mutex<HashMap<String, ActivePrompt>>>, sid:
     });
     if let Some((session, token, notify, pending)) = entry {
         token.store(true, Ordering::SeqCst);
+        // Stop the runtime turn itself (provider stream, running tools and any
+        // clarification continuation), not only this server's event pump.
+        let _ = session.cancel().await;
         deny_pending(&session, &pending).await;
         notify.notify_waiters();
         true
@@ -313,6 +333,7 @@ async fn cancel_all_active(active: &Arc<Mutex<HashMap<String, ActivePrompt>>>) {
     let entries: Vec<ActivePrompt> = active.lock().await.drain().map(|(_, v)| v).collect();
     for entry in entries {
         entry.token.store(true, Ordering::SeqCst);
+        let _ = entry.session.cancel().await;
         deny_pending(&entry.session, &entry.pending).await;
         entry.cancel_notify.notify_waiters();
         entry.handle.abort();
@@ -432,13 +453,23 @@ async fn run_prompt(
     if stopped {
         deny_pending(&session, &pending).await;
     }
+    // A turn that paused on a durable question ended its stream normally; say
+    // so explicitly instead of letting the client read it as a finished task.
+    let clarification = match (&outcome, stopped) {
+        (Ok(()), false) => clarify::pending_question(session.as_ref()).await.ok().flatten(),
+        _ => None,
+    };
     active_map.lock().await.remove(&sid);
     let stop_reason = if stopped { "cancelled" } else { "end_turn" };
     let frame = match outcome {
-        Ok(()) => rpc::success(
-            id,
-            json!({"sessionId": sid, "stopped": stopped, "stopReason": stop_reason}),
-        ),
+        Ok(()) => {
+            let mut result = json!({"sessionId": sid, "stopped": stopped, "stopReason": stop_reason});
+            if let Some(question) = &clarification {
+                result["clarificationRequired"] = json!(true);
+                result["clarification"] = clarify::question_json(question);
+            }
+            rpc::success(id, result)
+        }
         Err(error) => rpc::error(id, -32000, error.to_string()),
     };
     let _ = tx.send(frame).await;
@@ -472,6 +503,10 @@ fn event_to_update(session_id: &str, event: &HarnessEvent) -> Option<Value> {
                 "tool_call",
                 json!({"callId": call_id, "name": tool_name, "status": status, "durationMs": duration_ms}),
             )
+        }
+        HarnessEvent::Notice { .. } if clarify::notice_question(event, session_id).is_some() => {
+            let question = clarify::notice_question(event, session_id)?;
+            ("clarification_request", clarify::question_json(&question))
         }
         HarnessEvent::Notice { message, .. } => ("notice", json!({"text": message})),
         HarnessEvent::ApprovalQueued { request, .. } => (

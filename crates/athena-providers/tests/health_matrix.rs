@@ -135,6 +135,7 @@ fn fallback_target(base: String) -> ModelTarget {
 
 fn request(session: &str, primary: ModelTarget) -> ModelInvocationRequest {
     ModelInvocationRequest {
+        research_mode: false,
         session_id: session.into(),
         target: primary,
         static_system_blocks: vec![],

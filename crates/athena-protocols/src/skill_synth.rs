@@ -23,6 +23,17 @@ use crate::customizations::parse_skill_frontmatter;
 use crate::paths::normalize_canonical_path;
 
 const MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+const STRUCTURAL_CHECKS: &[&str] = &[
+    "portable slug",
+    "required SKILL.md frontmatter",
+    "relative supporting-file paths",
+    "workspace containment",
+    "UTF-8 text",
+    "2 MiB bundle size limit",
+    "credential scan",
+    "no symbolic links",
+    "staged bundle revalidation",
+];
 
 #[derive(Default)]
 pub struct SynthesizeSkill;
@@ -270,7 +281,7 @@ impl Tool for SynthesizeSkill {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "synthesize_skill".into(),
-            description: "Create a reusable workspace skill after frontmatter, path and credential validation. Optional validation_command runs in a staging copy before registration; restricted sessions require approval for commands.".into(),
+            description: "Create a reusable workspace skill after structural checks. Reports those checks separately from the optional validation_command's actual status; an omitted command is not run. Commands run in staging before revalidation and registration; restricted sessions require approval.".into(),
             input_schema: json!({
                 "type":"object", "properties":{
                     "slug":{"type":"string"},
@@ -310,6 +321,9 @@ impl Tool for SynthesizeSkill {
             ));
         }
         if let Some(command) = &draft.validation_command {
+            if command.trim().is_empty() {
+                return Err(blocked("validation command must not be empty; omit it for structural checks only"));
+            }
             validate_secrets(command)?;
             if ctx.sandbox_mode == SandboxMode::Restricted {
                 let decision = ctx
@@ -325,7 +339,7 @@ impl Tool for SynthesizeSkill {
                     })
                     .await?;
                 if matches!(decision, ApprovalDecision::Deny { .. }) {
-                    return Err(blocked("skill validation command was denied"));
+                    return Err(blocked("skill validation command not run: approval denied"));
                 }
             }
         }
@@ -355,6 +369,11 @@ impl Tool for SynthesizeSkill {
             }
             fs::write(path, content)?;
         }
+        let mut validation = json!({
+            "status": "not_run", "reason": "omitted",
+            "command": null, "exit_code": null, "timed_out": false
+        });
+        let mut validation_summary = "not run (omitted)".to_owned();
         if let Some(command) = &draft.validation_command {
             #[cfg(windows)]
             let mut process = {
@@ -394,6 +413,14 @@ impl Tool for SynthesizeSkill {
                     "skill validation command failed with {status}"
                 )));
             }
+            validation = json!({
+                "status": "passed", "command": command,
+                "exit_code": status.code(), "timed_out": false
+            });
+            validation_summary = match status.code() {
+                Some(code) => format!("passed (exit code {code})"),
+                None => "passed (exit code unavailable)".into(),
+            };
         }
         // Validate again because a validation command can modify bundle contents.
         let (name, description) = validate_staged(&stage.path)?;
@@ -423,11 +450,14 @@ impl Tool for SynthesizeSkill {
             fs::rename(&stage.path, &destination)?;
         }
         Ok(ToolOutput {
-            output: format!("Registered verified skill {name}: {description}"),
+            output: format!("Registered skill {name}: {description}\nStructural checks passed: {}.\nValidation command: {validation_summary}.", STRUCTURAL_CHECKS.join("; ")),
             is_error: false,
             metadata: BTreeMap::from([
                 ("skill_md_path".into(), json!(destination.join("SKILL.md"))),
-                ("verified".into(), json!(true)),
+                ("verified".into(), json!(draft.validation_command.is_some())),
+                ("structurally_valid".into(), json!(true)),
+                ("structural_checks".into(), json!({"status":"passed","checks":STRUCTURAL_CHECKS})),
+                ("validation".into(), validation),
                 ("overwritten".into(), json!(overwritten)),
             ]),
         })

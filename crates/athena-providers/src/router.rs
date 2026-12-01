@@ -152,10 +152,12 @@ struct SessionState {
     since_compaction: usize,
     boundaries: Vec<Boundary>,
     last_target: Option<TargetKey>,
-    /// Turn ids already delivered under the current anchor lineage. Lets a
+    /// Turns already delivered under the current anchor lineage. Lets a
     /// stateful Responses request slice to the post-anchor delta turns
     /// instead of replaying the entire transcript under `previous_response_id`.
-    sent: Vec<String>,
+    /// Keep the bytes as well as IDs so an explicit delta can recover when
+    /// the provider definitively rejects its continuation anchor.
+    sent: Vec<ConversationTurn>,
 }
 
 /// LRU-bounded session map shared by every router clone.
@@ -211,8 +213,7 @@ struct Boundary {
     originals: Vec<ConversationTurn>,
 }
 
-type RequestPreflight =
-    dyn Fn(&ModelInvocationRequest) -> Result<(), AthenaError> + Send + Sync;
+type RequestPreflight = dyn Fn(&ModelInvocationRequest) -> Result<(), AthenaError> + Send + Sync;
 
 /// Retries occur only before any streaming output has been delivered. Replaying
 /// a partially consumed response could duplicate text or execute tools twice.
@@ -230,6 +231,25 @@ pub struct MultiProtocolRouter {
     phase_overrides: Vec<(TaskPhase, ModelTarget)>,
     discovery_probe_urls: Option<Vec<String>>,
     request_preflight: Option<Arc<RequestPreflight>>,
+    credential_bindings: Vec<CredentialBinding>,
+}
+
+/// A profile-level credential override (`api_key_env`). It applies only to
+/// targets with the same pool provider, model id and base URL, so the bound
+/// keys can never be sent to another provider or endpoint.
+#[derive(Clone, Debug)]
+struct CredentialBinding {
+    provider: String,
+    model_id: String,
+    base_url: Option<String>,
+    pool: String,
+}
+impl CredentialBinding {
+    fn matches(&self, target: &ModelTarget) -> bool {
+        MultiProtocolRouter::pool_id(target) == self.provider
+            && target.model_id == self.model_id
+            && target.base_url == self.base_url
+    }
 }
 impl MultiProtocolRouter {
     pub fn new_default() -> Self {
@@ -254,7 +274,36 @@ impl MultiProtocolRouter {
             phase_overrides: Vec::new(),
             discovery_probe_urls: None,
             request_preflight: None,
+            credential_bindings: Vec::new(),
         }
+    }
+    /// Authenticate `target` with the keys in environment variable `env_name`
+    /// (a single key or a comma-separated pool) instead of the provider-wide
+    /// `<PROVIDER>_API_KEY(S)`. The binding is exact: other models, endpoints
+    /// and providers keep their own pools. The first binding for a target wins.
+    pub fn with_credential_env(mut self, target: &ModelTarget, env_name: &str) -> Self {
+        if target.wire_protocol == WireProtocol::CliBridge
+            || self.credential_bindings.iter().any(|binding| binding.matches(target))
+        {
+            return self;
+        }
+        let provider = Self::pool_id(target).to_owned();
+        let pool = format!("{provider}#env:{}", env_name.trim());
+        self.vault.bind_env_pool(pool.clone(), env_name);
+        self.credential_bindings.push(CredentialBinding {
+            provider,
+            model_id: target.model_id.clone(),
+            base_url: target.base_url.clone(),
+            pool,
+        });
+        self
+    }
+    /// The vault pool that authenticates `target`.
+    pub(crate) fn credential_pool<'a>(&'a self, target: &'a ModelTarget) -> &'a str {
+        self.credential_bindings
+            .iter()
+            .find(|binding| binding.matches(target))
+            .map_or_else(|| Self::pool_id(target), |binding| binding.pool.as_str())
     }
     /// Install a session-aware budget check for every actual dispatch target.
     /// Rejected cascade candidates are skipped before credentials or I/O; the
@@ -270,6 +319,13 @@ impl MultiProtocolRouter {
     }
 
     fn check_request_preflight(&self, req: &ModelInvocationRequest) -> Result<(), AthenaError> {
+        if req.research_mode && req.target.wire_protocol == WireProtocol::CliBridge {
+            // Built-in policy precedes optional caller callbacks, including on
+            // fallback, phase, retry, and summary/compaction dispatch paths.
+            return Err(AthenaError::Config(
+                "native CLI/SDK transport is unavailable in research mode".into(),
+            ));
+        }
         match &self.request_preflight {
             Some(preflight) => preflight(req),
             None => Ok(()),
@@ -423,10 +479,35 @@ impl MultiProtocolRouter {
                 }
                 Err(error) => return Err(error),
             };
-            match self
+            let replay = (candidate.store
+                && candidate.target.wire_protocol == WireProtocol::OpenaiResponses
+                && candidate.previous_response_id.is_some())
+            .then(|| {
+                let mut replay = candidate.clone();
+                replay.previous_response_id = None;
+                replay.turns = sent.clone();
+                replay
+            });
+            let result = self
                 .dispatch_stream_target(candidate, admission.probe, guard)
-                .await
-            {
+                .await;
+            let result = match (result, replay) {
+                (Err(error), Some(replay)) if matches!(&error, AthenaError::Provider { status: Some(400 | 404), message, .. } if message == crate::transport::REJECTED_CONTINUATION) =>
+                {
+                    // Only an explicit rejected anchor permits replay, once.
+                    // Transient failures or errors after accepted deltas never
+                    // enter this path, avoiding speculative duplicate work.
+                    let admission = self.health.admit(&health_key);
+                    if !admission.allowed {
+                        return Err(error);
+                    }
+                    let guard = ProbeGuard::arm(&self.health, &health_key, admission.probe);
+                    self.dispatch_stream_target(replay, admission.probe, guard)
+                        .await
+                }
+                (result, _) => result,
+            };
+            match result {
                 Ok(stream) => {
                     // The runtime will persist this stream's response id.
                     // Remember the actual provider, rather than the originally
@@ -487,7 +568,7 @@ impl MultiProtocolRouter {
                 None => Ok(stream.boxed()),
             };
         }
-        let provider = Self::pool_id(&req.target);
+        let provider = self.credential_pool(&req.target);
         let mut excluded = HashSet::new();
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
@@ -610,7 +691,7 @@ impl MultiProtocolRouter {
         ) {
             return self.summarize(req).await;
         }
-        let provider = Self::pool_id(&req.target);
+        let provider = self.credential_pool(&req.target);
         let mut excluded = HashSet::new();
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
@@ -704,7 +785,7 @@ impl MultiProtocolRouter {
     async fn prepare(
         &self,
         mut req: ModelInvocationRequest,
-    ) -> Result<(ModelInvocationRequest, Vec<String>), AthenaError> {
+    ) -> Result<(ModelInvocationRequest, Vec<ConversationTurn>), AthenaError> {
         let session = self.session(&req.session_id);
         let mut state = session.lock().await;
         let target = TargetKey::from_request(&req);
@@ -803,13 +884,19 @@ impl MultiProtocolRouter {
         }
         let mut sent = Vec::new();
         if req.store && req.target.wire_protocol == WireProtocol::OpenaiResponses {
-            sent.extend(req.turns.iter().map(|turn| turn.id.clone()));
+            sent.extend(req.turns.iter().cloned());
             if req.previous_response_id.is_some() && !state.sent.is_empty() && !sent.is_empty() {
-                if sent.starts_with(&state.sent) && sent.len() > state.sent.len() {
+                if sent
+                    .iter()
+                    .map(|turn| &turn.id)
+                    .take(state.sent.len())
+                    .eq(state.sent.iter().map(|turn| &turn.id))
+                    && sent.len() > state.sent.len()
+                {
                     req.turns.drain(..state.sent.len());
                 } else {
-                    let prior: HashSet<_> = state.sent.iter().collect();
-                    if sent.iter().any(|id| prior.contains(id)) {
+                    let prior: HashSet<_> = state.sent.iter().map(|turn| &turn.id).collect();
+                    if sent.iter().any(|turn| prior.contains(&turn.id)) {
                         // Replay or fork: a divergent transcript cannot extend that anchor.
                         req.previous_response_id = None;
                     } else {
@@ -969,7 +1056,7 @@ impl MultiProtocolRouter {
     ) -> Result<Vec<DiscoveredModel>, AthenaError> {
         // Probing an unconfigured localhost port must never disclose a key.
         let key = if use_credentials {
-            self.vault.acquire(Self::pool_id(target))?
+            self.vault.acquire(self.credential_pool(target))?
         } else {
             None
         };
@@ -1348,6 +1435,7 @@ mod tests {
     }
     fn request(turns: Vec<ConversationTurn>) -> ModelInvocationRequest {
         ModelInvocationRequest {
+            research_mode: false,
             session_id: "s".into(),
             target: ModelTarget::gpt_6_1_sol_default(),
             static_system_blocks: vec![],
@@ -1401,6 +1489,105 @@ mod tests {
         let listener = TcpListener::from_std(listener).unwrap();
         (listener, format!("http://{address}/v1"))
     }
+
+    #[tokio::test]
+    async fn profile_credential_env_binds_exact_targets_without_leaking_to_other_pools() {
+        // Synthetic credentials live in a child process instead of mutating the
+        // multithreaded test process's environment.
+        const CHILD: &str = "ATHENA_TEST_ROUTER_CREDENTIAL_ENV_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "router::tests::profile_credential_env_binds_exact_targets_without_leaking_to_other_pools"])
+                .env(CHILD, "1")
+                .env("ATHENA_TEST_PROFILE_KEY", " profile-one, profile-two ,")
+                .env("GROQ_API_KEY", "groq-default")
+                .env_remove("GROQ_API_KEYS")
+                .env_remove("ATHENA_TEST_UNSET_PROFILE_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("OPENAI_API_KEYS")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "router child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (listener, url) = local_listener();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let raw = read_request(&mut socket).await;
+                sink.lock().unwrap().push(raw);
+                write_response(
+                    &mut socket, "200 OK",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+                    "text/event-stream",
+                ).await;
+            }
+        });
+        let target = |provider: &str, model: &str| ModelTarget {
+            provider_id: provider.into(),
+            model_id: model.into(),
+            base_url: Some(url.clone()),
+            wire_protocol: WireProtocol::OpenaiChatCompletions,
+            ..ModelTarget::gpt_6_1_sol_default()
+        };
+        let profile = target("groq", "profile-model");
+        let unset = target("groq", "unset-model");
+        let router = MultiProtocolRouter::with_vault(Arc::new(AuthVault::new()))
+            .with_compaction_interval(0)
+            .with_max_attempts(1)
+            .with_credential_env(&profile, "ATHENA_TEST_PROFILE_KEY")
+            .with_credential_env(&unset, "ATHENA_TEST_UNSET_PROFILE_KEY");
+        for candidate in [
+            profile.clone(),
+            profile.clone(),
+            target("groq", "default-model"),
+            target("openai", "profile-model"),
+            unset.clone(),
+        ] {
+            let mut req = request(vec![text_turn("hi")]);
+            req.target = candidate;
+            let mut deltas = tokio::time::timeout(std::time::Duration::from_secs(5), router.stream(req))
+                .await
+                .unwrap()
+                .unwrap();
+            while let Some(delta) = deltas.next().await {
+                delta.unwrap();
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await.unwrap().unwrap();
+        let auth = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| {
+                raw.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization").then(|| value.trim().to_owned())
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            auth,
+            [
+                // The bound comma-separated pool rotates.
+                Some("Bearer profile-one".to_owned()),
+                Some("Bearer profile-two".to_owned()),
+                // Another model of the same provider keeps GROQ_API_KEY.
+                Some("Bearer groq-default".to_owned()),
+                // Another provider on the same endpoint never sees the profile key.
+                None,
+                // An unset override sends no key instead of the provider default.
+                None,
+            ]
+        );
+    }
     #[tokio::test]
     async fn budget_preflight_skips_unpriced_primary_before_io_and_uses_known_fallback() {
         let (blocked, blocked_url) = local_listener();
@@ -1428,14 +1615,20 @@ mod tests {
             .with_compaction_interval(0)
             .with_fallback_chain(vec![known])
             .with_request_preflight(move |candidate| {
-                captured.lock().unwrap().push(candidate.target.model_id.clone());
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(candidate.target.model_id.clone());
                 if crate::vault::TokenPricing::for_model(&candidate.target.model_id).is_none() {
                     return Err(AthenaError::Config("unknown pricing under USD cap".into()));
                 }
                 Ok(())
             });
-        let mut deltas = tokio::time::timeout(std::time::Duration::from_secs(5), router.stream(req))
-            .await.unwrap().unwrap();
+        let mut deltas =
+            tokio::time::timeout(std::time::Duration::from_secs(5), router.stream(req))
+                .await
+                .unwrap()
+                .unwrap();
         let mut text = String::new();
         while let Some(delta) = deltas.next().await {
             if let StreamDelta::TextDelta { delta } = delta.unwrap() {
@@ -1444,7 +1637,11 @@ mod tests {
         }
         assert_eq!(text, "priced fallback");
         server.await.unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), blocked.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), blocked.accept())
+                .await
+                .is_err()
+        );
         let checked = checked.lock().unwrap();
         assert_eq!(checked.first().unwrap(), "gpt-6.2-sol");
         assert!(checked.iter().skip(1).all(|model| model == "gpt-6.1-sol"));
@@ -1463,16 +1660,26 @@ mod tests {
         let router = MultiProtocolRouter::with_vault(Arc::new(AuthVault::new()))
             .with_fallback_chain(vec![fallback])
             .with_request_preflight(move |candidate| {
-                captured.lock().unwrap().push(candidate.target.model_id.clone());
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(candidate.target.model_id.clone());
                 Err(AthenaError::Config("unknown pricing under USD cap".into()))
             });
-        assert!(matches!(router.stream(req.clone()).await, Err(AthenaError::Config(_))));
+        assert!(matches!(
+            router.stream(req.clone()).await,
+            Err(AthenaError::Config(_))
+        ));
         assert_eq!(*checked.lock().unwrap(), vec!["gpt-6.2", "gpt-6.2-sol"]);
         assert!(router.compact(req.clone()).await.is_err());
         req.target.wire_protocol = WireProtocol::OpenaiChatCompletions;
         assert!(router.compact(req).await.is_err());
         assert_eq!(checked.lock().unwrap().len(), 4);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1522,7 +1729,11 @@ mod tests {
         ));
         assert_eq!(*calls.lock().unwrap(), 3);
         let listener = server.await.unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

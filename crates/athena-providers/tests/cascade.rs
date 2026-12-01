@@ -128,6 +128,7 @@ fn target(base: String, protocol: WireProtocol) -> ModelTarget {
 
 fn request(primary: ModelTarget) -> ModelInvocationRequest {
     ModelInvocationRequest {
+        research_mode: false,
         session_id: "cascade-session".into(),
         target: primary,
         static_system_blocks: vec![ContentBlock::Text {

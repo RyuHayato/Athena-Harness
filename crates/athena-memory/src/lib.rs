@@ -8,6 +8,7 @@ mod ranking;
 mod store;
 mod tools;
 
+pub use athena_contract::CompletedToolExecution;
 pub use store::normalize_workspace;
 
 use std::path::Path;
@@ -73,5 +74,16 @@ impl MemoryEngine for AthenaMemoryStore {
         turns: &[ConversationTurn],
     ) -> Result<Vec<String>, AthenaError> {
         AthenaMemoryStore::curate_from_turns(self, workspace, session_id, turns).await
+    }
+
+    async fn curate_from_execution_evidence(
+        &self,
+        workspace: Option<&Path>,
+        session_id: &str,
+        turns: &[ConversationTurn],
+        evidence: &[CompletedToolExecution],
+    ) -> Result<Vec<String>, AthenaError> {
+        AthenaMemoryStore::curate_from_execution_evidence(self, workspace, session_id, turns, evidence)
+            .await
     }
 }

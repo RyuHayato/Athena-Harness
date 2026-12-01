@@ -1,5 +1,7 @@
 //! Wave-6 privacy regressions use synthetic credentials and temporary stores.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -41,7 +43,12 @@ fn turn(role: TurnRole, blocks: Vec<ContentBlock>) -> ConversationTurn {
 
 fn result(content: String, is_error: bool) -> ContentBlock {
     ContentBlock::ToolResult {
-        tool_call_id: "synthetic-call".into(),
+        tool_call_id: if is_error {
+            "synthetic-failure"
+        } else {
+            "synthetic-success"
+        }
+        .into(),
         tool_name: "shell".into(),
         content,
         is_error,
@@ -204,6 +211,21 @@ async fn curator_scans_full_recovery_sources_before_truncation() {
         );
         let turns = vec![
             turn(
+                TurnRole::User,
+                vec![ContentBlock::Text {
+                    text: "Repair the build".into(),
+                    cache_control: None,
+                }],
+            ),
+            turn(
+                TurnRole::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "synthetic-failure".into(),
+                    name: "shell".into(),
+                    args: json!({"command": "cargo check"}),
+                }],
+            ),
+            turn(
                 TurnRole::Tool,
                 vec![result(
                     if in_error {
@@ -213,6 +235,14 @@ async fn curator_scans_full_recovery_sources_before_truncation() {
                     },
                     true,
                 )],
+            ),
+            turn(
+                TurnRole::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "synthetic-success".into(),
+                    name: "shell".into(),
+                    args: json!({"command": "cargo check"}),
+                }],
             ),
             turn(
                 TurnRole::Tool,
@@ -227,7 +257,12 @@ async fn curator_scans_full_recovery_sources_before_truncation() {
             ),
         ];
         assert!(store
-            .curate_from_turns(Some(dir.path()), "synthetic-session", &turns)
+            .curate_from_execution_evidence(
+                Some(dir.path()),
+                "synthetic-session",
+                &turns,
+                &common::completed_executions("synthetic-session", &turns),
+            )
             .await
             .unwrap()
             .is_empty());

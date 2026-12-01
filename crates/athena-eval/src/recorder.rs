@@ -110,6 +110,13 @@ pub(crate) fn record_trial_artifacts(
         "cost_usd": recorded.outcome.cost_usd,
         "tool_calls": recorded.outcome.tool_calls,
         "tool_errors": recorded.outcome.tool_errors,
+        "usage_available": recorded.usage_observed,
+        "usage": recorded.usage_observed.then(|| serde_json::json!({
+            "input_tokens": recorded.outcome.input_tokens,
+            "output_tokens": recorded.outcome.output_tokens,
+            "cached_tokens": recorded.outcome.cached_tokens,
+            "cost_usd": recorded.outcome.cost_usd,
+        })),
         "git_patch_available": recorded.patch.is_some(),
         "assertions": recorded
             .assertion_outcomes
@@ -128,6 +135,9 @@ pub(crate) fn record_trial_artifacts(
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     std::fs::write(trial_dir.join("summary.json"), payload)?;
     std::fs::write(trial_dir.join("transcript.txt"), &recorded.transcript)?;
+    let events = serde_json::to_vec_pretty(&recorded.events)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    std::fs::write(trial_dir.join("events.json"), events)?;
     // Always present: an empty patch means "no diff captured / clean worktree".
     std::fs::write(trial_dir.join("workspace.patch"), recorded.patch.as_deref().unwrap_or(""))?;
     Ok(trial_dir)
@@ -177,7 +187,11 @@ pub async fn execute_suite_with_artifacts(
                     let mut outcome = recorded.outcome;
                     if let Err(err) = record_result {
                         outcome.passed = false;
-                        outcome.failure_reason = Some(format!("artifact recording failed: {err}"));
+                        let reason = format!("artifact recording failed: {err}");
+                        outcome.failure_reason = Some(match outcome.failure_reason {
+                            Some(terminal) => format!("{terminal}; {reason}"),
+                            None => reason,
+                        });
                     }
                     outcome
                 }
@@ -272,6 +286,8 @@ mod tests {
                 },
             ],
             patch: Some("diff --git a/x b/x\n+new line\n".to_string()),
+            usage_observed: true,
+            events: Vec::new(),
         }
     }
 

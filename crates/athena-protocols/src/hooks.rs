@@ -70,6 +70,23 @@ fn config_error(message: impl Into<String>) -> AthenaError {
     AthenaError::Config(message.into())
 }
 
+fn plugin_data_path(
+    root: &Path,
+    explicit_data_dir: Option<PathBuf>,
+    platform_data_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, AthenaError> {
+    let data = match explicit_data_dir {
+        Some(path) if path.as_os_str().is_empty() => {
+            return Err(config_error("ATHENA_DATA_DIR must not be empty"));
+        }
+        Some(path) => path.join("plugins"),
+        None => platform_data_dir()
+            .unwrap_or_else(|| root.join(".data"))
+            .join("athena-harness/plugins"),
+    };
+    Ok(data.join(root.file_name().unwrap_or_default()))
+}
+
 /// Validate a root hooks.json document without executing any handlers.
 pub fn validate_config(value: &Value) -> Result<(), AthenaError> {
     let mut hooks = Vec::new();
@@ -202,10 +219,11 @@ impl HookRunner {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
             let root = normalize_canonical_path(plugin_root)?;
-            let data = dirs::data_local_dir()
-                .unwrap_or_else(|| root.join(".data"))
-                .join("athena-harness/plugins")
-                .join(root.file_name().unwrap_or_default());
+            let data = plugin_data_path(
+                &root,
+                std::env::var_os("ATHENA_DATA_DIR").map(PathBuf::from),
+                dirs::data_local_dir,
+            )?;
             let document: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
             parse_document(&document, &hook_dir, &root, &data, &mut runner.hooks)?;
         }
@@ -524,6 +542,28 @@ pub fn invocation_payload(request: Value, step_idx: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_plugin_data_directory_avoids_platform_data() {
+        let root = Path::new("workspace/plugin");
+        assert_eq!(
+            plugin_data_path(root, Some(PathBuf::from("isolated-data")), || {
+                panic!("platform data consulted despite explicit ATHENA_DATA_DIR")
+            }).unwrap(),
+            Path::new("isolated-data").join("plugins/plugin"),
+        );
+        assert_eq!(
+            plugin_data_path(root, None, || Some(PathBuf::from("platform-data"))).unwrap(),
+            Path::new("platform-data").join("athena-harness/plugins/plugin"),
+        );
+        assert_eq!(
+            plugin_data_path(root, None, || None).unwrap(),
+            root.join(".data/athena-harness/plugins/plugin"),
+        );
+        assert!(plugin_data_path(root, Some(PathBuf::new()), || {
+            panic!("empty explicit ATHENA_DATA_DIR fell back to platform data")
+        }).unwrap_err().to_string().contains("ATHENA_DATA_DIR must not be empty"));
+    }
 
     #[test]
     fn parses_powershell_file_script_and_trailing_args() {

@@ -103,7 +103,7 @@ pub(crate) fn upsert_edge(
         "INSERT INTO memory_edges(source_id,target_id,relation,weight,created_at)
          VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(source_id,target_id,relation)
-         DO UPDATE SET weight=excluded.weight, created_at=excluded.created_at",
+         DO UPDATE SET weight=excluded.weight",
         params![source_id, target_id, relation, weight, Utc::now().to_rfc3339()],
     )
     .map_err(storage)?;

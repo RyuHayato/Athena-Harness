@@ -14,8 +14,13 @@ use std::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+pub(crate) type ClarificationOp = Box<dyn FnOnce(&Connection) -> Result<serde_json::Value, AthenaError> + Send>;
 type Reply<T> = oneshot::Sender<Result<T, AthenaError>>;
 enum Command {
+    Clarification(ClarificationOp, Reply<serde_json::Value>),
+    TurnFenced(String, ConversationTurn, String, Reply<()>),
+    DispatchFenced(CallJournalDispatch, String, Reply<()>),
+    CompletionFenced(CallJournalCompletion, String, Reply<()>),
     Create(String, PathBuf, String, Reply<()>),
     Turn(String, ConversationTurn, Reply<()>),
     Event(HarnessEvent, Reply<()>),
@@ -31,12 +36,79 @@ enum Command {
     Checkpoints(String, Reply<Vec<(String, String)>>),
     CheckpointRecords(String, Reply<Vec<CheckpointEvent>>),
     RestoreToTurn(String, String, Reply<()>),
+    #[cfg(test)]
     Recall(
         String,
         Option<String>,
         usize,
         Reply<Vec<(SessionSummary, String)>>,
     ),
+    ScopedRecall(String, PathBuf, String, Option<String>, Option<String>, usize, Reply<Vec<RecallHit>>),
+    ValidateRecallCaller(String, PathBuf, Reply<()>),
+    ValidateRecallContext(String, PathBuf, Option<PathBuf>, Reply<()>),
+    AuthorizeChild(String, String, Reply<()>),
+    JournalIntent(CallJournalIntent, Reply<()>),
+    JournalDispatch(CallJournalDispatch, Reply<()>),
+    JournalCompletion(CallJournalCompletion, Reply<()>),
+    JournalForTurn(String, String, Reply<Vec<CallJournalEntry>>),
+    RecoverTurn(String, String, ConversationTurn, Reply<Vec<ConversationTurn>>),
+    CompletedEvidence(String, Reply<Vec<CompletedCallEvidence>>),
+}
+
+pub(crate) struct RecallHit {
+    pub summary: SessionSummary,
+    pub excerpt: String,
+    pub turn_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CallJournalIntent {
+    pub session_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub requested_args: serde_json::Value,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CallJournalDispatch {
+    pub session_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub effective_args: serde_json::Value,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CallJournalCompletion {
+    pub session_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub output: athena_contract::ToolOutput,
+    pub execution_status: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CallJournalEntry {
+    pub call_id: String,
+    pub tool_name: String,
+    pub requested_args: serde_json::Value,
+    pub effective_args: Option<serde_json::Value>,
+    pub state: String,
+    pub output: Option<athena_contract::ToolOutput>,
+    pub execution_status: Option<String>,
+}
+
+/// Durable execution receipts correlated with actual calls on the active branch.
+/// Supplied conversation text alone cannot create these records.
+#[derive(Clone, Debug, Serialize)]
+pub struct CompletedCallEvidence {
+    pub session_id: String,
+    pub assistant_turn_id: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub requested_args: serde_json::Value,
+    pub effective_args: serde_json::Value,
+    pub output: athena_contract::ToolOutput,
 }
 
 /// A persisted `CheckpointCreated` event with its original event timestamp.
@@ -49,47 +121,81 @@ pub(crate) struct CheckpointEvent {
 
 #[derive(Clone)]
 pub(crate) struct SessionPolicy {
+    pub execution: Option<crate::execution::SessionExecutionDescriptor>,
+    pub research_mode: bool,
     pub read_only: bool,
     pub worktree_path: Option<PathBuf>,
     pub target: Option<ModelTarget>,
     pub sandbox_mode: SandboxMode,
     pub verification_enabled: bool,
     pub swarm_depth: usize,
+    pub approval_policy: athena_contract::ApprovalPolicy,
+    pub max_steps: Option<usize>,
 }
 impl Default for SessionPolicy {
     fn default() -> Self {
         Self {
+            execution: None,
+            research_mode: false,
             read_only: false,
             worktree_path: None,
             target: None,
             sandbox_mode: SandboxMode::Restricted,
             verification_enabled: true,
             swarm_depth: 0,
+            approval_policy: athena_contract::ApprovalPolicy::Interactive,
+            max_steps: None,
         }
     }
 }
 
+/// Clones share one writer. The last clone closes the mailbox and joins the
+/// writer thread, so its SQLite connection (and the WAL/SHM handles Windows
+/// keeps locked) is released before `drop` returns. Ordinary clones never block.
 #[derive(Clone)]
 pub struct EventStore {
-    tx: std_mpsc::Sender<Command>,
+    writer: std::sync::Arc<WriterHandle>,
+    pub(crate) db_path: std::sync::Arc<PathBuf>,
+}
+struct WriterHandle {
+    tx: Option<std_mpsc::Sender<Command>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Drop for WriterHandle {
+    fn drop(&mut self) {
+        // Closing the channel ends `rx.recv()` after already-queued commands.
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            // A writer-thread-owned clone must not join itself (that would
+            // deadlock); its connection closes when the thread returns.
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
+            }
+        }
+    }
 }
 impl EventStore {
     /// Open/configure SQLite synchronously, then hand ownership to one writer thread.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AthenaError> {
-        let path = path.as_ref().to_path_buf();
+        let path = if path.as_ref().is_absolute() { path.as_ref().to_path_buf() } else { std::env::current_dir()?.join(path) };
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path).map_err(storage)?;
+        let conn = Connection::open(&path).map_err(storage)?;
         configure(&conn)?;
         let (tx, rx) = std_mpsc::channel::<Command>();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("athena-sqlite-writer".into())
             .spawn(move || {
+                // `conn` is owned by this closure and closed when the mailbox
+                // closes, before the joined thread finishes.
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
+                        Command::Clarification(f,r) => respond(r,f(&conn)),
+                        Command::TurnFenced(id,t,token,r) => respond(r,append_turn_checked(&conn,&id,&t,None,Some(&token)).map(|_|())),
+                        Command::DispatchFenced(record,token,r) => respond(r,journal_dispatch_fenced(&conn,&record,Some(&token))),
                         Command::Create(id, cwd, title, r) => {
                             respond(r, create(&conn, &id, &cwd, &title))
                         }
@@ -113,18 +219,59 @@ impl EventStore {
                         Command::RestoreToTurn(id, turn, r) => {
                             respond(r, restore_to_turn(&conn, &id, &turn))
                         }
+                        #[cfg(test)]
                         Command::Recall(q, sid, n, r) => {
                             respond(r, recall(&conn, &q, sid.as_deref(), n))
+                        }
+                        Command::ScopedRecall(caller, cwd, q, sid, turn_id, n, r) => {
+                            respond(r, scoped_recall(&conn, &caller, &cwd, &q, sid.as_deref(), turn_id.as_deref(), n))
+                        }
+                        Command::ValidateRecallCaller(id, cwd, r) => {
+                            respond(r, validate_recall_caller(&conn, &id, &cwd))
+                        }
+                        Command::ValidateRecallContext(id, cwd, worktree, r) => {
+                            respond(r, validate_recall_context(&conn, &id, &cwd, worktree.as_deref()))
+                        }
+                        Command::AuthorizeChild(parent, child, r) => {
+                            respond(r, authorize_child(&conn, &parent, &child))
+                        }
+                        Command::JournalIntent(record, r) => {
+                            respond(r, journal_intent(&conn, &record))
+                        }
+                        Command::JournalDispatch(record, r) => {
+                            respond(r, journal_dispatch(&conn, &record))
+                        }
+                        Command::JournalCompletion(record, r) => {
+                            respond(r, journal_completion(&conn, &record))
+                        }
+                        Command::CompletionFenced(record, token, r) => {
+                            respond(r, journal_completion_fenced(&conn, &record, &token))
+                        }
+                        Command::JournalForTurn(session_id, turn_id, r) => {
+                            respond(r, journal_for_turn(&conn, &session_id, &turn_id))
+                        }
+                        Command::RecoverTurn(session_id, head, turn, r) => {
+                            respond(r, append_turn_if_current(&conn, &session_id, &turn, Some(&head))
+                                .and_then(|_| active_turns(&conn, &session_id)))
+                        }
+                        Command::CompletedEvidence(session_id, r) => {
+                            respond(r, completed_evidence(&conn, &session_id))
                         }
                     }
                 }
             })
             .map_err(|e| AthenaError::Storage(e.to_string()))?;
-        Ok(Self { tx })
+        Ok(Self {
+            writer: std::sync::Arc::new(WriterHandle { tx: Some(tx), worker: Some(worker) }),
+            db_path: std::sync::Arc::new(path),
+        })
     }
     async fn request<T>(&self, f: impl FnOnce(Reply<T>) -> Command) -> Result<T, AthenaError> {
         let (tx, rx) = oneshot::channel();
-        self.tx
+        self.writer
+            .tx
+            .as_ref()
+            .ok_or_else(|| AthenaError::Storage("database writer stopped".into()))?
             .send(f(tx))
             .map_err(|_| AthenaError::Storage("database writer stopped".into()))?;
         rx.await
@@ -145,6 +292,15 @@ impl EventStore {
         turn: ConversationTurn,
     ) -> Result<(), AthenaError> {
         self.request(|r| Command::Turn(id.into(), turn, r)).await
+    }
+    pub(crate) async fn clarification_op(&self,f:ClarificationOp)->Result<serde_json::Value,AthenaError>{
+        self.request(|r|Command::Clarification(f,r)).await
+    }
+    pub(crate) async fn append_turn_fenced(&self,id:String,t:ConversationTurn,token:String)->Result<(),AthenaError>{
+        self.request(|r|Command::TurnFenced(id,t,token,r)).await
+    }
+    pub(crate) async fn dispatch_fenced(&self,record:CallJournalDispatch,token:String)->Result<(),AthenaError>{
+        self.request(|r|Command::DispatchFenced(record,token,r)).await
     }
     pub async fn append_event(&self, event: HarnessEvent) -> Result<(), AthenaError> {
         self.request(|r| Command::Event(event, r)).await
@@ -227,6 +383,7 @@ impl EventStore {
         self.request(|r| Command::RestoreToTurn(id.to_owned(), turn_id.to_owned(), r))
             .await
     }
+    #[cfg(test)]
     pub(crate) async fn recall_sessions(
         &self,
         query: &str,
@@ -236,6 +393,45 @@ impl EventStore {
         self.request(|r| Command::Recall(query.to_owned(), session_id.map(str::to_owned), limit, r))
             .await
     }
+    pub(crate) async fn scoped_recall_sessions(
+        &self, caller: &str, cwd: &Path, query: &str, session_id: Option<&str>,
+        turn_id: Option<&str>, limit: usize,
+    ) -> Result<Vec<RecallHit>, AthenaError> {
+        self.request(|r| Command::ScopedRecall(caller.into(), cwd.into(), query.into(),
+            session_id.map(str::to_owned), turn_id.map(str::to_owned), limit, r)).await
+    }
+    pub(crate) async fn validate_recall_caller(&self, id: &str, cwd: &Path) -> Result<(), AthenaError> {
+        self.request(|r| Command::ValidateRecallCaller(id.into(), cwd.into(), r)).await
+    }
+    pub(crate) async fn validate_recall_context(&self, id: &str, cwd: &Path, worktree: Option<&Path>) -> Result<(), AthenaError> {
+        self.request(|r|Command::ValidateRecallContext(id.to_owned(),cwd.to_owned(),worktree.map(Path::to_owned),r)).await
+    }
+    pub(crate) async fn authorize_child(&self, parent: &str, child: &str) -> Result<(), AthenaError> {
+        self.request(|r| Command::AuthorizeChild(parent.into(), child.into(), r)).await
+    }
+    pub(crate) async fn journal_intent(&self, record: CallJournalIntent) -> Result<(), AthenaError> {
+        self.request(|r| Command::JournalIntent(record, r)).await
+    }
+    pub(crate) async fn journal_dispatch(&self, record: CallJournalDispatch) -> Result<(), AthenaError> {
+        self.request(|r| Command::JournalDispatch(record, r)).await
+    }
+    pub(crate) async fn journal_completion(&self, record: CallJournalCompletion) -> Result<(), AthenaError> {
+        self.request(|r| Command::JournalCompletion(record, r)).await
+    }
+    pub(crate) async fn completion_fenced(&self, record: CallJournalCompletion, token:String) -> Result<(), AthenaError> {
+        self.request(|r| Command::CompletionFenced(record, token, r)).await
+    }
+    pub(crate) async fn journal_for_turn(&self, session_id: &str, turn_id: &str) -> Result<Vec<CallJournalEntry>, AthenaError> {
+        self.request(|r| Command::JournalForTurn(session_id.to_owned(), turn_id.to_owned(), r)).await
+    }
+    /// Append a recovery receipt only while the inspected branch remains active.
+    /// The returned chain is authoritative even if another client won the race.
+    pub(crate) async fn recover_turn(&self, session_id: &str, head: &str, turn: ConversationTurn) -> Result<Vec<ConversationTurn>, AthenaError> {
+        self.request(|r| Command::RecoverTurn(session_id.to_owned(), head.to_owned(), turn, r)).await
+    }
+    pub async fn completed_call_evidence(&self, session_id: &str) -> Result<Vec<CompletedCallEvidence>, AthenaError> {
+        self.request(|r| Command::CompletedEvidence(session_id.to_owned(), r)).await
+    }
 }
 fn respond<T>(r: Reply<T>, v: Result<T, AthenaError>) {
     let _ = r.send(v);
@@ -244,6 +440,7 @@ fn storage(e: rusqlite::Error) -> AthenaError {
     AthenaError::Storage(e.to_string())
 }
 fn configure(c: &Connection) -> Result<(), AthenaError> {
+    crate::clarification::configure(c)?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,cwd TEXT NOT NULL,title TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,active_turn_id TEXT);
 CREATE TABLE IF NOT EXISTS turns(session_id TEXT NOT NULL,id TEXT NOT NULL,parent_id TEXT,data TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,id),FOREIGN KEY(session_id) REFERENCES sessions(id));
@@ -251,7 +448,12 @@ CREATE INDEX IF NOT EXISTS turns_parent_idx ON turns(session_id,parent_id);
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_session_idx ON events(session_id,seq);
 CREATE INDEX IF NOT EXISTS events_kind_seq_idx ON events(kind,seq DESC);
-CREATE TABLE IF NOT EXISTS session_policies(session_id TEXT PRIMARY KEY,read_only INTEGER NOT NULL,worktree_path TEXT,target_json TEXT,sandbox_mode TEXT NOT NULL DEFAULT 'restricted',verification_enabled INTEGER NOT NULL DEFAULT 1,swarm_depth INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(session_id) REFERENCES sessions(id));
+CREATE TABLE IF NOT EXISTS session_policies(session_id TEXT PRIMARY KEY,read_only INTEGER NOT NULL,worktree_path TEXT,target_json TEXT,sandbox_mode TEXT NOT NULL DEFAULT 'restricted',verification_enabled INTEGER NOT NULL DEFAULT 1,swarm_depth INTEGER NOT NULL DEFAULT 0,approval_policy TEXT NOT NULL DEFAULT 'interactive',max_steps INTEGER,FOREIGN KEY(session_id) REFERENCES sessions(id));
+CREATE TABLE IF NOT EXISTS session_recall_scopes(session_id TEXT PRIMARY KEY,workspace TEXT NOT NULL,FOREIGN KEY(session_id) REFERENCES sessions(id));
+CREATE TABLE IF NOT EXISTS session_relationships(parent_id TEXT NOT NULL,child_id TEXT NOT NULL,PRIMARY KEY(parent_id,child_id),FOREIGN KEY(parent_id) REFERENCES sessions(id),FOREIGN KEY(child_id) REFERENCES sessions(id));
+CREATE INDEX IF NOT EXISTS session_relationships_child_idx ON session_relationships(child_id);
+CREATE TABLE IF NOT EXISTS call_journal(session_id TEXT NOT NULL,turn_id TEXT NOT NULL,call_id TEXT NOT NULL,tool_name TEXT NOT NULL,requested_args TEXT NOT NULL,effective_args TEXT,state TEXT NOT NULL,output_json TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(session_id,turn_id,call_id),FOREIGN KEY(session_id) REFERENCES sessions(id));
+CREATE INDEX IF NOT EXISTS call_journal_turn_idx ON call_journal(session_id,turn_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(session_id UNINDEXED,title,cwd,content);").map_err(storage)?;
     // Existing databases predate the policy columns. SQLite reports duplicate
     // column errors for already-upgraded installations, which are harmless.
@@ -260,6 +462,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(session_id UNINDEXED,
         ("sandbox_mode", "TEXT NOT NULL DEFAULT 'restricted'"),
         ("verification_enabled", "INTEGER NOT NULL DEFAULT 1"),
         ("swarm_depth", "INTEGER NOT NULL DEFAULT 0"),
+        ("approval_policy", "TEXT NOT NULL DEFAULT 'interactive'"),
+        ("max_steps", "INTEGER"),
+        ("research_mode", "INTEGER NOT NULL DEFAULT 0"),
+        ("execution_json", "TEXT"),
     ] {
         let sql = format!("ALTER TABLE session_policies ADD COLUMN {column} {definition}");
         if let Err(error) = c.execute(&sql, []) {
@@ -272,6 +478,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(session_id UNINDEXED,
             }
         }
     }
+    if let Err(error) = c.execute(
+        "ALTER TABLE call_journal ADD COLUMN execution_status TEXT", [],
+    ) {
+        if !error.to_string().to_ascii_lowercase().contains("duplicate column") {
+            return Err(storage(error));
+        }
+    }
     let mut st = c.prepare("SELECT id FROM sessions").map_err(storage)?;
     let ids = st
         .query_map([], |r| r.get::<_, String>(0))
@@ -280,6 +493,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(session_id UNINDEXED,
         .map_err(storage)?;
     drop(st);
     for id in ids {
+        if let Some((cwd, _)) = session_details(c, &id)? {
+            record_recall_workspace(c, &id, &cwd)?;
+        }
         reindex_active(c, &id)?;
     }
     Ok(())
@@ -290,6 +506,7 @@ fn now() -> String {
 fn create(c: &Connection, id: &str, cwd: &Path, title: &str) -> Result<(), AthenaError> {
     let ts = now();
     c.execute("INSERT INTO sessions(id,cwd,title,created_at,updated_at) VALUES(?1,?2,?3,?4,?4) ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd,title=excluded.title,updated_at=excluded.updated_at",params![id,cwd.to_string_lossy(),title,ts]).map_err(storage)?;
+    record_recall_workspace(c, id, cwd)?;
     index_session(c, id, title, &cwd.to_string_lossy(), "")
 }
 fn ensure(c: &Connection, id: &str) -> Result<(), AthenaError> {
@@ -355,8 +572,28 @@ fn reindex_active(c: &Connection, sid: &str) -> Result<(), AthenaError> {
     index_session(c, sid, &title, &cwd, &content)
 }
 fn append_turn(c: &Connection, sid: &str, t: &ConversationTurn) -> Result<(), AthenaError> {
+    append_turn_if_current(c, sid, t, None).map(|_| ())
+}
+fn append_turn_if_current(c: &Connection, sid: &str, t: &ConversationTurn, expected_head: Option<&str>) -> Result<bool, AthenaError> {
+    append_turn_checked(c,sid,t,expected_head,None)
+}
+fn append_turn_checked(c: &Connection, sid: &str, t: &ConversationTurn, expected_head: Option<&str>, token:Option<&str>) -> Result<bool, AthenaError> {
     ensure(c, sid)?;
     let tx = c.unchecked_transaction().map_err(storage)?;
+    tx.execute("UPDATE sessions SET updated_at=updated_at WHERE id=?1",[sid]).map_err(storage)?;
+    if t.role==TurnRole::User { crate::clarification::check_user_admission(&tx,sid)?; }
+    if let Some(token)=token { crate::clarification::validate_claim(&tx,sid,token)?; }
+    if let Some(head) = expected_head {
+        // Start with a conditional write rather than a read: independent cold
+        // resumes serialize here without a deferred-transaction snapshot race.
+        let changed = tx.execute(
+            "UPDATE sessions SET active_turn_id=?3,updated_at=?4 WHERE id=?1 AND active_turn_id=?2",
+            params![sid, head, t.id, now()],
+        ).map_err(storage)?;
+        if changed == 0 {
+            return Ok(false);
+        }
+    }
     let data = serde_json::to_string(t)?;
     tx.execute("INSERT OR REPLACE INTO turns(session_id,id,parent_id,data,created_at) VALUES(?1,?2,?3,?4,?5)",params![sid,t.id,t.parent_id,data,t.created_at.to_rfc3339()]).map_err(storage)?;
     tx.execute(
@@ -402,7 +639,9 @@ fn append_turn(c: &Connection, sid: &str, t: &ConversationTurn) -> Result<(), At
         .collect::<Vec<_>>()
         .join(" ");
     index_session(&tx, sid, &title, &cwd, &content)?;
-    tx.commit().map_err(storage)
+    if let Some(token)=token {crate::clarification::advance_claim(&tx,sid,token,&t.id)?;}
+    tx.commit().map_err(storage)?;
+    Ok(true)
 }
 fn append_event(c: &Connection, e: &HarnessEvent) -> Result<(), AthenaError> {
     let (sid, kind) = match e {
@@ -488,8 +727,8 @@ fn session_details(c: &Connection, id: &str) -> Result<Option<(PathBuf, String)>
     Ok(row.map(|(cwd, title)| (PathBuf::from(cwd), title)))
 }
 fn session_policy(c: &Connection, id: &str) -> Result<SessionPolicy, AthenaError> {
-    c.query_row(
-        "SELECT read_only,worktree_path,target_json,sandbox_mode,verification_enabled,swarm_depth FROM session_policies WHERE session_id=?1",
+    let row = c.query_row(
+        "SELECT read_only,worktree_path,target_json,sandbox_mode,verification_enabled,swarm_depth,approval_policy,max_steps,research_mode,execution_json FROM session_policies WHERE session_id=?1",
         [id],
         |r| {
             let target_json: Option<String> = r.get(2)?;
@@ -498,19 +737,30 @@ fn session_policy(c: &Connection, id: &str) -> Result<SessionPolicy, AthenaError
                 "bypass" => SandboxMode::Bypass,
                 _ => SandboxMode::Restricted,
             };
-            Ok(SessionPolicy {
+            Ok((SessionPolicy {
+                execution: None,
+                research_mode: r.get(8)?,
                 read_only: r.get(0)?,
                 worktree_path: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
                 target,
                 sandbox_mode: sandbox,
                 verification_enabled: r.get::<_, bool>(4)?,
                 swarm_depth: r.get::<_, usize>(5)?,
-            })
+                approval_policy: match r.get::<_, String>(6)?.as_str() {
+                    "auto_allow" => athena_contract::ApprovalPolicy::AutoAllow,
+                    "deny_all" => athena_contract::ApprovalPolicy::DenyAll,
+                    _ => athena_contract::ApprovalPolicy::Interactive,
+                },
+                max_steps: r.get::<_, Option<usize>>(7)?,
+            }, r.get::<_, Option<String>>(9)?))
         },
     )
     .optional()
-    .map(|p| p.unwrap_or_default())
-    .map_err(storage)
+    .map_err(storage)?;
+    match row {
+        Some((mut policy, raw)) => { policy.execution = crate::execution::parse_descriptor(raw.as_deref())?; Ok(policy) }
+        None => Ok(SessionPolicy::default()),
+    }
 }
 fn set_session_policy(c: &Connection, id: &str, policy: &SessionPolicy) -> Result<(), AthenaError> {
     let target_json = policy
@@ -522,11 +772,114 @@ fn set_session_policy(c: &Connection, id: &str, policy: &SessionPolicy) -> Resul
         SandboxMode::Restricted => "restricted",
         SandboxMode::Bypass => "bypass",
     };
-    c.execute("INSERT INTO session_policies(session_id,read_only,worktree_path,target_json,sandbox_mode,verification_enabled,swarm_depth) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_id) DO UPDATE SET read_only=excluded.read_only,worktree_path=excluded.worktree_path,target_json=excluded.target_json,sandbox_mode=excluded.sandbox_mode,verification_enabled=excluded.verification_enabled,swarm_depth=excluded.swarm_depth",
-        params![id, policy.read_only, policy.worktree_path.as_ref().map(|p| p.to_string_lossy().into_owned()), target_json, sandbox, policy.verification_enabled, policy.swarm_depth]).map_err(storage)?;
+    let approval = match policy.approval_policy {
+        athena_contract::ApprovalPolicy::AutoAllow => "auto_allow",
+        athena_contract::ApprovalPolicy::DenyAll => "deny_all",
+        athena_contract::ApprovalPolicy::Interactive => "interactive",
+    };
+    let execution_json = policy.execution.as_ref().map(serde_json::to_string).transpose()?;
+    c.execute("INSERT INTO session_policies(session_id,read_only,worktree_path,target_json,sandbox_mode,verification_enabled,swarm_depth,approval_policy,max_steps,research_mode,execution_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(session_id) DO UPDATE SET read_only=excluded.read_only,worktree_path=excluded.worktree_path,target_json=excluded.target_json,sandbox_mode=excluded.sandbox_mode,verification_enabled=excluded.verification_enabled,swarm_depth=excluded.swarm_depth,approval_policy=excluded.approval_policy,max_steps=excluded.max_steps,research_mode=excluded.research_mode,execution_json=excluded.execution_json",
+        params![id, policy.read_only, policy.worktree_path.as_ref().map(|p| p.to_string_lossy().into_owned()), target_json, sandbox, policy.verification_enabled, policy.swarm_depth, approval, policy.max_steps, policy.research_mode, execution_json]).map_err(storage)?;
     Ok(())
 }
+
+fn journal_intent(c: &Connection, record: &CallJournalIntent) -> Result<(), AthenaError> {
+    ensure(c, &record.session_id)?;
+    let requested = serde_json::to_string(&record.requested_args)?;
+    let ts = now();
+    c.execute(
+        "INSERT INTO call_journal(session_id,turn_id,call_id,tool_name,requested_args,effective_args,state,output_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,NULL,'intent',NULL,?6,?6) ON CONFLICT(session_id,turn_id,call_id) DO UPDATE SET tool_name=excluded.tool_name,requested_args=excluded.requested_args,updated_at=excluded.updated_at",
+        params![record.session_id, record.turn_id, record.call_id, record.tool_name, requested, ts],
+    ).map_err(storage)?;
+    Ok(())
+}
+
+fn journal_dispatch(c: &Connection, record: &CallJournalDispatch) -> Result<(), AthenaError> {
+    journal_dispatch_fenced(c,record,None)
+}
+fn journal_dispatch_fenced(c:&Connection,record:&CallJournalDispatch,token:Option<&str>)->Result<(),AthenaError>{
+    let tx=c.unchecked_transaction().map_err(storage)?;
+    tx.execute("UPDATE sessions SET updated_at=updated_at WHERE id=?1",[&record.session_id]).map_err(storage)?;
+    if let Some(token)=token {crate::clarification::validate_claim(&tx,&record.session_id,token)?;}
+    let c=&tx;
+    let effective = serde_json::to_string(&record.effective_args)?;
+    let ts = now();
+    let changed = c.execute(
+        "UPDATE call_journal SET effective_args=?4,state='dispatched',updated_at=?5 WHERE session_id=?1 AND turn_id=?2 AND call_id=?3 AND state='intent'",
+        params![record.session_id, record.turn_id, record.call_id, effective, ts],
+    ).map_err(storage)?;
+    if changed != 1 {
+        return Err(AthenaError::Storage("call dispatch has no recorded intent".into()));
+    }
+    tx.commit().map_err(storage)?;
+    Ok(())
+}
+
+fn journal_completion(c: &Connection, record: &CallJournalCompletion) -> Result<(), AthenaError> {
+    let output = serde_json::to_string(&record.output)?;
+    let ts = now();
+    let changed = c.execute(
+        "UPDATE call_journal SET state='completed',output_json=?4,updated_at=?5,execution_status=?6 WHERE session_id=?1 AND turn_id=?2 AND call_id=?3",
+        params![record.session_id, record.turn_id, record.call_id, output, ts, record.execution_status],
+    ).map_err(storage)?;
+    if changed != 1 {
+        return Err(AthenaError::Storage("call completion has no recorded intent".into()));
+    }
+    Ok(())
+}
+fn journal_completion_fenced(c:&Connection,record:&CallJournalCompletion,token:&str)->Result<(),AthenaError>{
+    let tx=c.unchecked_transaction().map_err(storage)?;
+    tx.execute("UPDATE sessions SET updated_at=updated_at WHERE id=?1",[&record.session_id]).map_err(storage)?;
+    crate::clarification::validate_claim(&tx,&record.session_id,token)?;
+    journal_completion(&tx,record)?;
+    tx.commit().map_err(storage)
+}
+
+fn journal_for_turn(c: &Connection, session_id: &str, turn_id: &str) -> Result<Vec<CallJournalEntry>, AthenaError> {
+    let mut statement = c.prepare("SELECT call_id,tool_name,requested_args,effective_args,state,output_json,execution_status FROM call_journal WHERE session_id=?1 AND turn_id=?2 ORDER BY rowid").map_err(storage)?;
+    let rows = statement.query_map(params![session_id, turn_id], |row| {
+        let requested: String = row.get(2)?;
+        let effective: Option<String> = row.get(3)?;
+        let output: Option<String> = row.get(5)?;
+        Ok(CallJournalEntry {
+            call_id: row.get(0)?,
+            tool_name: row.get(1)?,
+            requested_args: serde_json::from_str(&requested).unwrap_or(serde_json::Value::Null),
+            effective_args: effective.and_then(|value| serde_json::from_str(&value).ok()),
+            state: row.get(4)?,
+            output: output.and_then(|value| serde_json::from_str(&value).ok()),
+            execution_status: row.get(6)?,
+        })
+    }).map_err(storage)?;
+    rows.map(|row| row.map_err(storage)).collect()
+}
+
+fn completed_evidence(c: &Connection, session_id: &str) -> Result<Vec<CompletedCallEvidence>, AthenaError> {
+    let tx = c.unchecked_transaction().map_err(storage)?;
+    let mut evidence = Vec::new();
+    for turn in active_turns(&tx, session_id)? {
+        if turn.role != TurnRole::Assistant { continue; }
+        for entry in journal_for_turn(&tx, session_id, &turn.id)? {
+            if entry.state != "completed" || !turn.blocks.iter().any(|block| matches!(block,
+                ContentBlock::ToolUse { id, name, args } if *id == entry.call_id && *name == entry.tool_name && *args == entry.requested_args
+            )) { continue; }
+            // Hook-denied/unavailable calls can complete without dispatch. They
+            // are transcript results, never observed execution evidence.
+            let (Some(effective_args), Some(output)) = (entry.effective_args, entry.output) else { continue };
+            evidence.push(CompletedCallEvidence {
+                session_id: session_id.to_owned(), assistant_turn_id: turn.id.clone(),
+                call_id: entry.call_id, tool_name: entry.tool_name,
+                requested_args: entry.requested_args, effective_args, output,
+            });
+        }
+    }
+    tx.commit().map_err(storage)?;
+    Ok(evidence)
+}
 fn undo(c: &Connection, sid: &str) -> Result<Option<String>, AthenaError> {
+    let tx=c.unchecked_transaction().map_err(storage)?;
+    tx.execute("UPDATE sessions SET updated_at=updated_at WHERE id=?1",[sid]).map_err(storage)?;
+    let c=&tx;
     let active: Option<String> = c
         .query_row(
             "SELECT active_turn_id FROM sessions WHERE id=?1",
@@ -548,15 +901,20 @@ fn undo(c: &Connection, sid: &str) -> Result<Option<String>, AthenaError> {
         .optional()
         .map_err(storage)?
         .flatten();
+    crate::clarification::invalidate(c,sid)?;
     c.execute(
         "UPDATE sessions SET active_turn_id=?2,updated_at=?3 WHERE id=?1",
         params![sid, parent, now()],
     )
     .map_err(storage)?;
     reindex_active(c, sid)?;
+    tx.commit().map_err(storage)?;
     Ok(parent)
 }
 fn undo_prompt(c: &Connection, sid: &str) -> Result<Option<String>, AthenaError> {
+    let tx=c.unchecked_transaction().map_err(storage)?;
+    tx.execute("UPDATE sessions SET updated_at=updated_at WHERE id=?1",[sid]).map_err(storage)?;
+    let c=&tx;
     let active: Option<String> = c
         .query_row(
             "SELECT active_turn_id FROM sessions WHERE id=?1",
@@ -579,12 +937,14 @@ fn undo_prompt(c: &Connection, sid: &str) -> Result<Option<String>, AthenaError>
         .find(|t| t.role == TurnRole::User)
         .and_then(|t| t.parent_id.clone());
     // A non-empty active chain with no user turn is still rewindable; clear it.
+    crate::clarification::invalidate(c,sid)?;
     c.execute(
         "UPDATE sessions SET active_turn_id=?2,updated_at=?3 WHERE id=?1",
         params![sid, target_parent, now()],
     )
     .map_err(storage)?;
     reindex_active(c, sid)?;
+    tx.commit().map_err(storage)?;
     Ok(target_parent)
 }
 fn checkpoints(c: &Connection, sid: &str) -> Result<Vec<(String, String)>, AthenaError> {
@@ -644,6 +1004,9 @@ fn checkpoint_records(c: &Connection, sid: &str) -> Result<Vec<CheckpointEvent>,
 }
 
 fn restore_to_turn(c: &Connection, sid: &str, turn_id: &str) -> Result<(), AthenaError> {
+    let tx=c.unchecked_transaction().map_err(storage)?;
+    tx.execute("UPDATE sessions SET updated_at=updated_at WHERE id=?1",[sid]).map_err(storage)?;
+    let c=&tx;
     let exists: Option<String> = c
         .query_row(
             "SELECT id FROM turns WHERE session_id=?1 AND id=?2",
@@ -657,12 +1020,15 @@ fn restore_to_turn(c: &Connection, sid: &str, turn_id: &str) -> Result<(), Athen
             "unknown turn {turn_id} for session {sid}"
         )));
     }
+    crate::clarification::invalidate(c,sid)?;
     c.execute(
         "UPDATE sessions SET active_turn_id=?2,updated_at=?3 WHERE id=?1",
         params![sid, turn_id, now()],
     )
     .map_err(storage)?;
-    reindex_active(c, sid)
+    reindex_active(c, sid)?;
+    tx.commit().map_err(storage)?;
+    Ok(())
 }
 fn fork(c: &Connection, sid: &str, from: &str) -> Result<String, AthenaError> {
     let (cwd, title): (String, String) = c
@@ -695,9 +1061,12 @@ fn fork(c: &Connection, sid: &str, from: &str) -> Result<String, AthenaError> {
     // fork behind. Turn inserts are inlined because `append_turn` opens its own
     // transaction, which cannot nest inside this one.
     let tx = c.unchecked_transaction().map_err(storage)?;
+    tx.execute("UPDATE sessions SET updated_at=updated_at WHERE id=?1",[sid]).map_err(storage)?;
+    crate::clarification::check_fork(&tx,sid,from)?;
     let branch = Uuid::new_v4().to_string();
     create(&tx, &branch, Path::new(&cwd), &title)?;
     set_session_policy(&tx, &branch, &session_policy(&tx, sid)?)?;
+    authorize_child(&tx, sid, &branch)?;
     let mut parent = None;
     for mut t in chain {
         t.parent_id = parent.clone();
@@ -761,6 +1130,125 @@ fn copy_inherited_checkpoints(
     }
     Ok(())
 }
+fn workspace_identity(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() { return None; }
+    let path = std::fs::canonicalize(path).ok()?;
+    let value = crate::swarm::git_path(&path).to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let value = value.to_lowercase();
+    Some(value)
+}
+
+fn record_recall_workspace(c: &Connection, id: &str, cwd: &Path) -> Result<(), AthenaError> {
+    if let Some(workspace) = workspace_identity(cwd) {
+        c.execute("INSERT OR IGNORE INTO session_recall_scopes(session_id,workspace) VALUES(?1,?2)",
+            params![id, workspace]).map_err(storage)?;
+    }
+    Ok(())
+}
+
+fn recall_denied() -> AthenaError {
+    AthenaError::Tool { tool: "session_recall".into(),
+        message: "requested session or workspace is outside the caller's authorized recall scope".into() }
+}
+
+fn validate_recall_caller(c: &Connection, id: &str, cwd: &Path) -> Result<(), AthenaError> {
+    let recorded: Option<String> = c.query_row(
+        "SELECT workspace FROM session_recall_scopes WHERE session_id=?1", [id], |row|row.get(0)
+    ).optional().map_err(storage)?;
+    if recorded.is_none() || recorded != workspace_identity(cwd) { return Err(recall_denied()); }
+    Ok(())
+}
+
+fn validate_recall_context(c: &Connection, id: &str, cwd: &Path, worktree: Option<&Path>) -> Result<(), AthenaError> {
+    validate_recall_caller(c, id, cwd)?;
+    match (session_policy(c, id)?.worktree_path.as_deref(), worktree) {
+        (None, None) => Ok(()),
+        (Some(recorded), Some(supplied)) if workspace_identity(recorded).is_some()
+            && workspace_identity(recorded)==workspace_identity(supplied) => Ok(()),
+        _ => Err(recall_denied()),
+    }
+}
+
+fn authorize_child(c: &Connection, parent: &str, child: &str) -> Result<(), AthenaError> {
+    // Called only by native session creation/fork, never from model arguments.
+    c.execute("INSERT OR IGNORE INTO session_relationships(parent_id,child_id) VALUES(?1,?2)",
+        params![parent, child]).map_err(storage)?;
+    Ok(())
+}
+
+// Exact canonical workspace membership and explicitly recorded native family
+// relationships are the entire scope. Native delegation and forks explicitly
+// grant the connected family (including native siblings) reciprocal recall.
+// A sibling filesystem path, caller-supplied worktree config, or guessed ID
+// grants nothing. This predicate precedes search ordering and LIMIT; the user
+// session browser deliberately continues to use the unrestricted search API.
+const RECALL_SCOPE: &str = "WITH RECURSIVE edges(a,b) AS (
+ SELECT parent_id,child_id FROM session_relationships UNION ALL SELECT child_id,parent_id FROM session_relationships
+), related(id) AS (SELECT ?1 UNION SELECT edges.b FROM edges JOIN related ON edges.a=related.id)";
+const RECALL_ALLOWED: &str = "(s.id IN (SELECT id FROM related) OR s.id IN (
+ SELECT other.session_id FROM session_recall_scopes mine JOIN session_recall_scopes other ON other.workspace=mine.workspace WHERE mine.session_id=?1))";
+
+fn scoped_recall(
+    c: &Connection, caller: &str, cwd: &Path, q: &str, sid: Option<&str>,
+    turn_id: Option<&str>, n: usize,
+) -> Result<Vec<RecallHit>, AthenaError> {
+    validate_recall_caller(c, caller, cwd)?;
+    // Research grants only this inspected workspace, not ordinary family history
+    // from different worktrees/workspaces. This predicate is applied before LIMIT.
+    let allowed = if session_policy(c, caller)?.research_mode {
+        "(s.id IN (SELECT other.session_id FROM session_recall_scopes mine JOIN session_recall_scopes other ON other.workspace=mine.workspace WHERE mine.session_id=?1))"
+    } else { RECALL_ALLOWED };
+    if turn_id.is_some() && sid.is_none() { return Err(recall_denied()); }
+    if let Some(sid) = sid {
+        let sql = format!("{RECALL_SCOPE} SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?2 AND {allowed})");
+        let allowed: bool = c.query_row(&sql, params![caller, sid], |row|row.get(0)).map_err(storage)?;
+        if !allowed { return Err(recall_denied()); }
+    }
+    let sql = format!("{RECALL_SCOPE} SELECT s.id,s.cwd,s.title,s.updated_at,
+        (SELECT count(*) FROM turns t WHERE t.session_id=s.id) FROM sessions s
+        WHERE {allowed} AND (?2 IS NULL OR s.id=?2)
+        AND (?2 IS NOT NULL OR s.id<>?1)
+        AND (?2 IS NOT NULL OR ?3='' OR s.id IN (SELECT session_id FROM sessions_fts WHERE sessions_fts MATCH ?3))
+        ORDER BY s.updated_at DESC,s.id ASC LIMIT ?4");
+    let fts = fts_query(q);
+    let mut statement = c.prepare(&sql).map_err(storage)?;
+    let mut rows = statement.query(params![caller, sid, fts, n.clamp(1,20) as i64]).map_err(storage)?;
+    let terms = q.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+    let mut hits = Vec::new();
+    while let Some(row) = rows.next().map_err(storage)? {
+        let id: String = row.get(0).map_err(storage)?;
+        let date: String = row.get(3).map_err(storage)?;
+        let summary = SessionSummary { session_id:id.clone(), cwd:PathBuf::from(row.get::<_,String>(1).map_err(storage)?),
+            title:row.get(2).map_err(storage)?,
+            updated_at:DateTime::parse_from_rfc3339(&date).map_err(|error|AthenaError::Storage(error.to_string()))?.with_timezone(&Utc),
+            turn_count:row.get::<_,i64>(4).map_err(storage)?.max(0) as usize };
+        let turns = active_turns(c, &id)?;
+        if turn_id.is_some_and(|wanted|!turns.iter().any(|turn|turn.id==wanted)) {
+            return Err(AthenaError::Tool { tool:"session_recall".into(),message:"referenced turn is not on the authorized session's active branch".into() });
+        }
+        let mut excerpts = Vec::new();
+        let mut turn_ids = Vec::new();
+        let mut remaining = 1600usize;
+        for turn in turns.iter().rev().filter(|turn|turn_id.is_none_or(|wanted|turn.id==wanted)) {
+            for block in &turn.blocks {
+                let ContentBlock::Text { text, .. } = block else { continue };
+                if text.is_empty() || (turn_id.is_none() && !terms.is_empty() && !terms.iter().any(|term|text.to_lowercase().contains(term))) { continue; }
+                if remaining == 0 || turn_ids.len() >= 16 { break; }
+                let excerpt = truncate_bytes(text, remaining);
+                remaining = remaining.saturating_sub(excerpt.len()+1);
+                excerpts.push(excerpt);
+                if turn_ids.last()!=Some(&turn.id) { turn_ids.push(turn.id.clone()); }
+            }
+            if remaining == 0 || turn_ids.len() >= 16 { break; }
+        }
+        excerpts.reverse();
+        turn_ids.reverse();
+        hits.push(RecallHit { summary,excerpt:excerpts.join("\n"),turn_ids });
+    }
+    Ok(hits)
+}
+
 fn search(c: &Connection, q: &str, n: usize) -> Result<Vec<SessionSummary>, AthenaError> {
     let n = n.clamp(1, 1000) as i64;
     let fts = fts_query(q);
@@ -810,6 +1298,7 @@ fn fts_query(q: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+#[cfg(test)]
 fn recall(
     c: &Connection,
     q: &str,
@@ -1151,6 +1640,8 @@ mod tests {
                 sandbox_mode: SandboxMode::Bypass,
                 verification_enabled: false,
                 swarm_depth: 2,
+                approval_policy: athena_contract::ApprovalPolicy::DenyAll,
+                max_steps: Some(7),
                 ..SessionPolicy::default()
             },
         )
@@ -1161,6 +1652,140 @@ mod tests {
         assert_eq!(policy.sandbox_mode, SandboxMode::Bypass);
         assert!(!policy.verification_enabled);
         assert_eq!(policy.swarm_depth, 2);
+        assert_eq!(policy.approval_policy, athena_contract::ApprovalPolicy::DenyAll);
+        assert_eq!(policy.max_steps, Some(7));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_clone_joins_the_writer_and_releases_sqlite_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let store = EventStore::open(&path).unwrap();
+        store.create_session("s", dir.path(), "lifecycle").await.unwrap();
+        store
+            .append_event(HarnessEvent::Notice { session_id: "s".into(), message: "wal write".into(), timestamp: Utc::now() })
+            .await
+            .unwrap();
+        let clone = store.clone();
+        drop(store);
+        // A surviving clone keeps the writer usable after another clone drops.
+        assert_eq!(clone.session_details("s").await.unwrap().unwrap().1, "lifecycle");
+        #[cfg(windows)]
+        assert!(
+            std::fs::remove_file(&path).is_err(),
+            "negative control: Windows must refuse to delete a database whose writer is still open"
+        );
+        drop(clone);
+        // No sleep or retry: the final drop returned only after the writer
+        // thread closed its connection, so every handle is already released.
+        std::fs::remove_file(&path).expect("state.db released by the final drop");
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = dir.path().join(format!("state.db{suffix}"));
+            if sidecar.exists() {
+                std::fs::remove_file(&sidecar).expect("WAL sidecar released by the final drop");
+            }
+        }
+        dir.close().expect("temporary database directory removable immediately");
+    }
+
+    #[tokio::test]
+    async fn requests_queued_before_the_final_drop_still_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queued.db");
+        let store = EventStore::open(&path).unwrap();
+        store.create_session("s", dir.path(), "queued").await.unwrap();
+        let writes = (0..32).map(|index| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .append_event(HarnessEvent::Notice { session_id: "s".into(), message: format!("n{index}"), timestamp: Utc::now() })
+                    .await
+            })
+        }).collect::<Vec<_>>();
+        drop(store);
+        for write in writes { write.await.unwrap().unwrap(); }
+        let reopened = EventStore::open(&path).unwrap();
+        assert_eq!(reopened.export_jsonl("s").await.unwrap().lines().count(), 32);
+        drop(reopened);
+        dir.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn opening_legacy_policy_schema_adds_resume_configuration_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY,cwd TEXT NOT NULL,title TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,active_turn_id TEXT); CREATE TABLE turns(session_id TEXT NOT NULL,id TEXT NOT NULL,parent_id TEXT,data TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,id)); CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL); CREATE TABLE session_policies(session_id TEXT PRIMARY KEY,read_only INTEGER NOT NULL,worktree_path TEXT,target_json TEXT,sandbox_mode TEXT NOT NULL DEFAULT 'restricted',verification_enabled INTEGER NOT NULL DEFAULT 1,swarm_depth INTEGER NOT NULL DEFAULT 0); INSERT INTO sessions(id,cwd,title,created_at,updated_at) VALUES('legacy','','legacy','2020-01-01','2020-01-01'); INSERT INTO session_policies(session_id,read_only) VALUES('legacy',0);").unwrap();
+        }
+        let db = EventStore::open(&path).unwrap();
+        let policy = db.session_policy("legacy").await.unwrap();
+        assert_eq!(policy.approval_policy, athena_contract::ApprovalPolicy::Interactive);
+        assert_eq!(policy.max_steps, None);
+    }
+
+    #[tokio::test]
+    async fn call_journal_reopens_with_effective_args_and_completion_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let db = EventStore::open(&path).unwrap();
+        db.create_session("s", dir.path(), "journal").await.unwrap();
+        let requested_args = serde_json::json!({"requested":true});
+        let effective_args = serde_json::json!({"effective":true});
+        db.journal_intent(CallJournalIntent {
+            session_id: "s".into(),
+            turn_id: "assistant-1".into(),
+            call_id: "call-1".into(),
+            tool_name: "shell".into(),
+            requested_args: requested_args.clone(),
+        }).await.unwrap();
+        db.journal_dispatch(CallJournalDispatch {
+            session_id: "s".into(),
+            turn_id: "assistant-1".into(),
+            call_id: "call-1".into(),
+            effective_args: effective_args.clone(),
+        }).await.unwrap();
+        let output = athena_contract::ToolOutput {
+            output: "exit 7".into(),
+            is_error: true,
+            metadata: [(
+                "exit_code".into(),
+                serde_json::json!(7),
+            )].into_iter().collect(),
+        };
+        db.journal_completion(CallJournalCompletion {
+            session_id: "s".into(),
+            turn_id: "assistant-1".into(),
+            call_id: "call-1".into(),
+            output: output.clone(),
+            execution_status: Some("completed".into()),
+        }).await.unwrap();
+        drop(db);
+        let reopened = EventStore::open(&path).unwrap();
+        let entry = reopened.journal_for_turn("s", "assistant-1").await.unwrap().pop().unwrap();
+        assert_eq!(entry.state, "completed");
+        assert_eq!(entry.tool_name, "shell");
+        assert_eq!(entry.requested_args, requested_args);
+        assert_eq!(entry.effective_args, Some(effective_args));
+        assert_eq!(entry.output, Some(output));
+    }
+
+    #[tokio::test]
+    async fn research_recall_does_not_inherit_other_workspace_family_sources() {
+        let d=tempfile::tempdir().unwrap();let root=d.path().join("root");let child=d.path().join("worktree");
+        std::fs::create_dir(&root).unwrap();std::fs::create_dir(&child).unwrap();
+        let path=d.path().join("events.sqlite");let db=EventStore::open(&path).unwrap();
+        for (id,cwd) in [("caller",root.as_path()),("same",root.as_path()),("other",child.as_path())] {
+            db.create_session(id,cwd,"research needle").await.unwrap();
+            db.append_turn(id,turn(&format!("{id}-turn"),None,"research needle source")).await.unwrap();
+        }
+        db.authorize_child("caller","other").await.unwrap();
+        assert_eq!(db.scoped_recall_sessions("caller",&root,"",Some("other"),None,1).await.unwrap().len(),1);
+        db.set_session_policy("caller",SessionPolicy{research_mode:true,..Default::default()}).await.unwrap();
+        drop(db);let db=EventStore::open(path).unwrap();
+        assert!(db.scoped_recall_sessions("caller",&root,"",Some("other"),None,1).await.is_err());
+        assert_eq!(db.scoped_recall_sessions("caller",&root,"",Some("same"),None,1).await.unwrap().len(),1);
+        assert_eq!(db.search_sessions("needle",100).await.unwrap().len(),3,"the user's browser stays unscoped");
     }
 
     #[tokio::test]

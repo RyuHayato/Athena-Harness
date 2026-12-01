@@ -2,6 +2,7 @@
 pub mod diagnostics;
 pub mod edit;
 pub mod git_inspect;
+pub mod isolated;
 pub mod list_dir;
 pub mod paths;
 pub mod preview_diff;
@@ -596,17 +597,21 @@ impl Tool for ShellTool {
             let value = self.0.spawn_background(command, &cwd, c).await?;
             return output(value.to_string());
         }
-        output(
-            shell::run_shell_at(
-                command,
-                a.get("timeout_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(30_000),
-                c,
-                &cwd,
-            )
-            .await?,
+        let outcome = shell::run_shell_outcome_at(
+            command,
+            a.get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(30_000),
+            c,
+            &cwd,
         )
+        .await?;
+        let mut metadata = outcome.metadata();
+        metadata["command"] = json!(command);
+        metadata["cwd"] = json!(cwd.to_string_lossy());
+        let mut result = output_with_metadata(outcome.output, metadata)?;
+        result.is_error = !outcome.success;
+        Ok(result)
     }
 }
 
@@ -624,11 +629,11 @@ impl Tool for ShellOutputTool {
     async fn execute(
         &self,
         args: Value,
-        _: &ToolExecutionContext,
+        ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, AthenaError> {
         output(
             self.0
-                .task_output(argstr(&args, "task_id")?)
+                .task_output(&ctx.session_id, argstr(&args, "task_id")?)
                 .await?
                 .to_string(),
         )
@@ -649,11 +654,11 @@ impl Tool for ShellKillTool {
     async fn execute(
         &self,
         args: Value,
-        _: &ToolExecutionContext,
+        ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, AthenaError> {
         output(
             self.0
-                .kill_task(argstr(&args, "task_id")?)
+                .kill_task(&ctx.session_id, argstr(&args, "task_id")?)
                 .await?
                 .to_string(),
         )
@@ -664,8 +669,8 @@ impl Tool for GrepTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "grep_search".into(),
-            description: "Search tracked and untracked non-ignored text files".into(),
-            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"},"case_insensitive":{"type":"boolean"},"context_lines":{"type":"integer","minimum":0},"max_results":{"type":"integer","minimum":0}},"required":["pattern"],"additionalProperties":false}),
+            description: "Search non-ignored workspace text files in deterministic bounded pages; repeat with the returned continuation and unchanged search arguments/workspace".into(),
+            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"},"case_insensitive":{"type":"boolean"},"context_lines":{"type":"integer","minimum":0},"max_results":{"type":"integer","minimum":0},"continuation":{"type":"string","maxLength":4096}},"required":["pattern"],"additionalProperties":false}),
             defer_loading: false,
             read_only: true,
         }
@@ -685,8 +690,12 @@ impl Tool for GrepTool {
             .unwrap_or(false);
         let context_lines = bounded_usize(&a, "context_lines", 0, 20)?;
         let max_results = bounded_usize(&a, "max_results", 200, 5000)?;
-        let lines = tokio::task::spawn_blocking(move || {
-            repomap::grep_search_with_options(
+        let continuation = a
+            .get("continuation")
+            .map(|_| argstr(&a, "continuation").map(str::to_owned))
+            .transpose()?;
+        let page = tokio::task::spawn_blocking(move || {
+            repomap::grep_search_page(
                 &root,
                 &pattern,
                 repomap::GrepOptions {
@@ -696,6 +705,7 @@ impl Tool for GrepTool {
                     context_lines,
                     max_results,
                 },
+                continuation.as_deref(),
             )
         })
         .await
@@ -707,7 +717,8 @@ impl Tool for GrepTool {
             tool: "grep_search".into(),
             message,
         })?;
-        output(lines.join("\n"))
+        let rendered = page.render("grep_search");
+        output_with_metadata(rendered, serde_json::to_value(page)?)
     }
 }
 
@@ -716,8 +727,8 @@ impl Tool for GlobTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "glob_search".into(),
-            description: "Find gitignore-aware workspace paths matching a glob pattern".into(),
-            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"max_results":{"type":"integer","minimum":0}},"required":["pattern"],"additionalProperties":false}),
+            description: "Find gitignore-aware workspace paths in deterministic bounded pages; repeat with the returned continuation and unchanged search arguments/workspace".into(),
+            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"max_results":{"type":"integer","minimum":0},"continuation":{"type":"string","maxLength":4096}},"required":["pattern"],"additionalProperties":false}),
             defer_loading: false,
             read_only: true,
         }
@@ -735,8 +746,18 @@ impl Tool for GlobTool {
         let root = ctx.cwd.clone();
         let pattern = argstr(&args, "pattern")?.to_owned();
         let max_results = bounded_usize(&args, "max_results", 200, 5000)?;
-        let matches = tokio::task::spawn_blocking(move || {
-            repomap::glob_search(&root, path.as_deref(), &pattern, max_results)
+        let continuation = args
+            .get("continuation")
+            .map(|_| argstr(&args, "continuation").map(str::to_owned))
+            .transpose()?;
+        let page = tokio::task::spawn_blocking(move || {
+            repomap::glob_search_page(
+                &root,
+                path.as_deref(),
+                &pattern,
+                max_results,
+                continuation.as_deref(),
+            )
         })
         .await
         .map_err(|error| AthenaError::Tool {
@@ -747,7 +768,8 @@ impl Tool for GlobTool {
             tool: "glob_search".into(),
             message,
         })?;
-        output(matches.join("\n"))
+        let rendered = page.render("glob_search");
+        output_with_metadata(rendered, serde_json::to_value(page)?)
     }
 }
 
@@ -1369,6 +1391,10 @@ impl Tool for GitInspectTool {
 
 #[async_trait]
 impl ToolsetProvider for AthenaToolset {
+    fn research_tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(ReadTool), Arc::new(ReadManyFilesTool), Arc::new(ListDirTool),
+            Arc::new(GrepTool), Arc::new(GlobTool), Arc::new(OutlineFileTool), Arc::new(FindReferencesTool)]
+    }
     fn tools_for_strategy(&self, strategy: EditStrategy) -> Vec<Arc<dyn Tool>> {
         vec![
             Arc::new(ReadTool),

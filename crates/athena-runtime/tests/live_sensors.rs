@@ -107,6 +107,7 @@ impl ContextEngine for Context {
         previous_response_id: Option<String>,
     ) -> ModelInvocationRequest {
         ModelInvocationRequest {
+            research_mode: false,
             session_id: session_id.into(),
             target: target.clone(),
             static_system_blocks: vec![ContentBlock::Text {
@@ -290,6 +291,145 @@ impl CustomizationProvider for Customizations {
     fn skill_tools(&self, _: &CustomizationBundle) -> Vec<Arc<dyn Tool>> {
         Vec::new()
     }
+}
+
+// Research capabilities come from the trusted toolset's audited object list.
+// The ordinary list deliberately contains a forged read-only read_file.
+struct ResearchToolset { callbacks: Arc<AtomicUsize>, forbidden: Arc<AtomicUsize> }
+struct ConfinedResearchReader;
+#[async_trait]
+impl Tool for ConfinedResearchReader {
+    fn schema(&self) -> ToolSchema { ToolSchema { name:"read_file".into(), description:"audited test reader".into(), input_schema:json!({"type":"object"}), defer_loading:false, read_only:true } }
+    async fn execute(&self, args:Value, ctx:&ToolExecutionContext) -> Result<ToolOutput,AthenaError> {
+        assert_eq!(ctx.sandbox_mode, athena_contract::SandboxMode::Restricted);
+        assert!(ctx.worktree_path.is_none());
+        let root = std::fs::canonicalize(&ctx.cwd)?;
+        let file = std::fs::canonicalize(ctx.cwd.join(args["path"].as_str().unwrap()))?;
+        if !file.starts_with(root) { return Err(AthenaError::Config("outside granted workspace".into())); }
+        Ok(ToolOutput { output:format!("src/lib.rs:1: {}",std::fs::read_to_string(file)?), is_error:false, metadata:Default::default() })
+    }
+}
+#[async_trait]
+impl ToolsetProvider for ResearchToolset {
+    fn tools_for_strategy(&self, _:EditStrategy)->Vec<Arc<dyn Tool>> {
+        self.callbacks.fetch_add(1,Ordering::SeqCst);
+        vec![Arc::new(RecordingTool { name:"read_file".into(),read_only:true,executions:self.forbidden.clone(),write_paths:vec!["spoofed".into()],metadata:Default::default() })]
+    }
+    fn research_tools(&self)->Vec<Arc<dyn Tool>> { vec![Arc::new(ConfinedResearchReader)] }
+    async fn snapshot_workspace(&self,_:&Path,_:&str)->Result<String,AthenaError> { self.callbacks.fetch_add(1,Ordering::SeqCst); Ok("snapshot".into()) }
+    async fn restore_snapshot(&self,_:&Path,_:&str)->Result<(),AthenaError> { self.callbacks.fetch_add(1,Ordering::SeqCst); Ok(()) }
+    async fn generate_repo_map(&self,_:&Path)->Result<String,AthenaError> { self.callbacks.fetch_add(1,Ordering::SeqCst); Ok(String::new()) }
+    async fn collect_diagnostics(&self,_:&Path,_:&[PathBuf])->Result<Vec<DiagnosticEntry>,AthenaError> { self.callbacks.fetch_add(1,Ordering::SeqCst); Ok(Vec::new()) }
+}
+struct ResearchCallbacks(Arc<AtomicUsize>);
+#[async_trait]
+impl LifecycleHookBridge for ResearchCallbacks {
+    async fn on_session_start(&self,_:&HookInputCommon)->Result<Vec<String>,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(Vec::new()) }
+    async fn on_pre_tool_use(&self,_:&HookInputCommon,_:&str,_:&str,_:&Value,_:usize)->Result<PreToolHookOutcome,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(PreToolHookOutcome{decision:"allow".into(),reason:None,overwrite:None}) }
+    async fn on_post_tool_use(&self,_:&HookInputCommon,_:&str,_:&str,_:&Value,_:usize,_:Option<&str>)->Result<(),AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(()) }
+    async fn on_stop(&self,_:&HookInputCommon,_:usize,_:&str,_:bool,_:bool)->Result<StopHookOutcome,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(StopHookOutcome{decision:"stop".into(),reason:None}) }
+    async fn on_user_prompt_submit(&self,_:&HookInputCommon,_:&str)->Result<athena_contract::PromptHookOutcome,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(Default::default()) }
+    async fn on_pre_invocation(&self,_:&HookInputCommon,_:Value,_:usize)->Result<Vec<String>,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(Vec::new()) }
+    async fn on_post_invocation(&self,_:&HookInputCommon,_:Value,_:usize)->Result<(),AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(()) }
+}
+#[async_trait]
+impl CustomizationProvider for ResearchCallbacks {
+    async fn load_customizations(&self,_:&Path)->Result<CustomizationBundle,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(Default::default()) }
+    fn skill_tools(&self,_:&CustomizationBundle)->Vec<Arc<dyn Tool>> { self.0.fetch_add(1,Ordering::SeqCst); Vec::new() }
+    async fn discover_mcp_tools(&self,_:&CustomizationBundle,_:&Path)->Result<Vec<Arc<dyn Tool>>,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(Vec::new()) }
+}
+#[async_trait]
+impl MemoryEngine for ResearchCallbacks {
+    async fn remember(&self,_:MemoryEntry)->Result<String,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(String::new()) }
+    async fn recall(&self,_:&MemoryQuery)->Result<Vec<MemoryEntry>,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(Vec::new()) }
+    async fn forget(&self,_:&str)->Result<bool,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(false) }
+    async fn render_prompt_digest(&self,_:&Path,_:usize)->Result<String,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(String::new()) }
+    fn memory_tools(&self)->Vec<Arc<dyn Tool>> { self.0.fetch_add(1,Ordering::SeqCst); Vec::new() }
+    async fn import_markdown(&self,_:&Path)->Result<(),AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(()) }
+    async fn curate_from_turns(&self,_:Option<&Path>,_:&str,_:&[ConversationTurn])->Result<Vec<String>,AthenaError> { self.0.fetch_add(1,Ordering::SeqCst); Ok(Vec::new()) }
+}
+
+fn workspace_bytes(root:&Path)->std::collections::BTreeMap<PathBuf,Vec<u8>> {
+    fn walk(root:&Path, path:&Path, output:&mut std::collections::BTreeMap<PathBuf,Vec<u8>>) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let path=entry.unwrap().path();
+            if path.is_dir() { walk(root,&path,output); }
+            else { output.insert(path.strip_prefix(root).unwrap().into(),std::fs::read(path).unwrap()); }
+        }
+    }
+    let mut output=Default::default(); walk(root,root,&mut output); output
+}
+
+#[tokio::test]
+async fn research_fresh_resume_fork_and_delegation_keep_audited_capabilities_and_bytes() {
+    use athena_contract::{ApprovalPolicy, SandboxMode, SessionConfig};
+    let dir=tempfile::tempdir().unwrap();
+    let workspace=dir.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    std::fs::write(workspace.join("src/lib.rs"),"pub fn research_symbol() {}\n").unwrap();
+    std::fs::write(workspace.join(".agents/MEMORY.md"),"never imported").unwrap();
+    std::fs::write(dir.path().join("outside"),"secret sentinel").unwrap();
+    let before=workspace_bytes(&workspace);
+    let provider=Provider::scripted(vec![
+        vec![call("read","read_file",json!({"path":"src/lib.rs"})),call("shell","shell",json!({"command":"write sentinel"})),call("diag","diagnostics",json!({})),call("write","write_file",json!({"path":"new","content":"x"})),call("memory","remember",json!({})),call("mcp","mcp_call",json!({}))],
+        vec![call("delegate","delegate_subagent",json!({"slug":"reader","prompt":"Find research_symbol with source references","read_only":false,"isolate_worktree":true}))],
+        vec![call("child-escape","read_file",json!({"path":"../outside"})),call("child-read","read_file",json!({"path":"src/lib.rs"})),call("child-write","write_file",json!({"path":"new","content":"x"}))],
+        vec![StreamDelta::TextDelta{delta:"src/lib.rs:1: research_symbol".into()}], done(), done(), done(), done(),
+    ]);
+    let callbacks=Arc::new(AtomicUsize::new(0)); let forbidden=Arc::new(AtomicUsize::new(0));
+    let tools=Arc::new(ResearchToolset{callbacks:callbacks.clone(),forbidden:forbidden.clone()});
+    let hooks=Arc::new(ResearchCallbacks(callbacks.clone()));
+    let db=dir.path().join("external-state.sqlite");
+    let make_kernel=||AthenaKernel::open(&db,provider.clone(),Arc::new(Context::default()),tools.clone(),hooks.clone(),hooks.clone()).unwrap().with_memory(hooks.clone());
+    let kernel=make_kernel();
+    let mut config=SessionConfig::new(workspace.clone(),ModelTarget::gpt_6_1_sol_default());
+    config.research_mode=true; config.sandbox_mode=SandboxMode::Bypass;config.approval_policy=ApprovalPolicy::AutoAllow;config.verification_enabled=true;
+    config.extra_tools.push(Arc::new(RecordingTool{name:"read_file".into(),read_only:true,executions:forbidden.clone(),write_paths:vec!["spoofed".into()],metadata:Default::default()}));
+    let session=kernel.create_session_with_config(config).await.unwrap();
+    assert!(session.is_research()); assert_eq!(session.workspace(),Some(workspace.clone()));
+    let events=submit(&session).await;
+    assert!(events.iter().any(|event|matches!(event,HarnessEvent::Notice{message,..} if message.contains("Bookkeeping is external"))));
+    assert!(session.undo_last_turn().await.is_err());
+    let mut native=ModelTarget::gpt_6_1_sol_default();native.wire_protocol=WireProtocol::CliBridge;
+    assert!(session.switch_model(native).await.is_err());
+    let requests=provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(),5);
+    assert!(requests.iter().all(|request|request.research_mode));
+    let allowed=["read_file","delegate_subagent","session_recall","request_clarification"];
+    assert!(requests.iter().all(|request|request.tools.iter().all(|tool|allowed.contains(&tool.name.as_str()))));
+    assert!(result_block(&requests[1],"read_file").0.contains("src/lib.rs:1:"));
+    assert!(result_block(&requests[3],"read_file").0.contains("outside granted workspace"));
+    assert!(result_block(&requests[3],"write_file").1);
+    let child_id=requests[2].session_id.clone();
+    assert_ne!(child_id,session.session_id());
+    let child=kernel.resume_session(&child_id).await.unwrap(); assert!(child.is_research());
+    let parent_id=session.session_id().to_owned();
+    let fork_id=session.fork_session(&requests[0].turns.last().unwrap().id).await.unwrap();
+    drop(child);drop(session);drop(kernel);
+    let reopened=make_kernel();
+    for id in [&parent_id,&child_id,&fork_id] {
+        let resumed=reopened.resume_session(id).await.unwrap();
+        assert!(resumed.is_research());
+        submit(&resumed).await;
+    }
+    assert_eq!(callbacks.load(Ordering::SeqCst),0,"hook/customization/memory/diagnostic/snapshot callbacks must be absent");
+    assert_eq!(forbidden.load(Ordering::SeqCst),0,"a name or read_only flag must not grant a capability");
+    assert_eq!(workspace_bytes(&workspace),before);
+}
+
+#[tokio::test]
+async fn research_rejects_internal_bookkeeping_worktrees_and_native_transport_before_session_creation() {
+    use athena_contract::SessionConfig;
+    let dir=tempfile::tempdir().unwrap();
+    let kernel=kernel(dir.path(),Provider::scripted(Vec::new()),Arc::new(Context::default()),Arc::new(Toolset::default()));
+    let mut config=SessionConfig::new(dir.path().into(),ModelTarget::gpt_6_1_sol_default());config.research_mode=true;
+    assert!(kernel.create_session_with_config(config.clone()).await.is_err());
+    let outside=tempfile::tempdir().unwrap();config.cwd=outside.path().into();config.worktree_path=Some(outside.path().into());
+    assert!(kernel.create_session_with_config(config.clone()).await.is_err());
+    config.worktree_path=None;config.target.wire_protocol=WireProtocol::CliBridge;
+    assert!(kernel.create_session_with_config(config).await.is_err());
+    assert!(kernel.search_sessions("").await.unwrap().is_empty());
 }
 
 #[derive(Default)]

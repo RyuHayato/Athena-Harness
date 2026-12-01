@@ -9,7 +9,9 @@ use athena_contract::{
 };
 use chrono::Utc;
 use futures::{stream, StreamExt};
+use serde::{Serialize,Deserialize};
 use serde_json::Value;
+use athena_contract::{ClarificationAnswer,ClarificationQuestion,ClarificationResolution,ClarificationNotice};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -26,6 +28,8 @@ pub struct Session {
     inner: Arc<SessionInner>,
 }
 struct SessionInner {
+    execution: Option<Arc<dyn crate::execution::SessionExecutionControl>>,
+    execution_descriptor: RwLock<Option<crate::execution::SessionExecutionDescriptor>>,
     id: String,
     cwd: PathBuf,
     target: RwLock<ModelTarget>,
@@ -37,6 +41,7 @@ struct SessionInner {
     memory: Option<Arc<dyn MemoryEngine>>,
     kernel: Option<Arc<dyn HarnessKernel>>,
     read_only: bool,
+    research_mode: bool,
     worktree_path: Option<PathBuf>,
     sandbox_mode: SandboxMode,
     verification_enabled: bool,
@@ -54,6 +59,8 @@ struct SessionInner {
     approval_events: Mutex<mpsc::UnboundedReceiver<HarnessEvent>>,
     approved_protected_paths: Mutex<Vec<PathBuf>>,
     last_response_id: Mutex<Option<String>>,
+    continuation_token: RwLock<Option<String>>,
+    continuation_cancel: RwLock<Option<CancellationToken>>,
 }
 #[derive(Clone)]
 struct SessionSetup {
@@ -61,11 +68,22 @@ struct SessionSetup {
     repo_map: String,
     mcp_tools: Vec<Arc<dyn Tool>>,
 }
-#[derive(Clone)]
+#[derive(Clone,Serialize,Deserialize)]
 struct PendingCall {
     id: String,
     name: String,
     args: Value,
+    assistant_turn_id: String,
+}
+#[derive(Clone,Serialize,Deserialize)]
+struct SavedDrive {
+    #[serde(default)]
+    execution:Option<crate::execution::SessionExecutionDescriptor>,
+    prompt:String, phase:TaskPhase, prompt_turn_id:String,
+    step:usize,max_steps:usize,retry:u32,failures:HashMap<String,(String,String,usize)>,stop_continuations:usize,
+    bundle:CustomizationBundle,repo_map:String,target:ModelTarget,
+    verifier:Option<ProtectedFileVerifier>,approved_paths:Vec<PathBuf>,
+    calls:Vec<PendingCall>,next:usize,outcomes:Vec<(PendingCall,ToolOutput)>,checkpoint_created:bool,
 }
 struct PreparedCall {
     call: PendingCall,
@@ -108,6 +126,8 @@ impl Session {
     ) -> Self {
         Self {
             inner: Arc::new(SessionInner {
+                execution: None,
+                execution_descriptor: RwLock::new(None),
                 id,
                 cwd,
                 target: RwLock::new(target),
@@ -119,6 +139,7 @@ impl Session {
                 memory: None,
                 kernel: None,
                 read_only: false,
+                research_mode: false,
                 worktree_path: None,
                 sandbox_mode: SandboxMode::Restricted,
                 verification_enabled: true,
@@ -136,6 +157,8 @@ impl Session {
                 approval_events: Mutex::new(approval_events),
                 approved_protected_paths: Mutex::new(Vec::new()),
                 last_response_id: Mutex::new(None),
+                continuation_token: RwLock::new(None),
+                continuation_cancel: RwLock::new(None),
             }),
         }
     }
@@ -175,8 +198,20 @@ impl Session {
         inner.extra_tools = extra_tools;
         self
     }
+    pub(crate) fn with_research(mut self, enabled: bool) -> Self {
+        Arc::get_mut(&mut self.inner).expect("configure before sharing").research_mode = enabled;
+        self
+    }
+    pub(crate) fn with_execution(mut self, descriptor:crate::execution::SessionExecutionDescriptor, control:Arc<dyn crate::execution::SessionExecutionControl>)->Self {
+        let inner=Arc::get_mut(&mut self.inner).expect("configure before sharing");
+        inner.execution=Some(control);
+        *inner.execution_descriptor.write().expect("execution descriptor lock")=Some(descriptor);
+        self
+    }
     pub async fn load_turns(&self) -> Result<(), AthenaError> {
-        *self.inner.turns.lock().await = self.inner.store.turns(&self.inner.id).await?;
+        let mut turns = self.inner.store.turns(&self.inner.id).await?;
+        reconcile_incomplete_calls(&self.inner, &mut turns).await?;
+        *self.inner.turns.lock().await = turns;
         *self.inner.checkpoints.lock().await =
             self.inner.store.checkpoint_events(&self.inner.id).await?;
         Ok(())
@@ -195,6 +230,73 @@ impl HarnessSession for Session {
             .expect("target lock poisoned")
             .clone()
     }
+    fn is_research(&self) -> bool { self.inner.research_mode }
+    fn workspace(&self) -> Option<PathBuf> { Some(self.inner.cwd.clone()) }
+    fn execution_backend(&self)->athena_contract::ExecutionBackendInfo {
+        match self.inner.execution_descriptor.read().expect("execution descriptor lock").as_ref() {
+            Some(d)=>athena_contract::ExecutionBackendInfo{kind:athena_contract::ExecutionBackendKind::Isolated,backend_id:Some(d.backend_id.clone()),generation:Some(d.generation)},
+            None=>Default::default(),
+        }
+    }
+    async fn execution_recovery(&self)->Result<athena_contract::ExecutionRecoveryReport,AthenaError>{
+        let _guard=self.inner.submit_lock.try_lock().map_err(|_|crate::execution::unavailable("session is active"))?;
+        let control=self.inner.execution.as_ref().ok_or_else(||crate::execution::unavailable("Host has no isolated control"))?;
+        refresh_execution(&self.inner,control.current().await?).await
+    }
+    async fn stop_execution(&self)->Result<athena_contract::ExecutionRecoveryReport,AthenaError>{
+        let control=self.inner.execution.as_ref().ok_or_else(||crate::execution::unavailable("Host has no isolated control"))?;
+        refresh_execution(&self.inner,control.stop().await?).await
+    }
+    async fn snapshot_execution(&self,label:&str)->Result<String,AthenaError>{
+        let _guard=self.inner.submit_lock.try_lock().map_err(|_|crate::execution::unavailable("session is active"))?;
+        check_continuation_claim(&self.inner).await?;
+        self.inner.execution.as_ref().ok_or_else(||crate::execution::unavailable("Host has no isolated control"))?.snapshot(label).await
+    }
+    async fn restore_execution(&self,snapshot_id:&str)->Result<athena_contract::ExecutionRecoveryReport,AthenaError>{
+        let _guard=self.inner.submit_lock.try_lock().map_err(|_|crate::execution::unavailable("session is active"))?;
+        check_execution_identity(&self.inner,false).await?;
+        let control=self.inner.execution.as_ref().ok_or_else(||crate::execution::unavailable("Host has no isolated control"))?;
+        refresh_execution(&self.inner,control.restore(snapshot_id).await?).await
+    }
+    async fn current_clarification(&self)->Result<Option<ClarificationQuestion>,AthenaError>{
+        crate::clarification::current(&self.inner.store,&self.inner.id).await
+    }
+    async fn answer_clarification(&self,id:&str,answer:ClarificationAnswer)->Result<ClarificationResolution,AthenaError>{
+        crate::clarification::answer(&self.inner.store,&self.inner.id,id,answer).await
+    }
+    async fn cancel_clarification(&self,id:&str)->Result<ClarificationResolution,AthenaError>{
+        crate::clarification::cancel(&self.inner.store,&self.inner.id,id).await
+    }
+    async fn continue_clarification(&self,id:&str)->Result<EventStream,AthenaError>{
+        if let Some(question)=crate::clarification::current(&self.inner.store,&self.inner.id).await? {
+            if question.question_id==id&&question.continuation_status==athena_contract::ClarificationContinuationStatus::Consumed {
+                let event=HarnessEvent::Notice{session_id:self.inner.id.clone(),message:serde_json::to_string(&ClarificationNotice::new(question))?,timestamp:Utc::now()};
+                return Ok(Box::pin(stream::once(async move{Ok(event)})));
+            }
+        }
+        let record=crate::clarification::claim(&self.inner.store,&self.inner.id,id).await?;
+        let token=record.token.clone().ok_or_else(||AthenaError::Config(record.question.reason.clone().unwrap_or_else(||"clarification needs reconciliation".into())))?;
+        let prepared=async {
+        let mut saved:SavedDrive=serde_json::from_value(record.snapshot)?;
+        validate_saved_execution(&self.inner,&saved).await?;
+        let answer=record.question.answer.clone().ok_or_else(||AthenaError::Config("clarification has no accepted answer".into()))?;
+        let call=saved.calls.iter().find(|c|c.id==record.question.call_id).cloned().ok_or_else(||AthenaError::Storage("clarification call missing from persisted batch".into()))?;
+        let out=ToolOutput{output:serde_json::to_string(&serde_json::json!({"question_id":id,"answer":answer,"permission_granted":false}))?,is_error:false,metadata:Default::default()};
+        // This is a control result, not an executed tool or approval resolution.
+        self.inner.store.completion_fenced(crate::store::CallJournalCompletion{session_id:self.inner.id.clone(),turn_id:call.assistant_turn_id.clone(),call_id:call.id.clone(),output:out.clone(),execution_status:Some("clarification_answer".into())},token.clone()).await?;
+        saved.outcomes.push((call,out));
+        Ok::<_,AthenaError>(saved)
+        }.await;
+        let saved=match prepared{Ok(saved)=>saved,Err(error)=>{crate::clarification::release(&self.inner.store,&self.inner.id,&token,false).await?;return Err(error);}};
+        let (tx,rx)=mpsc::channel(32);
+        let emitter=EventEmitter{tx,store:self.inner.store.clone()};let inner=self.inner.clone();
+        let cancel=CancellationToken::new();
+        *inner.continuation_cancel.write().expect("continuation cancel lock")=Some(cancel.clone());
+        tokio::spawn(async move {
+            if let Err(error)=drive_prompt(inner,saved.prompt.clone(),saved.phase,emitter.clone(),Some((saved,token,cancel))).await {let _=emitter.tx.send(Err(error)).await;}
+        });
+        Ok(Box::pin(stream::unfold(rx, |mut rx| async move {rx.recv().await.map(|item|(item,rx))})))
+    }
     async fn submit_prompt(
         &self,
         prompt: String,
@@ -208,7 +310,7 @@ impl HarnessSession for Session {
         let inner = self.inner.clone();
         tokio::spawn(async move {
             let id = inner.id.clone();
-            if let Err(e) = drive_prompt(inner, prompt, phase, emitter.clone()).await {
+            if let Err(e) = drive_prompt(inner, prompt, phase, emitter.clone(),None).await {
                 let _ = notice(&id, format!("Session failed: {e}"), &emitter).await;
                 let _ = emitter.tx.send(Err(e)).await;
             }
@@ -218,6 +320,7 @@ impl HarnessSession for Session {
         })))
     }
     async fn undo_last_turn(&self) -> Result<String, AthenaError> {
+        if self.inner.research_mode { return Err(AthenaError::Config("workspace restore is unavailable in research mode".into())); }
         // An active prompt turn mutates the persisted chain and the in-memory
         // turns under `submit_lock`; refuse to interleave rather than corrupt
         // them mid-drive.
@@ -245,10 +348,14 @@ impl HarnessSession for Session {
         // failed snapshot restore never leaves the store pointing at files
         // that were never rolled back.
         if !sha.is_empty() {
+            if let Some(control)=&self.inner.execution {
+                refresh_execution(&self.inner,control.restore(&sha).await?).await?;
+            } else {
             self.inner
                 .toolset
                 .restore_snapshot(&self.inner.cwd, &sha)
                 .await?;
+            }
         }
         let parent = self.inner.store.undo_prompt_turn(&self.inner.id).await?;
         self.inner
@@ -270,6 +377,7 @@ impl HarnessSession for Session {
         Ok(sha)
     }
     async fn fork_session(&self, from_turn_id: &str) -> Result<String, AthenaError> {
+        if self.inner.execution.is_some() { return Err(crate::execution::unavailable("forking an isolated session is unavailable; create a new explicit isolated session")); }
         self.inner
             .store
             .fork_session(&self.inner.id, from_turn_id)
@@ -283,6 +391,7 @@ impl HarnessSession for Session {
         self.inner.approval_gate.resolve(request_id, decision).await
     }
     async fn switch_model(&self, target: ModelTarget) -> Result<(), AthenaError> {
+        if self.inner.research_mode || self.inner.execution.is_some() { crate::research::validate_target(&target)?; }
         // The drive reads the target and previous-response id every step, so a
         // mid-drive swap would interleave; wait for any active prompt to settle.
         let _submit = self.inner.submit_lock.lock().await;
@@ -297,6 +406,7 @@ impl HarnessSession for Session {
         Ok(())
     }
     async fn cancel(&self) -> Result<(), AthenaError> {
+        if let Some(token)=self.inner.continuation_cancel.read().expect("continuation cancel lock").as_ref(){token.cancel();}
         if let Some(token) = self
             .inner
             .cancel_token
@@ -308,6 +418,7 @@ impl HarnessSession for Session {
         }
         // The active drive owns approval cleanup under submit_lock. Doing it
         // here after awaiting could cancel approvals belonging to the next drive.
+        if let Some(control)=&self.inner.execution { refresh_execution(&self.inner,control.stop().await?).await?; }
         Ok(())
     }
 }
@@ -329,15 +440,25 @@ async fn drive_prompt(
     prompt: String,
     phase: TaskPhase,
     tx: EventEmitter,
+    continuation:Option<(SavedDrive,String,CancellationToken)>,
 ) -> Result<(), AthenaError> {
+    let (saved,claim,token)=match continuation {Some((s,t,c))=>(Some(s),Some(t),c),None=>(None,None,CancellationToken::new())};
     let lock = inner.submit_lock.lock();
     tokio::pin!(lock);
     let _guard = tokio::select! {
         biased;
-        _ = tx.tx.closed() => return Ok(()),
+        _ = tx.tx.closed() => {
+            if let Some(token)=&claim {crate::clarification::release(&inner.store,&inner.id,token,false).await?;}
+            if claim.is_some(){*inner.continuation_cancel.write().expect("continuation cancel lock")=None;}
+            return Ok(());
+        },
+        _ = token.cancelled(), if claim.is_some() => {
+            crate::clarification::release(&inner.store,&inner.id,claim.as_deref().expect("claim"),false).await?;
+            *inner.continuation_cancel.write().expect("continuation cancel lock")=None;
+            return Err(AthenaError::Cancelled);
+        },
         guard = &mut lock => guard,
     };
-    let token = CancellationToken::new();
     *inner
         .cancel_token
         .write()
@@ -347,10 +468,11 @@ async fn drive_prompt(
     let _active = ActiveSubmission {
         token: &inner.cancel_token,
     };
+    *inner.continuation_token.write().expect("claim lock")=claim.clone();
     let mut orphan_calls = Vec::new();
     let outcome = {
         let operation =
-            drive_prompt_locked(inner.clone(), prompt, phase, tx.clone(), &mut orphan_calls);
+            drive_prompt_locked(inner.clone(), prompt, phase, tx.clone(), &mut orphan_calls,saved);
         tokio::pin!(operation);
         tokio::select! {
             result = &mut operation => Some(result),
@@ -358,16 +480,112 @@ async fn drive_prompt(
             _ = token.cancelled() => Some(Err(AthenaError::Cancelled)),
         }
     };
-    cancel_pending_approvals(&inner).await?;
+    // Recovery/control errors must never strand a completed worker's durable
+    // continuation claim. Record cleanup failures, release ownership, then
+    // return the control failure after the question has become retryable (or
+    // explicitly requires reconciliation for a dispatched operation).
+    let mut cleanup_error=cancel_pending_approvals(&inner).await.err();
+    if outcome.as_ref().is_none_or(|result|result.is_err()) {
+        if let Some(control)=&inner.execution {
+            let recovery=match control.stop().await {
+                Ok(state)=>refresh_execution(&inner,state).await.map(|_|()),
+                Err(error)=>Err(error),
+            };
+            if let Err(error)=recovery {if cleanup_error.is_none(){cleanup_error=Some(error);}}
+        }
+    }
+    let was_continuation=claim.is_some();
+    if let Some(token)=claim {
+        let released=crate::clarification::release(&inner.store,&inner.id,&token,outcome.as_ref().is_some_and(|r|r.is_ok())).await;
+        *inner.continuation_token.write().expect("claim lock")=None;
+        *inner.continuation_cancel.write().expect("continuation cancel lock")=None;
+        released?;
+        if let Some(q)=crate::clarification::current(&inner.store,&inner.id).await?{clarification_notice(&inner,&tx,q).await?;}
+    }
+    if let Some(error)=cleanup_error {return Err(error);}
     if outcome.is_none() {
-        repair_orphans(&inner, &orphan_calls, "event stream closed").await?;
+        if !was_continuation {repair_orphans(&inner, &orphan_calls, "event stream closed").await?;}
+        publish_verification_report(&inner, &tx).await?;
         return Ok(());
     }
     let result = outcome.expect("checked above");
     if let Err(error) = &result {
+        // A continuation is reconciled through its durable question and
+        // receipts. An invalidated worker must never append orphan results
+        // after losing its branch/claim fence.
+        if !was_continuation {
         repair_orphans(&inner, &orphan_calls, &error.to_string()).await?;
+        }
     }
+    publish_verification_report(&inner, &tx).await?;
     result
+}
+
+async fn clarification_notice(inner:&SessionInner,tx:&EventEmitter,question:ClarificationQuestion)->Result<(),AthenaError>{
+    notice(&inner.id,serde_json::to_string(&ClarificationNotice::new(question))?,tx).await
+}
+async fn check_continuation_claim(inner:&SessionInner)->Result<(),AthenaError>{
+    check_execution_identity(inner,true).await?;
+    let token=inner.continuation_token.read().expect("claim lock").clone();
+    if let Some(token)=token {crate::clarification::assert_claim(&inner.store,&inner.id,&token).await?;}
+    Ok(())
+}
+async fn check_execution_identity(inner:&SessionInner,ready:bool)->Result<(),AthenaError>{
+    if let Some(control)=&inner.execution {
+        let expected=inner.execution_descriptor.read().expect("execution descriptor lock").clone().ok_or_else(||crate::execution::unavailable("missing isolated identity"))?;
+        let stored=inner.store.session_policy(&inner.id).await?.execution;
+        if stored.as_ref()!=Some(&expected) {return Err(crate::execution::unavailable("stale persisted guest generation"));}
+        let state=control.current().await?;
+        crate::execution::validate_state(&expected,&state)?;
+        if ready {crate::execution::require_ready(&state)?;}
+        if state.descriptor!=expected {return Err(crate::execution::unavailable("guest filesystem generation changed; reconnect before continuing"));}
+    }
+    Ok(())
+}
+async fn refresh_execution(inner:&SessionInner,state:crate::execution::SessionExecutionState)->Result<athena_contract::ExecutionRecoveryReport,AthenaError>{
+    let expected=inner.execution_descriptor.read().expect("execution descriptor lock").clone().ok_or_else(||crate::execution::unavailable("missing isolated identity"))?;
+    crate::execution::validate_state(&expected,&state)?;
+    crate::execution::persist_state(&inner.store,&expected,&state.descriptor).await?;
+    *inner.execution_descriptor.write().expect("execution descriptor lock")=Some(state.descriptor);
+    Ok(state.recovery)
+}
+async fn validate_saved_execution(inner:&SessionInner,saved:&SavedDrive)->Result<(),AthenaError>{
+    let current=inner.execution_descriptor.read().expect("execution descriptor lock").clone();
+    if saved.execution!=current {return Err(crate::execution::unavailable("paused work belongs to a different guest identity or generation"));}
+    check_continuation_claim(inner).await
+}
+
+async fn publish_verification_report(inner: &SessionInner, tx: &EventEmitter) -> Result<(), AthenaError> {
+    if inner.execution.is_some() { return Ok(()); }
+    let turns = inner.store.turns(&inner.id).await?;
+    // Setup may fail before the submitted task is recorded. Do not attach a
+    // verification report to an empty trajectory in that case.
+    if !turns.iter().any(|turn| turn.role == TurnRole::User) {
+        return Ok(());
+    }
+    let events = inner.store.export_jsonl(&inner.id).await?.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|envelope| serde_json::from_value::<HarnessEvent>(envelope["event"].clone()).ok())
+        .collect::<Vec<_>>();
+    let integrity = crate::project_checks::integrity_result(&turns, &events);
+    let instructions = inner.setup.lock().await.as_ref()
+        .map(|setup| setup.bundle.merged_rules_markdown.clone()).unwrap_or_default();
+    let report = crate::project_checks::collect(&inner.store, &inner.id, &inner.cwd,
+        &turns, &instructions, integrity).await?;
+    let mut report_json = serde_json::to_value(&report)?;
+    if turns.last().is_some_and(|turn| turn.role == TurnRole::User) {
+        // Keep the exact submission-time requirements, including Baseline:
+        // provenance, for cold exports. Additive JSON leaves v1 readers intact.
+        report_json["project_instructions"] = Value::String(instructions);
+    }
+    let event = HarnessEvent::Notice { session_id: inner.id.clone(),
+        message: serde_json::to_string(&report_json)?, timestamp: Utc::now() };
+    // Historical evidence remains durable even when the subscriber disconnected.
+    inner.store.append_event(event.clone()).await?;
+    if !tx.tx.is_closed() {
+        let _ = tx.tx.send(Ok(event)).await;
+    }
+    Ok(())
 }
 
 async fn cancel_pending_approvals(inner: &SessionInner) -> Result<(), AthenaError> {
@@ -382,25 +600,99 @@ async fn cancel_pending_approvals(inner: &SessionInner) -> Result<(), AthenaErro
 async fn repair_orphans(
     inner: &SessionInner,
     calls: &[PendingCall],
-    reason: &str,
+    _reason: &str,
 ) -> Result<(), AthenaError> {
     if calls.is_empty() {
         return Ok(());
     }
-    let parent = inner.turns.lock().await.last().map(|turn| turn.id.clone());
-    let results = calls
+    // Reconcile against the persisted active branch. A checkpoint rewind may
+    // have abandoned the calls while execution was in flight.
+    let mut active = inner.store.turns(&inner.id).await?;
+    reconcile_incomplete_calls(inner, &mut active).await?;
+    *inner.turns.lock().await = active;
+    Ok(())
+}
+
+/// Restore the unfinished assistant call set at the active branch head. A
+/// completed receipt becomes its original result; dispatched calls without a
+/// receipt are surfaced as ambiguous and are never re-executed on resume.
+async fn reconcile_incomplete_calls(
+    inner: &SessionInner,
+    turns: &mut Vec<athena_contract::ConversationTurn>,
+) -> Result<(), AthenaError> {
+    let Some((assistant_index, assistant)) = turns
         .iter()
-        .map(|call| ContentBlock::ToolResult {
-            tool_call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            content: format!("aborted before completion: {reason}"),
-            is_error: true,
-            cache_control: None,
+        .enumerate()
+        .rev()
+        .find(|(_, turn)| {
+            turn.role == TurnRole::Assistant
+                && turn.blocks.iter().any(|block| matches!(block, ContentBlock::ToolUse { .. }))
         })
-        .collect();
-    let repaired = turn(TurnRole::Tool, parent, results);
-    inner.store.append_turn(&inner.id, repaired.clone()).await?;
-    inner.turns.lock().await.push(repaired);
+    else {
+        return Ok(());
+    };
+    if crate::clarification::protected_turn(&inner.store,&inner.id).await?.as_deref()==Some(assistant.id.as_str()){return Ok(());}
+    let seen = turns[assistant_index + 1..]
+        .iter()
+        .flat_map(|turn| &turn.blocks)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let entries = inner.store.journal_for_turn(&inner.id, &assistant.id).await?;
+    let mut missing = Vec::new();
+    for block in &assistant.blocks {
+        let ContentBlock::ToolUse { id, name, .. } = block else { continue };
+        if seen.contains(id.as_str()) {
+            continue;
+        }
+        let entry = entries.iter().find(|entry| entry.call_id == *id);
+        let result = match entry {
+            Some(entry) if entry.state == "completed" => {
+                let output = entry.output.as_ref().ok_or_else(|| {
+                    AthenaError::Storage(format!("completed journal call {} has no output", id))
+                })?;
+                ContentBlock::ToolResult {
+                    tool_call_id: id.clone(),
+                    tool_name: name.clone(),
+                    content: output.output.clone(),
+                    is_error: output.is_error,
+                    cache_control: None,
+                }
+            }
+            Some(entry) if entry.state == "dispatched" => ContentBlock::ToolResult {
+                tool_call_id: id.clone(),
+                tool_name: name.clone(),
+                content: "ambiguous dispatch; reconcile external effects before retrying this operation".into(),
+                is_error: true,
+                cache_control: None,
+            },
+            Some(_) => ContentBlock::ToolResult {
+                tool_call_id: id.clone(),
+                tool_name: name.clone(),
+                content: "interrupted before dispatch; operation was not replayed".into(),
+                is_error: true,
+                cache_control: None,
+            },
+            None => ContentBlock::ToolResult {
+                tool_call_id: id.clone(),
+                tool_name: name.clone(),
+                content: "legacy call has no execution receipt; outcome is unknown and was not replayed".into(),
+                is_error: true,
+                cache_control: None,
+            },
+        };
+        missing.push(result);
+    }
+    if !missing.is_empty() {
+        let recovered = turn(TurnRole::Tool, turns.last().map(|turn| turn.id.clone()), missing);
+        // Deterministic ID makes recovery idempotent across concurrent cold resumes.
+        let mut recovered = recovered;
+        recovered.id = format!("recovery:{}", assistant.id);
+        let head = turns.last().expect("assistant has an active head").id.clone();
+        *turns = inner.store.recover_turn(&inner.id, &head, recovered).await?;
+    }
     Ok(())
 }
 
@@ -410,13 +702,25 @@ async fn drive_prompt_locked(
     phase: TaskPhase,
     tx: EventEmitter,
     orphan_calls: &mut Vec<PendingCall>,
+    saved:Option<SavedDrive>,
 ) -> Result<(), AthenaError> {
     // The persisted active chain is authoritative: another client (or a
     // checkpoint restore) may have rewound it since this session's memory was
     // last touched.
+    check_continuation_claim(&inner).await?;
     let fresh = inner.store.turns(&inner.id).await?;
     *inner.turns.lock().await = fresh;
     *inner.checkpoints.lock().await = inner.store.checkpoint_events(&inner.id).await?;
+    let (setup,prompt_turn_id,mut retry,mut failures,mut stop_continuations,max_steps,start_step,mut resumed_batch)=if let Some(saved)=saved {
+        validate_saved_execution(&inner,&saved).await?;
+        let setup=SessionSetup{bundle:saved.bundle.clone(),repo_map:saved.repo_map.clone(),mcp_tools:Vec::new()};
+        *inner.setup.lock().await=Some(setup.clone());
+        *inner.verifier.lock().await=saved.verifier.clone();
+        *inner.approved_protected_paths.lock().await=saved.approved_paths.clone();
+        *inner.target.write().expect("target lock")=saved.target.clone();
+        (setup,saved.prompt_turn_id.clone(),saved.retry,saved.failures.clone(),saved.stop_continuations,saved.max_steps,saved.step,Some(saved))
+    } else {
+        if crate::clarification::protected_turn(&inner.store,&inner.id).await?.is_some(){return Err(AthenaError::Config("an outstanding clarification must be answered or cancelled before submitting a new prompt".into()));}
     let setup = ensure_setup(&inner, &prompt, &tx).await?;
     if inner.verification_enabled
         && !inner.read_only
@@ -439,14 +743,19 @@ async fn drive_prompt_locked(
     let user_turn = turn(TurnRole::User, parent, vec![text(prompt.clone())]);
     let prompt_turn_id = user_turn.id.clone();
     push_turn(&inner, user_turn, &tx).await?;
-    let mut retry = 0u32;
-    let mut failures: HashMap<String, (String, String, usize)> = HashMap::new();
-    let mut stop_continuations = 0;
+    // Persist requested check identities before any provider/tool interruption.
+    publish_verification_report(&inner, &tx).await?;
+    let retry = 0u32;
+    let failures: HashMap<String, (String, String, usize)> = HashMap::new();
+    let stop_continuations = 0;
     let max_steps = inner
         .max_steps_override
         .unwrap_or_else(|| crate::swarm::step_budget(phase))
         .max(1);
-    for step in 0..max_steps {
+        (setup,prompt_turn_id,retry,failures,stop_continuations,max_steps,0,None)
+    };
+    for step in start_step..max_steps {
+        check_continuation_claim(&inner).await?;
         // A tool (checkpoint_restore) or an outside client may rewind the
         // persisted chain mid-drive; re-sync before parenting the next step.
         let fresh = inner.store.turns(&inner.id).await?;
@@ -467,10 +776,12 @@ async fn drive_prompt_locked(
             .estimate_token_pressure(&turns, base.max_context_tokens);
         let gear = inner.context.select_gear(&base, phase, pressure, retry);
         let tools = tools_map(&inner, &setup, gear.preferred_edit_strategy);
+        let batch=resumed_batch.take();
+        let calls = if let Some(batch)=&batch { batch.calls.clone() } else {
         let mut schemas: Vec<_> = tools.values().map(|t| t.schema()).collect();
         schemas.sort_by(|a, b| a.name.cmp(&b.name));
         let previous_response_id = inner.last_response_id.lock().await.clone();
-        let request = inner.context.assemble_request(
+        let mut request = inner.context.assemble_request(
             &inner.id,
             &gear,
             &setup.bundle.merged_rules_markdown,
@@ -479,6 +790,9 @@ async fn drive_prompt_locked(
             turns,
             previous_response_id,
         );
+        // Function-only transport safety also applies to writable guest tools.
+        request.research_mode = inner.research_mode || inner.execution.is_some();
+        if request.research_mode { crate::research::validate_target(&request.target)?; }
         let pre_inv_common =
             hook_common(&inner, &gear.model_id, Some(prompt.clone()), "PreInvocation");
         let inv_meta = serde_json::json!({
@@ -487,6 +801,7 @@ async fn drive_prompt_locked(
             "turnCount": request.turns.len(),
             "toolCount": request.tools.len(),
         });
+        check_continuation_claim(&inner).await?;
         for injected in inner
             .hooks
             .on_pre_invocation(&pre_inv_common, inv_meta.clone(), step)
@@ -494,6 +809,7 @@ async fn drive_prompt_locked(
         {
             notice(&inner.id, injected, &tx).await?;
         }
+        check_continuation_claim(&inner).await?;
         let mut deltas = inner.provider.stream(request).await?;
         let mut calls = Vec::new();
         let mut blocks = Vec::new();
@@ -581,7 +897,7 @@ async fn drive_prompt_locked(
                         &mut thinking_signature,
                         &mut thinking_sealed,
                     );
-                    calls.push(PendingCall { id, name, args })
+                    calls.push(PendingCall { id, name, args, assistant_turn_id: String::new() })
                 }
                 StreamDelta::ResponseMeta { response_id, .. } => {
                     flush_thinking(
@@ -616,6 +932,7 @@ async fn drive_prompt_locked(
             Some(prompt.clone()),
             "PostInvocation",
         );
+        check_continuation_claim(&inner).await?;
         inner
             .hooks
             .on_post_invocation(
@@ -639,8 +956,20 @@ async fn drive_prompt_locked(
             });
         }
         let parent = inner.turns.lock().await.last().map(|t| t.id.clone());
+        let assistant_turn = turn(TurnRole::Assistant, parent, blocks);
+        let assistant_turn_id = assistant_turn.id.clone();
+        for call in &mut calls {
+            call.assistant_turn_id = assistant_turn_id.clone();
+            inner.store.journal_intent(crate::store::CallJournalIntent {
+                session_id: inner.id.clone(),
+                turn_id: assistant_turn_id.clone(),
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                requested_args: call.args.clone(),
+            }).await?;
+        }
         *orphan_calls = calls.clone();
-        push_turn(&inner, turn(TurnRole::Assistant, parent, blocks), &tx).await?;
+        push_turn(&inner, assistant_turn, &tx).await?;
         if calls.is_empty() {
             if let Some(verifier) = inner.verifier.lock().await.clone() {
                 let mut approved = inner.approved_protected_paths.lock().await;
@@ -718,6 +1047,7 @@ async fn drive_prompt_locked(
                 }
             }
             let common = hook_common(&inner, &gear.model_id, Some(prompt.clone()), "Stop");
+            check_continuation_claim(&inner).await?;
             let stop = inner
                 .hooks
                 .on_stop(
@@ -748,9 +1078,23 @@ async fn drive_prompt_locked(
                     let turns_snapshot = inner.turns.lock().await.clone();
                     let cwd = inner.cwd.clone();
                     let session_id = inner.id.clone();
+                    // Snapshot receipts while this submission still owns the
+                    // session lock, alongside its turns and active branch.
+                    let evidence = match inner.store.completed_call_evidence(&session_id).await {
+                        Ok(records) => records.into_iter().map(|record| {
+                            athena_contract::CompletedToolExecution::new(
+                                record.session_id, record.assistant_turn_id, record.call_id,
+                                record.tool_name, record.effective_args, record.output,
+                            )
+                        }).collect::<Vec<_>>(),
+                        Err(error) => {
+                            tracing::debug!(error = %error, "post-turn execution evidence unavailable");
+                            Vec::new()
+                        }
+                    };
                     tokio::spawn(async move {
                         if let Err(error) = memory
-                            .curate_from_turns(Some(&cwd), &session_id, &turns_snapshot)
+                            .curate_from_execution_evidence(Some(&cwd), &session_id, &turns_snapshot, &evidence)
                             .await
                         {
                             tracing::debug!(error = %error, "post-turn memory curation skipped");
@@ -761,73 +1105,93 @@ async fn drive_prompt_locked(
             notice(&inner.id, "Session completed.".into(), &tx).await?;
             return Ok(());
         }
+        calls
+        };
         let pre_common = hook_common(&inner, &gear.model_id, Some(prompt.clone()), "PreToolUse");
         let post_common = hook_common(&inner, &gear.model_id, Some(prompt.clone()), "PostToolUse");
-        let prepared = prepare(&inner, &pre_common, &calls, &tools, step, &tx).await?;
-        let mut outcomes = Vec::new();
-        let readonly: Vec<_> = prepared
-            .iter()
-            .filter(|p| p.schema.as_ref().is_some_and(|s| s.read_only))
-            .cloned()
-            .collect();
-        // One pump serves the whole concurrent batch. Individual read-only tools
-        // may request approval too; never serialize their execution on this lock.
-        let ro_out = {
-            let read_execution = futures::future::join_all(
-                readonly
-                    .iter()
-                    .map(|p| execute(&inner, &post_common, p, step, &tx)),
-            );
-            tokio::pin!(read_execution);
-            let mut receiver = inner.approval_events.lock().await;
-            let outputs = loop {
-                tokio::select! {
-                    outputs = &mut read_execution => break outputs,
-                    event = receiver.recv() => {
-                        if let Some(event) = event { emit(&tx, event).await?; }
-                        else { return Err(AthenaError::Storage("approval event receiver closed".into())); }
-                    }
-                }
-            };
-            while let Ok(event) = receiver.try_recv() {
-                emit(&tx, event).await?;
+        let mut outcomes = batch.as_ref().map(|b|b.outcomes.clone()).unwrap_or_default();
+        let mut next = batch.as_ref().map_or(0,|b|b.next);
+        let mut checkpoint_created = batch.as_ref().is_some_and(|b|b.checkpoint_created)
+            || (batch.is_some() && inner.checkpoints.lock().await.iter().any(|(id,_)|id==&prompt_turn_id));
+        *orphan_calls=calls.clone();
+        while next < calls.len() {
+            let claim=inner.continuation_token.read().expect("claim lock").clone();
+            if let Some(token)=&claim {crate::clarification::assert_claim(&inner.store,&inner.id,token).await?;}
+            let call=&calls[next];
+            if call.name==crate::clarification::TOOL {
+                let question=crate::clarification::question(&inner.id,&call.assistant_turn_id,&call.id,&call.args,calls[next+1..].iter().map(|c|c.id.clone()).collect())?;
+                let target=inner.target.read().expect("target lock").clone();
+                let execution=inner.execution_descriptor.read().expect("execution descriptor lock").clone();
+                let snapshot=SavedDrive{execution,prompt:prompt.clone(),phase,prompt_turn_id:prompt_turn_id.clone(),step,max_steps,retry,failures:failures.clone(),stop_continuations,
+                    bundle:setup.bundle.clone(),repo_map:setup.repo_map.clone(),target,
+                    verifier:inner.verifier.lock().await.clone(),approved_paths:inner.approved_protected_paths.lock().await.clone(),
+                    calls:calls.clone(),next:next+1,outcomes,checkpoint_created};
+                let old_token=inner.continuation_token.read().expect("claim lock").clone();
+                crate::clarification::create(&inner.store,question.clone(),serde_json::to_value(snapshot)?,old_token).await?;
+                // The durable exact-batch barrier exists before the event becomes visible.
+                *inner.continuation_token.write().expect("claim lock")=None;
+                clarification_notice(&inner,&tx,question).await?;
+                orphan_calls.clear();
+                return Ok(());
             }
-            outputs
-        };
-        for (p, out) in readonly.into_iter().zip(ro_out) {
-            outcomes.push((p, out?));
-        }
-        let writes: Vec<_> = prepared
-            .into_iter()
-            .filter(|p| !p.schema.as_ref().is_some_and(|s| s.read_only))
-            .collect();
-        if writes
-            .iter()
-            .any(|p| p.denied.is_none() && p.tool.is_some())
-        {
-            let sha = inner
-                .toolset
-                .snapshot_workspace(&inner.cwd, &format!("before-turn-{}", Uuid::new_v4()))
+            // Reuse a durable completion after a crash; no execute, hooks,
+            // diagnostics, or checkpoint can be replayed for this call.
+            if batch.is_some() {
+                if let Some(entry)=inner.store.journal_for_turn(&inner.id,&call.assistant_turn_id).await?.into_iter().find(|e|e.call_id==call.id) {
+                    if entry.state=="completed" {
+                        outcomes.push((call.clone(),entry.output.ok_or_else(||AthenaError::Storage("completed continuation call lacks output".into()))?));next+=1;continue;
+                    }
+                    if entry.state=="dispatched" {return Err(AthenaError::Config("ambiguous continuation dispatch requires reconciliation".into()));}
+                }
+            }
+            // Preserve the model's operation order. Only a consecutive run of
+            // independently declared reads can overlap; ordered calls fence
+            // reads on both sides, including calls that mutate session state.
+            let read_count=calls[next..].iter().take_while(|call| {
+                if call.name==crate::clarification::TOOL {return false;}
+                let tool=tools.get(&call.name).cloned();
+                independent_read(&PreparedCall{call:(*call).clone(),schema:tool.as_ref().map(|t|t.schema()),tool,args:call.args.clone(),denied:None})
+            }).count();
+            // Recovered calls are inspected individually to preserve exactly-once receipts.
+            let end=next+if batch.is_some(){1}else{read_count.max(1)};
+            let prepared=prepare(&inner,&pre_common,&calls[next..end],&tools,step,&tx).await?;
+            let group=&prepared[..];
+            // Guest filesystem snapshots are explicit controls: background
+            // process observation/stop must remain usable while tasks run.
+            // The backend itself requires a quiescent guest for snapshots.
+            if inner.execution.is_none() && !checkpoint_created
+                && group.iter().any(|p| {
+                    p.denied.is_none()
+                        && p.tool.is_some()
+                        && !p.schema.as_ref().is_some_and(|schema| schema.read_only)
+                })
+            {
+                check_continuation_claim(&inner).await?;
+                let label=format!("before-turn-{}", Uuid::new_v4());
+                let sha = inner
+                    .toolset
+                    .snapshot_workspace(&inner.cwd, &label)
+                    .await?;
+                inner
+                    .checkpoints
+                    .lock()
+                    .await
+                    .push((prompt_turn_id.clone(), sha.clone()));
+                emit(
+                    &tx,
+                    HarnessEvent::CheckpointCreated {
+                        session_id: inner.id.clone(),
+                        shadow_commit_sha: sha,
+                        turn_id: prompt_turn_id.clone(),
+                        timestamp: Utc::now(),
+                    },
+                )
                 .await?;
-            inner
-                .checkpoints
-                .lock()
-                .await
-                .push((prompt_turn_id.clone(), sha.clone()));
-            emit(
-                &tx,
-                HarnessEvent::CheckpointCreated {
-                    session_id: inner.id.clone(),
-                    shadow_commit_sha: sha,
-                    turn_id: prompt_turn_id.clone(),
-                    timestamp: Utc::now(),
-                },
-            )
-            .await?;
-        }
-        for p in writes {
-            let out = execute(&inner, &post_common, &p, step, &tx).await?;
-            outcomes.push((p, out));
+                checkpoint_created = true;
+            }
+            let outputs = execute_group(&inner, &post_common, group, step, &tx).await?;
+            outcomes.extend(group.iter().map(|p|p.call.clone()).zip(outputs));
+            next = end;
         }
         // A write tool such as checkpoint_restore may have rewound the
         // persisted chain while executing; re-sync so the tool-result turn
@@ -842,25 +1206,19 @@ async fn drive_prompt_locked(
                 *inner.last_response_id.lock().await = None;
             }
         }
-        outcomes.sort_by_key(|(p, _)| {
-            calls
-                .iter()
-                .position(|c| c.id == p.call.id)
-                .unwrap_or(usize::MAX)
-        });
         let mut result_blocks = Vec::new();
         let mut breaker_messages = Vec::new();
         for (p, out) in outcomes {
             if out.is_error {
-                let ah = digest(&p.call.args);
+                let ah = digest(&p.args);
                 let eh = digest(&Value::String(out.output.clone()));
                 let n = failures
-                    .get(&p.call.name)
+                    .get(&p.name)
                     .filter(|(old_args, old_error, _)| old_args == &ah && old_error == &eh)
                     .map_or(1, |(_, _, previous)| previous + 1);
-                failures.insert(p.call.name.clone(), (ah, eh, n));
+                failures.insert(p.name.clone(), (ah, eh, n));
                 let is_edit_tool = matches!(
-                    p.call.name.as_str(),
+                    p.name.as_str(),
                     "apply_patch" | "str_replace" | "hashline_edit"
                 );
                 if n >= 3 && is_edit_tool {
@@ -875,17 +1233,17 @@ async fn drive_prompt_locked(
                     }
                     let msg = format!(
                         "Loop breaker: tool {} failed identically {n} times. Change strategy and inspect the error before retrying.",
-                        p.call.name
+                        p.name
                     );
                     notice(&inner.id, msg.clone(), &tx).await?;
                     breaker_messages.push(msg);
                 }
             } else {
-                failures.remove(&p.call.name);
+                failures.remove(&p.name);
             }
             result_blocks.push(ContentBlock::ToolResult {
-                tool_call_id: p.call.id,
-                tool_name: p.call.name,
+                tool_call_id: p.id,
+                tool_name: p.name,
                 content: out.output,
                 is_error: out.is_error,
                 cache_control: None,
@@ -929,6 +1287,24 @@ fn tools_map(
     strategy: EditStrategy,
 ) -> HashMap<String, Arc<dyn Tool>> {
     let mut out = HashMap::new();
+    if inner.execution.is_some() {
+        for tool in inner.toolset.tools_for_strategy(strategy) {
+            // Factory-installed objects are guest-bound. No host/context/MCP/
+            // customization/memory/extra objects can collide with these names.
+            if matches!(tool.schema().name.as_str(),"shell"|"shell_output"|"shell_kill") {out.insert(tool.schema().name.clone(),tool);}
+        }
+        out.insert(crate::clarification::TOOL.into(),Arc::new(crate::clarification::ClarificationTool));
+        return out;
+    }
+    if inner.research_mode {
+        let mut tools = inner.toolset.research_tools();
+        if let Some(kernel) = &inner.kernel {
+            tools.extend(crate::swarm::research_tools(kernel.clone(), inner.store.clone(), inner.swarm_depth));
+        }
+        for tool in tools { out.entry(tool.schema().name.clone()).or_insert(tool); }
+        out.insert(crate::clarification::TOOL.into(),Arc::new(crate::clarification::ClarificationTool));
+        return out;
+    }
     for tool in inner
         .toolset
         .tools_for_strategy(strategy)
@@ -964,6 +1340,7 @@ fn tools_map(
         }
         out.entry(tool.schema().name.clone()).or_insert(tool);
     }
+    out.insert(crate::clarification::TOOL.into(),Arc::new(crate::clarification::ClarificationTool));
     out
 }
 async fn prepare(
@@ -976,6 +1353,7 @@ async fn prepare(
 ) -> Result<Vec<PreparedCall>, AthenaError> {
     let mut out = Vec::new();
     for c in calls {
+        check_continuation_claim(inner).await?;
         let tool = tools.get(&c.name).cloned();
         let schema = tool.as_ref().map(|t| t.schema());
         let mut args = c.args.clone();
@@ -1059,6 +1437,55 @@ async fn request_approval(
     }
     Ok(decision)
 }
+
+fn independent_read(p: &PreparedCall) -> bool {
+    // The public read_only flag is an explicit declaration for custom tools,
+    // but some built-ins use it to mean "does not write workspace files".
+    // Their session/context/memory mutations still form ordering barriers.
+    p.schema.as_ref().is_some_and(|schema| schema.read_only)
+        && !matches!(
+            p.call.name.as_str(),
+            "request_clarification" | "todo_write"
+                | "context_pin"
+                | "context_fold"
+                | "context_set_budget"
+                | "memory_remember"
+                | "memory_forget"
+                | "memory_curate"
+                | "memory_link"
+                | "memory_compact"
+        )
+}
+
+async fn execute_group(
+    inner: &SessionInner,
+    common: &HookInputCommon,
+    group: &[PreparedCall],
+    step: usize,
+    tx: &EventEmitter,
+) -> Result<Vec<ToolOutput>, AthenaError> {
+    // A single approval pump owns the receiver for the whole group. It also
+    // serves ordered calls whose schema is absent or whose effects are on
+    // session state, so neither a nested lock nor a missed event can hang them.
+    let execution =
+        futures::future::join_all(group.iter().map(|p| execute(inner, common, p, step, tx)));
+    tokio::pin!(execution);
+    let mut receiver = inner.approval_events.lock().await;
+    let outputs = loop {
+        tokio::select! {
+            outputs = &mut execution => break outputs,
+            event = receiver.recv() => {
+                if let Some(event) = event { emit(tx, event).await?; }
+                else { return Err(AthenaError::Storage("approval event receiver closed".into())); }
+            }
+        }
+    };
+    while let Ok(event) = receiver.try_recv() {
+        emit(tx, event).await?;
+    }
+    outputs.into_iter().collect()
+}
+
 async fn execute(
     inner: &SessionInner,
     common: &HookInputCommon,
@@ -1084,6 +1511,14 @@ async fn execute(
             metadata: Default::default(),
         })
     } else if let Some(tool) = &p.tool {
+        let dispatch=crate::store::CallJournalDispatch {
+            session_id: inner.id.clone(),
+            turn_id: p.call.assistant_turn_id.clone(),
+            call_id: p.call.id.clone(),
+            effective_args: p.args.clone(),
+        };
+        let claim=inner.continuation_token.read().expect("claim lock").clone();
+        if let Some(token)=claim {inner.store.dispatch_fenced(dispatch,token).await?;} else {inner.store.journal_dispatch(dispatch).await?;}
         let approval_gate: Arc<dyn ApprovalGate> = inner.approval_gate.clone();
         let ctx = ToolExecutionContext {
             session_id: inner.id.clone(),
@@ -1097,32 +1532,26 @@ async fn execute(
                 .preferred_edit_strategy,
             approval_gate,
         };
-        let execution = tool.execute(p.args.clone(), &ctx);
-        tokio::pin!(execution);
-        if p.schema.as_ref().is_some_and(|schema| !schema.read_only) {
-            let mut receiver = inner.approval_events.lock().await;
-            let result = loop {
-                tokio::select! {
-                    result = &mut execution => break result,
-                    event = receiver.recv() => {
-                        if let Some(event) = event { emit(tx, event).await?; }
-                        else { break Err(AthenaError::Storage("approval event receiver closed".into())); }
-                    }
-                }
-            };
-            while let Ok(event) = receiver.try_recv() {
-                emit(tx, event).await?;
-            }
-            result
-        } else {
-            execution.await
-        }
+        tool.execute(p.args.clone(), &ctx).await
     } else {
         Ok(ToolOutput {
             output: "tool unavailable".into(),
             is_error: true,
             metadata: Default::default(),
         })
+    };
+    // The execution path, rather than text in the tool result, determines
+    // whether an invocation ran. A completed command may still fail.
+    let execution_status = if p.tool.is_none() {
+        "unavailable"
+    } else if p.denied.is_some()
+        || matches!(&result, Err(AthenaError::Tool { tool, message }) if tool == "shell" && message == "command denied")
+    {
+        "blocked"
+    } else if result.is_err() {
+        "error"
+    } else {
+        "completed"
     };
     let mut output = match result {
         Ok(o) => o,
@@ -1132,6 +1561,39 @@ async fn execute(
             metadata: Default::default(),
         },
     };
+    // Persist the tool's actual result before post-hooks, diagnostics, stream
+    // cleanup, or the batched ToolResult turn can fail. A cold resume can
+    // therefore recover a completed write without executing it again.
+    let completion=crate::store::CallJournalCompletion {
+        session_id: inner.id.clone(),
+        turn_id: p.call.assistant_turn_id.clone(),
+        call_id: p.call.id.clone(),
+        output: output.clone(),
+        execution_status: Some(execution_status.into()),
+    };
+    let claim=inner.continuation_token.read().expect("claim lock").clone();
+    if let Some(token)=claim {inner.store.completion_fenced(completion,token).await?;}
+    else {inner.store.journal_completion(completion).await?;}
+    // Preserve structured evidence from the actual completion before hooks
+    // or diagnostics can change the user-facing result. Consumers must not
+    // infer command success from a model-authored or tool-authored footer.
+    let effective_cwd = output.metadata.get("cwd").and_then(Value::as_str)
+        .map(str::to_owned).unwrap_or_else(|| inner.cwd.to_string_lossy().into_owned());
+    emit(tx, HarnessEvent::Notice {
+        session_id: inner.id.clone(),
+        message: serde_json::json!({
+            "type": "athena.tool_execution_evidence.v1",
+            "assistant_turn_id": p.call.assistant_turn_id,
+            "call_id": p.call.id,
+            "tool_name": p.call.name,
+            "args": p.args,
+            "cwd": effective_cwd,
+            "metadata": output.metadata,
+            "is_error": output.is_error,
+            "execution_status": execution_status,
+        }).to_string(),
+        timestamp: Utc::now(),
+    }).await?;
     let post_hook_error = if p.denied.is_none() && p.tool.is_some() {
         inner
             .hooks
@@ -1148,7 +1610,7 @@ async fn execute(
     } else {
         None
     };
-    if p.denied.is_none()
+    if inner.execution.is_none() && p.denied.is_none()
         && p.tool.is_some()
         && matches!(
             p.call.name.as_str(),
@@ -1265,7 +1727,8 @@ async fn ensure_setup(
     if let Some(s) = &*lock {
         return Ok(s.clone());
     }
-    let mut bundle = inner.customizations.load_customizations(&inner.cwd).await?;
+    let host_effects = !inner.research_mode && inner.execution.is_none();
+    let mut bundle = if !host_effects { CustomizationBundle::default() } else { inner.customizations.load_customizations(&inner.cwd).await? };
     if let Some(memory) = &inner.memory {
         if let Err(error) = memory.import_markdown(&inner.cwd).await {
             tracing::warn!(error = %error, "skipped workspace markdown memory import");
@@ -1291,7 +1754,7 @@ async fn ensure_setup(
     } else {
         Vec::new()
     };
-    if inner.memory.is_none() {
+    if host_effects && inner.memory.is_none() {
         let memory = crate::store::load_memory_files(&inner.cwd, 32 * 1024)?;
         if !memory.is_empty() {
             bundle
@@ -1300,7 +1763,7 @@ async fn ensure_setup(
             bundle.merged_rules_markdown.push_str(&memory);
         }
     }
-    let repo_map = inner.toolset.generate_repo_map(&inner.cwd).await?;
+    let repo_map = if !host_effects { String::new() } else { inner.toolset.generate_repo_map(&inner.cwd).await? };
     let target = inner.target.read().expect("target lock poisoned").clone();
     let common = hook_common(inner, &target.model_id, Some(prompt.into()), "SessionStart");
     let notices = inner.hooks.on_session_start(&common).await?;
@@ -1322,6 +1785,9 @@ async fn ensure_setup(
         },
     )
     .await?;
+    if inner.research_mode {
+        notice(&inner.id, "Research: inspect authorized sources and return file-line or source references; no workspace writes, project subprocesses, hooks, diagnostics, MCP, or native provider tools. Bookkeeping is external.".into(), tx).await?;
+    }
     for n in notices {
         notice(&inner.id, n, tx).await?;
     }
@@ -1338,7 +1804,9 @@ async fn push_turn(
     t: athena_contract::ConversationTurn,
     tx: &EventEmitter,
 ) -> Result<(), AthenaError> {
-    inner.store.append_turn(&inner.id, t.clone()).await?;
+    let claim=inner.continuation_token.read().expect("claim lock").clone();
+    if let Some(token)=claim {inner.store.append_turn_fenced(inner.id.clone(),t.clone(),token).await?;}
+    else {inner.store.append_turn(&inner.id, t.clone()).await?;}
     inner.turns.lock().await.push(t.clone());
     emit(
         tx,
@@ -1499,6 +1967,7 @@ mod tests {
             prev: Option<String>,
         ) -> ModelInvocationRequest {
             ModelInvocationRequest {
+                research_mode: false,
                 session_id: id.into(),
                 target: target.clone(),
                 static_system_blocks: vec![ContentBlock::Text {
@@ -1519,6 +1988,9 @@ mod tests {
         Fanout(Arc<FanoutState>),
         Approval,
         Record(Arc<AsyncMutex<Option<Value>>>),
+        DeferredRecord(Arc<AsyncMutex<Option<Value>>>),
+        ReadRecord(Arc<AsyncMutex<Option<Value>>>),
+        Read(PathBuf),
         Fail,
         Write(PathBuf, String),
     }
@@ -1526,10 +1998,19 @@ mod tests {
         schema: ToolSchema,
         behavior: Behavior,
     }
-    #[derive(Default)]
     struct FanoutState {
         active: AtomicUsize,
         maximum: AtomicUsize,
+        barrier: tokio::sync::Barrier,
+    }
+    impl Default for FanoutState {
+        fn default() -> Self {
+            Self {
+                active: AtomicUsize::new(0),
+                maximum: AtomicUsize::new(0),
+                barrier: tokio::sync::Barrier::new(2),
+            }
+        }
     }
     #[async_trait]
     impl Tool for TestTool {
@@ -1565,10 +2046,35 @@ mod tests {
                 Behavior::Fanout(s) => {
                     let n = s.active.fetch_add(1, Ordering::SeqCst) + 1;
                     s.maximum.fetch_max(n, Ordering::SeqCst);
-                    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                    tokio::time::timeout(std::time::Duration::from_secs(5), s.barrier.wait())
+                        .await
+                        .expect("independent reads must reach the barrier together");
                     s.active.fetch_sub(1, Ordering::SeqCst);
                 }
                 Behavior::Record(v) => *v.lock().await = Some(args),
+                Behavior::DeferredRecord(v) => {
+                    tokio::task::yield_now().await;
+                    *v.lock().await = Some(args);
+                }
+                Behavior::ReadRecord(v) => {
+                    return Ok(ToolOutput {
+                        output: v
+                            .lock()
+                            .await
+                            .as_ref()
+                            .map(Value::to_string)
+                            .unwrap_or_default(),
+                        is_error: false,
+                        metadata: Default::default(),
+                    });
+                }
+                Behavior::Read(path) => {
+                    return Ok(ToolOutput {
+                        output: std::fs::read_to_string(path)?,
+                        is_error: false,
+                        metadata: Default::default(),
+                    });
+                }
                 Behavior::Fail => {
                     return Ok(ToolOutput {
                         output: "repeatable failure".into(),
@@ -1898,7 +2404,7 @@ mod tests {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let worker_barrier = barrier.clone();
         let task = tokio::spawn(async move {
-            let drive = drive_prompt(inner, "queued prompt".into(), TaskPhase::Plan, emitter);
+            let drive = drive_prompt(inner, "queued prompt".into(), TaskPhase::Plan, emitter,None);
             tokio::pin!(drive);
             // Poll until it is actually parked on the occupied submit lock.
             assert!(futures::poll!(drive.as_mut()).is_pending());
@@ -2042,7 +2548,7 @@ mod tests {
                 .unwrap();
             assert!(turns.iter().flat_map(|turn| &turn.blocks).any(|block| matches!(block,
                 ContentBlock::ToolResult { tool_call_id, is_error: true, content, .. }
-                    if tool_call_id == "first-call" && content.contains("aborted before completion"))));
+                    if tool_call_id == "first-call" && content == "ambiguous dispatch; reconcile external effects before retrying this operation")));
             session.cancel().await.unwrap();
             let events = collect(&session, TaskPhase::Plan).await;
             assert!(events.iter().all(Result::is_ok));
@@ -2112,7 +2618,7 @@ mod tests {
                     matches!(block, ContentBlock::ToolUse { id, .. } if id == "call-1")
                 })
                 && window[2].blocks.iter().any(|block| {
-                    matches!(block, ContentBlock::ToolResult { tool_call_id, is_error: true, content, .. } if tool_call_id == "call-1" && content.contains("aborted before completion"))
+                    matches!(block, ContentBlock::ToolResult { tool_call_id, is_error: true, content, .. } if tool_call_id == "call-1" && content == "ambiguous dispatch; reconcile external effects before retrying this operation")
                 })
         }));
         let event_history = session
@@ -2283,6 +2789,196 @@ mod tests {
         assert!(events.iter().all(Result::is_ok));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
         assert!(state.maximum.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_reads_observe_writes_in_call_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contents.txt");
+        std::fs::write(&path, "old bytes").unwrap();
+        let (session, _) = make_session(
+            dir.path(),
+            vec![
+                vec![
+                    tool_call("before", "read_file", json!({})),
+                    tool_call("write", "write_file", json!({})),
+                    tool_call("after", "read_file", json!({})),
+                    tool_call("unknown", "not_registered", json!({})),
+                    tool_call("rewrite", "rewrite", json!({})),
+                    tool_call("latest", "read_file", json!({})),
+                ],
+                response("done"),
+            ],
+            vec![
+                tool("read_file", true, Behavior::Read(path.clone())),
+                tool(
+                    "write_file",
+                    false,
+                    Behavior::Write(path.clone(), "new bytes".into()),
+                ),
+                tool(
+                    "rewrite",
+                    false,
+                    Behavior::Write(path.clone(), "latest bytes".into()),
+                ),
+            ],
+            Arc::new(TestHooks {
+                overwrite: None,
+                continue_first: false,
+                stops: AtomicUsize::new(0),
+            }),
+        )
+        .await;
+        let events = collect(&session, TaskPhase::Plan).await;
+        assert!(events.iter().all(Result::is_ok));
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(HarnessEvent::ToolStarted { call_id, .. }) => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            started,
+            ["before", "write", "after", "unknown", "rewrite", "latest"]
+        );
+        let turns = session
+            .inner
+            .store
+            .turns(session.session_id())
+            .await
+            .unwrap();
+        let results: Vec<_> = turns
+            .iter()
+            .flat_map(|turn| &turn.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                    ..
+                } => Some((tool_call_id.as_str(), content.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results[0], ("before", "old bytes", false));
+        assert_eq!(results[2], ("after", "new bytes", false));
+        assert_eq!(results[3].0, "unknown");
+        assert!(results[3].2);
+        assert_eq!(results[5], ("latest", "latest bytes", false));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "latest bytes");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Ok(HarnessEvent::CheckpointCreated { .. })))
+                .count(),
+            1
+        );
+        let checkpoint = events
+            .iter()
+            .position(|event| matches!(event, Ok(HarnessEvent::CheckpointCreated { .. })))
+            .unwrap();
+        let write = events.iter().position(|event| matches!(event, Ok(HarnessEvent::ToolStarted { call_id, .. }) if call_id == "write")).unwrap();
+        assert!(checkpoint < write);
+    }
+
+    #[tokio::test]
+    async fn todo_write_is_an_ordering_barrier_despite_read_only_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let checklist = Arc::new(AsyncMutex::new(None));
+        let new_checklist =
+            json!({"todos":[{"id":"1","content":"check ordering","status":"in_progress"}]});
+        let (session, _) = make_session(
+            dir.path(),
+            vec![
+                vec![
+                    tool_call("update", "todo_write", new_checklist.clone()),
+                    tool_call("read", "todo_read", json!({})),
+                ],
+                response("done"),
+            ],
+            vec![
+                tool(
+                    "todo_write",
+                    true,
+                    Behavior::DeferredRecord(checklist.clone()),
+                ),
+                tool("todo_read", true, Behavior::ReadRecord(checklist)),
+            ],
+            Arc::new(TestHooks {
+                overwrite: None,
+                continue_first: false,
+                stops: AtomicUsize::new(0),
+            }),
+        )
+        .await;
+        let events = collect(&session, TaskPhase::Plan).await;
+        assert!(events.iter().all(Result::is_ok));
+        let turns = session
+            .inner
+            .store
+            .turns(session.session_id())
+            .await
+            .unwrap();
+        assert!(turns.iter().flat_map(|turn| &turn.blocks).any(|block| {
+            matches!(block, ContentBlock::ToolResult { tool_call_id, content, is_error: false, .. }
+                if tool_call_id == "read" && content == &new_checklist.to_string())
+        }));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, Ok(HarnessEvent::CheckpointCreated { .. }))));
+    }
+
+    #[tokio::test]
+    async fn consecutive_reads_overlap_on_both_sides_of_an_ordered_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FanoutState::default());
+        let received = Arc::new(AsyncMutex::new(None));
+        let (session, _) = make_session(
+            dir.path(),
+            vec![
+                vec![
+                    tool_call("a", "read_a", json!({})),
+                    tool_call("b", "read_b", json!({})),
+                    tool_call("write", "todo_write", json!({"updated":true})),
+                    tool_call("c", "read_a", json!({})),
+                    tool_call("d", "read_b", json!({})),
+                ],
+                response("done"),
+            ],
+            vec![
+                tool("read_a", true, Behavior::Fanout(state.clone())),
+                tool("read_b", true, Behavior::Fanout(state.clone())),
+                tool("todo_write", true, Behavior::Record(received.clone())),
+            ],
+            Arc::new(TestHooks {
+                overwrite: None,
+                continue_first: false,
+                stops: AtomicUsize::new(0),
+            }),
+        )
+        .await;
+        let events = collect(&session, TaskPhase::Plan).await;
+        assert!(events.iter().all(Result::is_ok));
+        assert_eq!(state.maximum.load(Ordering::SeqCst), 2);
+        assert_eq!(state.active.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            received.lock().await.as_ref().unwrap(),
+            &json!({"updated":true})
+        );
+        let order: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(HarnessEvent::ToolStarted { call_id, .. }) => Some(("start", call_id.as_str())),
+                Ok(HarnessEvent::ToolCompleted { call_id, .. }) => Some(("done", call_id.as_str())),
+                _ => None,
+            })
+            .collect();
+        let position = |kind, id| order.iter().position(|value| *value == (kind, id)).unwrap();
+        assert!(position("done", "a") < position("start", "write"));
+        assert!(position("done", "b") < position("start", "write"));
+        assert!(position("done", "write") < position("start", "c"));
+        assert!(position("done", "write") < position("start", "d"));
     }
     #[tokio::test]
     async fn pre_tool_overwrite_applies_and_stop_can_continue() {
@@ -2605,5 +3301,66 @@ mod tests {
         while events.next().await.is_some() {}
         switch_task.await.unwrap().unwrap();
         assert_eq!(session.current_target().model_id, "switched-model");
+    }
+    struct ClarificationTrapHooks;
+    #[async_trait]
+    impl LifecycleHookBridge for ClarificationTrapHooks {
+        async fn on_session_start(&self,_:&HookInputCommon)->Result<Vec<String>,AthenaError>{panic!("startup replayed")}
+        async fn on_pre_tool_use(&self,_:&HookInputCommon,_:&str,_:&str,_:&Value,_:usize)->Result<PreToolHookOutcome,AthenaError>{panic!("stale claim reached an effect-producing prehook")}
+        async fn on_post_tool_use(&self,_:&HookInputCommon,_:&str,_:&str,_:&Value,_:usize,_:Option<&str>)->Result<(),AthenaError>{panic!("stale claim reached posthook")}
+        async fn on_stop(&self,_:&HookInputCommon,_:usize,_:&str,_:bool,_:bool)->Result<StopHookOutcome,AthenaError>{panic!("stale claim reached stophook")}
+    }
+    struct ClarificationReceiptHooks;
+    #[async_trait]
+    impl LifecycleHookBridge for ClarificationReceiptHooks {
+        async fn on_session_start(&self,_:&HookInputCommon)->Result<Vec<String>,AthenaError>{panic!("completed call restarted setup")}
+        async fn on_pre_tool_use(&self,_:&HookInputCommon,_:&str,_:&str,_:&Value,_:usize)->Result<PreToolHookOutcome,AthenaError>{panic!("completed call replayed prehook")}
+        async fn on_post_tool_use(&self,_:&HookInputCommon,_:&str,_:&str,_:&Value,_:usize,_:Option<&str>)->Result<(),AthenaError>{panic!("completed call replayed posthook")}
+        async fn on_stop(&self,_:&HookInputCommon,_:usize,_:&str,_:bool,_:bool)->Result<StopHookOutcome,AthenaError>{Ok(StopHookOutcome{decision:"stop".into(),reason:None})}
+    }
+    #[tokio::test]
+    async fn clarification_completed_receipt_before_result_append_is_reused_without_effects(){
+        use athena_contract::{ClarificationAnswer as A,ClarificationContinuationStatus as C};
+        let directory=tempfile::tempdir().unwrap();let path=directory.path().join("effect.txt");
+        let (mut session,provider)=make_session(directory.path(),vec![vec![tool_call("q","request_clarification",json!({"prompt":"Proceed?"})),tool_call("write","write_file",json!({}))],response("done")],vec![tool("write_file",false,Behavior::Write(path.clone(),"replayed".into()))],Arc::new(TestHooks{overwrite:None,continue_first:false,stops:AtomicUsize::new(0)})).await;
+        assert!(collect(&session,TaskPhase::Plan).await.iter().all(Result::is_ok));
+        let q=session.current_clarification().await.unwrap().unwrap();session.answer_clarification(&q.question_id,A::Text{text:"yes".into()}).await.unwrap();
+        let record=crate::clarification::claim(&session.inner.store,&session.inner.id,&q.question_id).await.unwrap();let token=record.token.unwrap();
+        session.inner.store.dispatch_fenced(crate::store::CallJournalDispatch{session_id:session.inner.id.clone(),turn_id:q.raising_turn_id.clone(),call_id:"write".into(),effective_args:json!({})},token.clone()).await.unwrap();
+        std::fs::write(&path,"original effect").unwrap();
+        session.inner.store.completion_fenced(crate::store::CallJournalCompletion{session_id:session.inner.id.clone(),turn_id:q.raising_turn_id.clone(),call_id:"write".into(),output:ToolOutput{output:"original receipt".into(),is_error:false,metadata:Default::default()},execution_status:Some("completed".into())},token.clone()).await.unwrap();
+        crate::clarification::release(&session.inner.store,&session.inner.id,&token,false).await.unwrap();
+        Arc::get_mut(&mut session.inner).unwrap().hooks=Arc::new(ClarificationReceiptHooks);
+        let out=session.continue_clarification(&q.question_id).await.unwrap().collect::<Vec<_>>().await;assert!(out.iter().all(Result::is_ok),"{out:?}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(),"original effect");assert_eq!(provider.calls.load(Ordering::SeqCst),2);
+        assert_eq!(session.current_clarification().await.unwrap().unwrap().continuation_status,C::Consumed);
+        let turns=session.inner.store.turns(&session.inner.id).await.unwrap();
+        assert_eq!(turns.iter().flat_map(|t|&t.blocks).filter(|b|matches!(b,ContentBlock::ToolResult{tool_call_id,content,..}if tool_call_id=="write"&&content=="original receipt")).count(),1);
+    }
+    #[tokio::test]
+    async fn clarification_queued_cancel_or_branch_aba_never_prepares_suffix(){
+        use athena_contract::{ClarificationAnswer as A,ClarificationContinuationStatus as C};
+        for cancel in [true,false] {
+            let directory=tempfile::tempdir().unwrap();
+            let (mut session,provider)=make_session(directory.path(),vec![vec![tool_call("q","request_clarification",json!({"prompt":"Proceed?"})),tool_call("write","sensitive",json!({}))]],vec![tool("sensitive",false,Behavior::Fail)],Arc::new(TestHooks{overwrite:None,continue_first:false,stops:AtomicUsize::new(0)})).await;
+            let out=collect(&session,TaskPhase::Plan).await;assert!(out.iter().all(Result::is_ok));
+            let q=session.current_clarification().await.unwrap().unwrap();
+            session.answer_clarification(&q.question_id,A::Text{text:"yes".into()}).await.unwrap();
+            Arc::get_mut(&mut session.inner).expect("paused worker released").hooks=Arc::new(ClarificationTrapHooks);
+            let lock=session.inner.submit_lock.lock().await;
+            let stream=session.continue_clarification(&q.question_id).await.unwrap();
+            if cancel {session.cancel().await.unwrap();} else {
+                let turns=session.inner.store.turns(&session.inner.id).await.unwrap();
+                let user=turns.iter().find(|t|t.role==TurnRole::User).unwrap();
+                session.inner.store.restore_to_turn(&session.inner.id,&user.id).await.unwrap();
+                session.inner.store.restore_to_turn(&session.inner.id,&q.raising_turn_id).await.unwrap();
+            }
+            drop(lock);
+            let out=tokio::time::timeout(std::time::Duration::from_secs(5),stream.collect::<Vec<_>>()).await.unwrap();
+            assert!(out.iter().any(Result::is_err),"{out:?}");
+            assert_eq!(provider.calls.load(Ordering::SeqCst),1);
+            assert_eq!(session.current_clarification().await.unwrap().unwrap().continuation_status,if cancel{C::Ready}else{C::Cancelled});
+            assert_eq!(session.inner.store.turns(&session.inner.id).await.unwrap().last().unwrap().id,q.raising_turn_id,"a cancelled or stale worker cannot append orphan results");
+        }
     }
 }

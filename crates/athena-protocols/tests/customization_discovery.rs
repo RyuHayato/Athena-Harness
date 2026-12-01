@@ -220,12 +220,29 @@ fn frontmatter_accepts_string_scalars_and_rejects_invalid_yaml() {
 }
 
 #[tokio::test]
-async fn synthesis_registers_only_verified_bundles_and_makes_them_discoverable() {
+async fn synthesis_reports_structural_checks_and_omitted_command_truthfully() {
+    struct NoCommands;
+    #[async_trait]
+    impl ApprovalGate for NoCommands {
+        async fn request_approval(&self, _: ApprovalRequest) -> Result<ApprovalDecision, AthenaError> {
+            panic!("omitting validation must not request command approval");
+        }
+    }
     let temp = TempDir::new().unwrap();
     fs::create_dir(temp.path().join(".git")).unwrap();
     let tool = SynthesizeSkill::new();
-    let result = tool.execute(json!({"slug":"verified", "skill_md":skill("verified", "Use this reusable recipe."), "files":{"scripts/verify.txt":"checked"}}), &context(temp.path())).await.unwrap();
-    assert_eq!(result.metadata["verified"], json!(true));
+    let mut ctx = context(temp.path());
+    ctx.approval_gate = Arc::new(NoCommands);
+    let result = tool.execute(json!({"slug":"verified", "skill_md":skill("verified", "Use this reusable recipe."), "files":{"scripts/verify.txt":"checked"}}), &ctx).await.unwrap();
+    assert_eq!(result.metadata["verified"], json!(false));
+    assert_eq!(result.metadata["structurally_valid"], json!(true));
+    assert_eq!(result.metadata["structural_checks"]["status"], "passed");
+    assert_eq!(result.metadata["structural_checks"]["checks"].as_array().unwrap().len(), 9);
+    assert_eq!(result.metadata["validation"], json!({
+        "status":"not_run","reason":"omitted","command":null,"exit_code":null,"timed_out":false
+    }));
+    assert_eq!(result.output, "Registered skill verified: A useful skill\nStructural checks passed: portable slug; required SKILL.md frontmatter; relative supporting-file paths; workspace containment; UTF-8 text; 2 MiB bundle size limit; credential scan; no symbolic links; staged bundle revalidation.\nValidation command: not run (omitted).");
+    println!("OMITTED_VALIDATION_MODEL_OUTPUT:\n{}", result.output);
     assert!(temp
         .path()
         .join(".agents/skills/verified/scripts/verify.txt")
@@ -295,7 +312,8 @@ async fn failed_validation_is_not_registered_and_staging_is_hidden_then_cleaned(
     let temp = TempDir::new().unwrap();
     let tool = SynthesizeSkill::new();
     let ctx = context(temp.path());
-    assert!(tool.execute(json!({"slug":"failing", "skill_md":skill("failing", "body"), "validation_command":"exit 7"}), &ctx).await.is_err());
+    let error = tool.execute(json!({"slug":"failing", "skill_md":skill("failing", "body"), "validation_command":"exit 7"}), &ctx).await.unwrap_err();
+    assert!(error.to_string().contains("failed") && error.to_string().contains('7'));
     assert!(!temp.path().join(".agents/skills/failing").exists());
     assert_eq!(
         fs::read_dir(temp.path().join(".agents/skills"))
@@ -303,12 +321,71 @@ async fn failed_validation_is_not_registered_and_staging_is_hidden_then_cleaned(
             .count(),
         0
     );
-    #[cfg(windows)]
-    let success = "exit /b 0";
-    #[cfg(not(windows))]
-    let success = "exit 0";
-    tool.execute(json!({"slug":"passing", "skill_md":skill("passing", "body"), "validation_command":success}), &ctx).await.unwrap();
+    let success = "echo executed>command-ran.txt";
+    let result = tool.execute(json!({"slug":"passing", "skill_md":skill("passing", "body"), "validation_command":success}), &ctx).await.unwrap();
+    assert_eq!(result.metadata["verified"], true);
+    assert_eq!(result.metadata["validation"]["status"], "passed");
+    assert_eq!(result.metadata["validation"]["command"], success);
+    assert_eq!(result.metadata["validation"]["exit_code"], 0);
+    assert!(result.output.ends_with("Validation command: passed (exit code 0)."));
     assert!(temp.path().join(".agents/skills/passing/SKILL.md").exists());
+    assert_eq!(fs::read_to_string(temp.path().join(".agents/skills/passing/command-ran.txt")).unwrap().trim(), "executed");
+}
+
+#[tokio::test]
+async fn unsuccessful_replacement_preserves_installed_skill_and_catalog() {
+    struct Deny;
+    #[async_trait]
+    impl ApprovalGate for Deny {
+        async fn request_approval(&self, _: ApprovalRequest) -> Result<ApprovalDecision, AthenaError> {
+            Ok(ApprovalDecision::Deny { feedback: None })
+        }
+    }
+    let temp = TempDir::new().unwrap();
+    fs::create_dir(temp.path().join(".git")).unwrap();
+    let tool = SynthesizeSkill::new();
+    let ctx = context(temp.path());
+    let installed = skill("installed", "original instructions");
+    tool.execute(json!({"slug":"installed","skill_md":installed,"files":{"recipe.txt":"original support"}}), &ctx).await.unwrap();
+    #[cfg(windows)]
+    let timeout = "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 4";
+    #[cfg(not(windows))]
+    let timeout = "sleep 3";
+    #[cfg(windows)]
+    let invalid_after = "echo s^k-secret123456 > generated.txt";
+    #[cfg(not(windows))]
+    let invalid_after = "printf '%s%s' s k-secret123456 > generated.txt";
+    for (mode, command, expected) in [
+        ("failed", "exit 7", "failed"),
+        ("denied", "echo must-not-run>denied-marker.txt", "approval denied"),
+        ("timeout", timeout, "timed out"),
+        ("revalidation", invalid_after, "credential"),
+        ("empty", "   ", "must not be empty"),
+    ] {
+        let mut candidate_ctx = context(temp.path());
+        if mode == "denied" { candidate_ctx.approval_gate = Arc::new(Deny); }
+        let error = tool.execute(json!({"slug":"installed","skill_md":skill("replacement", "candidate instructions"),
+            "files":{"recipe.txt":"candidate support"},"overwrite":true,"validation_command":command,"timeout_secs":1}), &candidate_ctx).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{mode}: {error}");
+        assert_eq!(fs::read_to_string(temp.path().join(".agents/skills/installed/SKILL.md")).unwrap(), installed, "{mode}");
+        assert_eq!(fs::read_to_string(temp.path().join(".agents/skills/installed/recipe.txt")).unwrap(), "original support");
+        assert!(!temp.path().join(".agents/skills/.ledger.jsonl").exists());
+        assert!(fs::read_dir(temp.path().join(".agents/skills")).unwrap().all(|entry| entry.unwrap().file_name() == "installed"));
+        // Rediscover through the production catalog and activate the surviving
+        // entry, rather than accepting an unchanged file as sufficient proof.
+        let bundle = load(temp.path(), None).unwrap();
+        assert_eq!(bundle.discovered_skills.len(), 1);
+        let tools = skill_tools(&bundle);
+        let search = tools.iter().find(|tool| tool.schema().name == "search_skills").unwrap();
+        let result = search.execute(json!({"query":"installed"}), &ctx).await.unwrap();
+        let catalog: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(catalog["skills"][0]["name"], "installed");
+        assert_eq!(catalog["skills"].as_array().unwrap().len(), 1);
+        let activate = tools.iter().find(|tool| tool.schema().name == "activate_skill").unwrap();
+        let active = activate.execute(json!({"name":"installed"}), &ctx).await.unwrap();
+        assert!(active.output.contains("original instructions"));
+        assert!(!active.output.contains("candidate instructions"));
+    }
 }
 
 #[tokio::test]

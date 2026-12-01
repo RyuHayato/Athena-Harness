@@ -1,6 +1,5 @@
 //! Composition root binary (`athena`) linking all Athena Harness crates.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,36 +12,8 @@ use athena_protocols::{paths::normalize_canonical_path, AthenaProtocolHub};
 use athena_providers::MultiProtocolRouter;
 use athena_runtime::AthenaKernel;
 use athena_tools::AthenaToolset;
-
-#[derive(Debug, Default)]
-struct StartupHints {
-    cwd: Option<PathBuf>,
-    yolo: bool,
-}
-
-/// Inspect `-C`/`--cwd` and `--yolo` before building providers and kernel so
-/// `athena.toml` settings (fallback chain, phase overrides, budgets, sandbox,
-/// verification) take effect on startup without interfering with Clap `--help`.
-fn parse_startup_hints(args: impl IntoIterator<Item = OsString>) -> StartupHints {
-    let mut hints = StartupHints::default();
-    let mut iter = args.into_iter().skip(1).peekable();
-    while let Some(arg) = iter.next() {
-        let text = arg.to_string_lossy();
-        if text == "--" {
-            break;
-        }
-        if text == "-C" || text == "--cwd" {
-            if let Some(next) = iter.next() {
-                hints.cwd = Some(PathBuf::from(next));
-            }
-        } else if let Some(rest) = text.strip_prefix("--cwd=") {
-            hints.cwd = Some(PathBuf::from(rest));
-        } else if text == "--yolo" || text == "--dangerously-bypass-approvals" {
-            hints.yolo = true;
-        }
-    }
-    hints
-}
+mod startup;
+mod execution;
 
 fn parse_phase_key(key: &str) -> Option<TaskPhase> {
     match key.trim().to_ascii_lowercase().as_str() {
@@ -79,6 +50,9 @@ fn build_router(config: &AthenaConfig, context: Arc<AthenaContextEngine>) -> Mul
     if !config.discovery_urls.is_empty() {
         router = router.with_discovery_probe_urls(config.discovery_urls.clone());
     }
+    for (target, env_name) in config.credential_overrides() {
+        router = router.with_credential_env(&target, &env_name);
+    }
     router.with_request_preflight(move |request| {
         let input = athena_context::budget::estimate_request_tokens(request) as u64;
         let cost = athena_providers::vault::TokenPricing::model_cost_usd(
@@ -110,20 +84,20 @@ fn build_context_engine(config: &AthenaConfig) -> AthenaContextEngine {
     AthenaContextEngine::new().with_budget_policy(policy)
 }
 
-fn load_startup_config(cwd_hint: Option<&Path>) -> AthenaConfig {
+fn load_startup_config(cwd_hint: Option<&Path>, strict: bool) -> anyhow::Result<AthenaConfig> {
     let raw = cwd_hint
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let normalized = normalize_canonical_path(&raw).unwrap_or(raw);
-    AthenaConfig::load(&normalized).unwrap_or_default()
+    match AthenaConfig::load(&normalized) { Ok(config) => Ok(config), Err(error) if strict => Err(error), Err(_) => Ok(AthenaConfig::default()) }
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let hints = parse_startup_hints(std::env::args_os());
-    let config = load_startup_config(hints.cwd.as_deref());
-
+    // Parse help and errors before creating any bookkeeping directory or store.
+    let args = athena_cli::parse_args_from_env();
+    athena_cli::init_tracing();
     let data_dir = std::env::var_os("ATHENA_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -131,9 +105,11 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("athena-harness")
         });
-    std::fs::create_dir_all(&data_dir)?;
-    let db_path = data_dir.join("state.db");
-    let memory_db_path = data_dir.join("memory.db");
+    let startup = startup::prepare(&args, data_dir)?;
+    let config = load_startup_config(Some(&startup.cwd), startup.isolated)?;
+    std::fs::create_dir_all(&startup.data_dir)?;
+    let db_path = startup.db_path;
+    let memory_db_path = startup.memory_db_path;
 
     let context = Arc::new(build_context_engine(&config));
     let provider = Arc::new(build_router(&config, Arc::clone(&context)));
@@ -141,13 +117,12 @@ async fn main() -> anyhow::Result<()> {
     let protocols = Arc::new(AthenaProtocolHub::new());
     let memory = Arc::new(AthenaMemoryStore::open(memory_db_path)?);
     let eval = Arc::new(AthenaEvalRunner::new());
-    let sandbox_mode = if hints.yolo {
+    let sandbox_mode = if args.yolo && !startup.research {
         SandboxMode::Bypass
     } else {
         config.sandbox
     };
-    let kernel = Arc::new(
-        AthenaKernel::open(
+    let mut kernel = AthenaKernel::open(
             db_path,
             provider,
             context,
@@ -158,33 +133,17 @@ async fn main() -> anyhow::Result<()> {
         .with_memory(memory)
         .with_eval(eval)
         .with_sandbox_mode(sandbox_mode)
-        .with_verification(config.verification),
-    );
+        .with_verification(config.verification)
+        .with_execution_factory(Arc::new(execution::Factory));
+    if let Some(request) = startup.execution_request { kernel = kernel.with_execution_backend(request); }
+    let kernel = Arc::new(kernel);
 
-    athena_cli::run_from_env(kernel, protocols).await
+    athena_cli::run(args, kernel, protocols).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn startup_hints_extract_cwd_and_yolo_before_double_dash() {
-        let args = [
-            "athena",
-            "-C",
-            "D:/Harness",
-            "--yolo",
-            "--",
-            "-C",
-            "ignored",
-        ]
-        .into_iter()
-        .map(OsString::from);
-        let hints = parse_startup_hints(args);
-        assert_eq!(hints.cwd, Some(PathBuf::from("D:/Harness")));
-        assert!(hints.yolo);
-    }
 
     #[tokio::test]
     async fn production_router_refuses_an_unpriced_request_under_a_usd_cap() {
@@ -195,6 +154,7 @@ mod tests {
         }));
         let router = build_router(&AthenaConfig::default(), context).with_fallback_chain(Vec::new());
         let request = ModelInvocationRequest {
+            research_mode: false,
             session_id: "unpriced".into(),
             target: ModelTarget {
                 model_id: "unpriced-fixture".into(),

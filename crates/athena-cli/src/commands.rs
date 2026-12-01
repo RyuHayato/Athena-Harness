@@ -9,6 +9,16 @@ use crate::OutputFormat;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Control a persisted isolated backend without submitting a model prompt.
+    Execution {
+        #[arg(long)] session: String,
+        #[command(subcommand)] command: ExecutionCommand,
+    },
+    /// Inspect or resolve a durable clarification without submitting a new prompt.
+    Questions {
+        #[arg(long)] session: String,
+        #[command(subcommand)] command: QuestionCommand,
+    },
     Mcp { #[command(subcommand)] command: ServeCommand },
     Acp { #[command(subcommand)] command: ServeCommand },
     Sessions { #[command(subcommand)] command: SessionCommand },
@@ -46,6 +56,37 @@ pub enum ServeCommand { Serve }
 pub enum GatewayCommand { Serve { #[arg(long, default_value = "127.0.0.1:7878")] bind: String, #[arg(long, default_value = "ATHENA_GATEWAY_TOKEN")] token_env: String } }
 #[derive(Debug, Subcommand)]
 pub enum SessionCommand { Search { query: String } }
+#[derive(Debug, Subcommand)]
+pub enum QuestionCommand {
+    Show,
+    Answer {
+        question_id: String,
+        #[arg(long, required_unless_present = "text", conflicts_with = "text")]
+        choice: Option<String>,
+        #[arg(long, required_unless_present = "choice", conflicts_with = "choice")]
+        text: Option<String>,
+        /// Persist the answer without starting its continuation.
+        #[arg(long)] no_continue: bool,
+    },
+    Continue { question_id: String },
+    Cancel { question_id: String },
+}
+#[derive(Debug, Subcommand)]
+pub enum ExecutionCommand {
+    Status,
+    Stop,
+    Snapshot { #[arg(long)] label: String },
+    Restore { #[arg(long)] snapshot: String },
+}
+impl Command {
+    pub fn persisted_session_id(&self) -> Option<&str> {
+        match self { Self::Questions { session, .. } | Self::Execution { session, .. } => Some(session), _ => None }
+    }
+    /// The persisted session whose policy must be adopted before startup effects.
+    pub fn question_session_id(&self) -> Option<&str> {
+        match self { Self::Questions { session, .. } => Some(session), _ => None }
+    }
+}
 #[derive(Debug, Subcommand)]
 pub enum ModelsCommand { List, Discover { #[arg(long)] base_url: Option<String> } }
 #[derive(Debug, Subcommand)]
@@ -116,6 +157,14 @@ pub enum PluginCommand {
 }
 pub async fn run(command: Command, kernel: Arc<dyn HarnessKernel>, cwd: &Path, format: OutputFormat) -> anyhow::Result<()> {
     match command {
+        Command::Execution { session, command } => {
+            let session = kernel.resume_session(&session).await?;
+            crate::execution::run_command(session, command, format, &mut tokio::io::stdout()).await?;
+        }
+        Command::Questions { session, command } => {
+            let session = kernel.resume_session(&session).await?;
+            crate::clarification::run_command(session, command, format, &mut tokio::io::stdout(), &mut tokio::io::stderr(), false).await?;
+        }
         Command::Mcp { command: ServeCommand::Serve } => athena_protocols::mcp::server::serve(tokio::io::stdin(), tokio::io::stdout(), kernel).await?,
         Command::Acp { command: ServeCommand::Serve } => athena_protocols::acp::serve(tokio::io::stdin(), tokio::io::stdout(), kernel).await?,
         Command::Sessions { command: SessionCommand::Search { query } } => {

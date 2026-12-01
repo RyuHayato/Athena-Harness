@@ -3,9 +3,15 @@ pub mod cards;
 pub mod picker;
 pub mod state;
 pub mod theme;
+#[cfg(test)]
+mod verification_tests;
+#[cfg(test)]
+mod research_tests;
+#[cfg(test)]
+mod clarification_tests;
 
 use std::{io::{self, IsTerminal}, path::PathBuf, sync::{Arc, Once}, time::Duration};
-use athena_contract::{ApprovalDecision, CustomizationProvider, HarnessEvent, HarnessKernel, HarnessSession, MemoryQuery, TaskPhase};
+use athena_contract::{ApprovalDecision, ClarificationAnswer, ClarificationContinuationStatus, ClarificationDisposition, CustomizationProvider, EventStream as HarnessEventStream, HarnessEvent, HarnessKernel, HarnessSession, MemoryQuery, TaskPhase};
 use athena_protocols::AthenaProtocolHub;
 use crossterm::{event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, supports_keyboard_enhancement}};
 use futures::StreamExt;
@@ -46,24 +52,59 @@ fn restore_terminal() {
 }
 impl Drop for TerminalGuard { fn drop(&mut self) { restore_terminal(); } }
 enum Pump { Event(HarnessEvent), Done, Error(String) }
+fn reduce_pump(state: &mut TuiState, current_generation: u64, generation: u64, message: Pump) -> bool {
+    if generation != current_generation { return false; }
+    match message {
+        Pump::Event(event) => { state.reduce(event); false }
+        Pump::Done => { state.busy = false; state.active_tool = None; state.dirty = true; true }
+        Pump::Error(error) => { state.push(SegmentKind::Notice, format!("{error}\n")); state.busy = false; state.active_tool = None; true }
+    }
+}
 struct ActiveTurn(Option<JoinHandle<()>>);
 impl ActiveTurn { fn cancel(&mut self) { if let Some(task) = self.0.take() { task.abort(); } } }
 impl Drop for ActiveTurn { fn drop(&mut self) { self.cancel(); } }
+fn pump_stream(mut stream: HarnessEventStream, tx: mpsc::Sender<(u64, Pump)>, generation: u64) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(event) = stream.next().await {
+            let message = match event { Ok(event) => Pump::Event(event), Err(error) => { let _ = tx.send((generation, Pump::Error(error.to_string()))).await; return; } };
+            if tx.send((generation, message)).await.is_err() { return; }
+        }
+        let _ = tx.send((generation, Pump::Done)).await;
+    })
+}
+async fn hydrate_question(state: &mut TuiState, session: &Arc<dyn HarnessSession>) -> anyhow::Result<()> {
+    state.hydrate_clarification(None)?;
+    state.hydrate_clarification(session.current_clarification().await?)
+}
+async fn answer_question(state: &mut TuiState, session: &Arc<dyn HarnessSession>, id: &str, answer: ClarificationAnswer) -> anyhow::Result<Option<HarnessEventStream>> {
+    anyhow::ensure!(!state.busy, "wait for the current turn before answering a question");
+    let resolution = session.answer_clarification(id, answer).await?;
+    anyhow::ensure!(resolution.question_id == id && resolution.question.as_ref().is_none_or(|q| q.session_id == session.session_id() && q.question_id == id), "clarification response identity mismatch");
+    let ready = matches!(resolution.disposition, ClarificationDisposition::Accepted | ClarificationDisposition::Duplicate)
+        && resolution.question.as_ref().is_some_and(|q| q.status == athena_contract::ClarificationStatus::Answered && q.continuation_status == ClarificationContinuationStatus::Ready);
+    state.push(SegmentKind::Notice, crate::clarification::resolution_text(&resolution));
+    hydrate_question(state, session).await?;
+    if ready { Ok(Some(session.continue_clarification(id).await?)) } else { Ok(None) }
+}
 
 pub async fn run(session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKernel>, protocols: Arc<AthenaProtocolHub>, cwd: PathBuf, worktree: Option<PathBuf>) -> anyhow::Result<()> {
     run_with_notice(session, kernel, protocols, cwd, worktree, None).await
 }
 
 pub async fn run_with_notice(mut session: Arc<dyn HarnessSession>, kernel: Arc<dyn HarnessKernel>, protocols: Arc<AthenaProtocolHub>, cwd: PathBuf, worktree: Option<PathBuf>, initial_notice: Option<String>) -> anyhow::Result<()> {
+    anyhow::ensure!(session.execution_backend().kind != athena_contract::ExecutionBackendKind::Isolated, "isolated backend unavailable: TUI is unsupported; use headless mode");
     anyhow::ensure!(io::stdin().is_terminal() && io::stdout().is_terminal(), "interactive mode requires a terminal; use -p <PROMPT> for headless mode");
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let cwd = session.workspace().unwrap_or(cwd);
     let mut state = TuiState::new(session.current_target(), cwd.clone(), worktree, session.session_id().into());
     state.theme = crate::config::AthenaConfig::load(&cwd).map(|config| config.theme).unwrap_or_else(|_| theme::DEFAULT_THEME.to_string());
     state.push(SegmentKind::Notice, "Athena · Enter sends · Alt+Enter/Ctrl+J newline · Tab thinking · PgUp/PgDn scroll · /help\n");
+    if session.is_research() { state.push(SegmentKind::Notice, crate::RESEARCH_GUARANTEE); }
     if let Some(notice) = initial_notice {
         state.push(SegmentKind::Notice, format!("{notice}\n"));
     }
+    hydrate_question(&mut state, &session).await?;
     let (tx, mut rx) = mpsc::channel::<(u64, Pump)>(1024);
     let mut input = EventStream::new();
     let mut ticks = tokio::time::interval(FRAME_INTERVAL);
@@ -76,11 +117,7 @@ pub async fn run_with_notice(mut session: Arc<dyn HarnessSession>, kernel: Arc<d
                 if state.dirty || state.active_tool.is_some() { terminal.draw(|frame| render(frame, &state))?; state.frame_rendered(); }
             }
             Some((id, message)) = rx.recv() => {
-                if id == generation { match message {
-                    Pump::Event(event) => state.reduce(event),
-                    Pump::Done => { state.busy = false; state.active_tool = None; state.dirty = true; active.0 = None; },
-                    Pump::Error(error) => { state.push(SegmentKind::Notice, format!("{error}\n")); state.busy = false; state.active_tool = None; active.0 = None; },
-                } }
+                if reduce_pump(&mut state, generation, id, message) { active.0 = None; }
             }
             event = input.next() => {
                 let action = match event {
@@ -106,6 +143,10 @@ pub async fn run_with_notice(mut session: Arc<dyn HarnessSession>, kernel: Arc<d
                             state.push(SegmentKind::Notice, "Turn interrupted.\n");
                         }
                         Action::Submit(prompt) => {
+                            if state.current_clarification().is_some_and(crate::clarification::outstanding) {
+                                state.push(SegmentKind::Notice, "Answer or cancel the outstanding question before submitting a new prompt.\n");
+                                continue;
+                            }
                             generation += 1; state.busy = true;
                             let (session, tx, id) = (session.clone(), tx.clone(), generation);
                             active.0 = Some(tokio::spawn(async move {
@@ -120,8 +161,24 @@ pub async fn run_with_notice(mut session: Arc<dyn HarnessSession>, kernel: Arc<d
                                 let _ = tx.send((id, message)).await;
                             }));
                         }
+                        Action::AnswerQuestion(id, answer) => {
+                            match answer_question(&mut state, &session, &id, answer).await {
+                                Ok(Some(stream)) => { generation += 1; state.busy = true; active.0 = Some(pump_stream(stream, tx.clone(), generation)); }
+                                Ok(None) => {}
+                                Err(error) => state.push(SegmentKind::Notice, format!("{error}\n")),
+                            }
+                        }
+                        Action::ContinueQuestion(id) => {
+                            if state.busy { state.push(SegmentKind::Notice, "A turn is already running.\n"); continue; }
+                            match session.continue_clarification(&id).await {
+                                Ok(stream) => { generation += 1; state.busy = true; active.0 = Some(pump_stream(stream, tx.clone(), generation)); }
+                                Err(error) => state.push(SegmentKind::Notice, format!("{error}\n")),
+                            }
+                        }
                         action => {
+                            let previous = state.session_id.clone();
                             if let Err(error) = dispatch(action, &mut state, &mut session, &kernel, &protocols).await { state.push(SegmentKind::Notice, format!("{error}\n")); }
+                            if state.session_id != previous { active.cancel(); generation += 1; state.busy = false; state.active_tool = None; }
                         }
                     }
                 }
@@ -141,48 +198,88 @@ pub async fn deny_pending_approvals(session: &Arc<dyn HarnessSession>, state: &m
         }).await;
     }
 }
+fn adopt_workspace(state: &mut TuiState, session: &Arc<dyn HarnessSession>) {
+    if let Some(cwd) = session.workspace() { state.cwd = cwd; }
+    state.worktree = None;
+    state.last_turn_id = None;
+    state.checkpoint = None;
+    state.checkpoints.clear();
+    state.workspace_files = None;
+    if session.is_research() { state.push(SegmentKind::Notice, crate::RESEARCH_GUARANTEE); }
+}
+
 async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn HarnessSession>, kernel: &Arc<dyn HarnessKernel>, protocols: &Arc<AthenaProtocolHub>) -> anyhow::Result<()> {
+    anyhow::ensure!(session.execution_backend().kind != athena_contract::ExecutionBackendKind::Isolated, "isolated backend unavailable: TUI operations are unsupported; use headless execution commands");
+    if session.is_research() && matches!(&action,
+        Action::Undo | Action::Worktree(_) | Action::Export(_) | Action::Cron
+        | Action::Memory(_) | Action::Verify | Action::Skills)
+    {
+        anyhow::bail!("research safety: this operation is unavailable; the inspected workspace is read-only");
+    }
     let wave2_help = matches!(&action, Action::Help);
     match action {
         Action::Approve(id, decision) => { session.resolve_approval(&id, decision).await?; state.pending_approvals.retain(|request| request.id != id); }
+        Action::Question => { hydrate_question(state, session).await?; if state.current_clarification().is_none() { state.push(SegmentKind::Notice, "No clarification recorded for this session.\n"); } }
+        Action::CancelQuestion(id) => {
+            anyhow::ensure!(!state.busy, "interrupt the current turn before cancelling a question");
+            let resolution = session.cancel_clarification(&id).await?;
+            anyhow::ensure!(resolution.question_id == id && resolution.question.as_ref().is_none_or(|q| q.session_id == session.session_id() && q.question_id == id), "clarification response identity mismatch");
+            state.push(SegmentKind::Notice, crate::clarification::resolution_text(&resolution));
+            hydrate_question(state, session).await?;
+        }
         Action::Model(model) => {
             anyhow::ensure!(!state.busy, "interrupt the current turn before changing models");
+            anyhow::ensure!(!state.current_clarification().is_some_and(crate::clarification::outstanding), "resolve the outstanding question before changing models");
             let mut target = crate::config::AthenaConfig::load(&state.cwd)?.target(Some(&model))?;
             target.reasoning_effort = state.target.reasoning_effort; target.service_tier = state.target.service_tier;
             session.switch_model(target.clone()).await?; state.target = target;
         }
         Action::Gear(effort, tier) => {
             anyhow::ensure!(!state.busy, "interrupt the current turn before changing gear");
+            anyhow::ensure!(!state.current_clarification().is_some_and(crate::clarification::outstanding), "resolve the outstanding question before changing gear");
             let mut target = state.target.clone(); target.reasoning_effort = Some(crate::config::parse_effort(&effort)?);
             if let Some(tier) = tier { target.service_tier = Some(crate::config::parse_tier(&tier)?); }
             session.switch_model(target.clone()).await?; state.target = target;
         }
-        Action::Undo => { anyhow::ensure!(!state.busy, "interrupt the current turn before undo"); let checkpoint = session.undo_last_turn().await?; state.push(SegmentKind::Notice, format!("Restored checkpoint {checkpoint}\n")); }
+        Action::Undo => { anyhow::ensure!(!state.busy, "interrupt the current turn before undo"); let checkpoint = session.undo_last_turn().await?; state.clear_verification(); hydrate_question(state, session).await?; state.push(SegmentKind::Notice, format!("Restored checkpoint {checkpoint}\n")); }
         Action::Fork(turn) => {
             anyhow::ensure!(!state.busy, "interrupt the current turn before fork");
             let turn = if turn.is_empty() { state.last_turn_id.clone().ok_or_else(|| anyhow::anyhow!("no turn to fork; provide /fork <TURN_ID>"))? } else { turn };
-            let id = session.fork_session(&turn).await?; *session = kernel.resume_session(&id).await?;
+            let id = session.fork_session(&turn).await?;
+            let forked = kernel.resume_session(&id).await?;
+            anyhow::ensure!(!session.is_research() || forked.is_research(), "research safety: fork did not preserve research policy");
+            *session = forked;
+            adopt_workspace(state, session);
             state.session_id = id; state.target = session.current_target(); state.pending_approvals.clear(); state.push(SegmentKind::Notice, "Switched to fork.\n");
+            state.clear_verification();
+            hydrate_question(state, session).await?;
         }
         Action::Resume(id) => {
             anyhow::ensure!(!state.busy, "interrupt the current turn before resuming another session");
             let resumed = kernel.resume_session(&id).await?;
+            anyhow::ensure!(resumed.execution_backend().kind != athena_contract::ExecutionBackendKind::Isolated, "isolated backend unavailable: open this session in headless mode");
+            anyhow::ensure!(!session.is_research() || resumed.is_research(), "research safety: cannot switch from research to an ordinary session; start a separate invocation");
             let turns = kernel.search_sessions("").await.ok()
                 .and_then(|list| list.into_iter().find(|s| s.session_id == resumed.session_id()).map(|s| s.turn_count))
                 .unwrap_or(0);
             *session = resumed;
+            adopt_workspace(state, session);
             state.session_id = session.session_id().into();
+            state.clear_verification();
             state.target = session.current_target();
             state.pending_approvals.clear();
             state.active_tool = None;
             state.push(SegmentKind::Notice, format!("Resumed session {} · model {} · {turns} turns in transcript history.\n", state.session_id, state.target.model_id));
+            hydrate_question(state, session).await?;
         }
         Action::Worktree(name) => {
             anyhow::ensure!(!state.busy, "interrupt the current turn before creating a worktree");
             let path = crate::commands::create_worktree(&state.cwd, &name).await?;
             *session = kernel.create_session(path.clone(), state.target.clone()).await?;
             state.cwd = path.clone(); state.worktree = Some(path); state.session_id = session.session_id().into();
+            state.clear_verification();
             state.pending_approvals.clear(); state.push(SegmentKind::Notice, "Started a session in an isolated worktree.\n");
+            hydrate_question(state, session).await?;
         }
         Action::Approvals => {
             let approvals = state.pending_approvals.iter().map(|a| format!("{}: {}\n", a.id, a.summary)).collect::<String>();
@@ -306,6 +403,7 @@ async fn dispatch(action: Action, state: &mut TuiState, session: &mut Arc<dyn Ha
         _ => {}
     }
     if wave2_help { state.push(SegmentKind::Notice, "/models · /swarm · /export <atropos|openhands|markdown> · /memory <query> · /bench · /cron · /gateway · /compact hint\n"); }
+    if wave2_help { state.push(SegmentKind::Notice, "/question · /answer <QUESTION_ID> --choice <ID> | --text <TEXT> · /continue-question <QUESTION_ID> · /cancel-question <QUESTION_ID>\nAnswers select information; y/p/n remain tool permission decisions.\n"); }
     state.dirty = true; Ok(())
 }
 /// Strip complete ANSI escape sequences before dropping the remaining control
@@ -408,7 +506,7 @@ pub fn render(frame: &mut Frame<'_>, state: &TuiState) {
     let status_lines = vec![
         Line::from(header_line),
         Line::styled(instruments, Style::default().fg(palette.muted)),
-        Line::styled(plate_footer, Style::default().fg(if state.verification_status == "failed" { palette.error } else { palette.accent })),
+        Line::styled(plate_footer, Style::default().fg(if state.verification_status.contains("failed") || state.verification_status.contains("blocked") { palette.error } else { palette.accent })),
     ];
     frame.render_widget(Paragraph::new(status_lines).wrap(Wrap { trim: false }), areas[0]);
     let width = areas[1].width.saturating_sub(2).max(1) as usize;

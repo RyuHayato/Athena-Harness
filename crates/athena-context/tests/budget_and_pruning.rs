@@ -345,22 +345,22 @@ fn adaptive_cache_ttl_selects_1h_while_active_and_5m_after_idle() {
     });
     let target = anthropic_target(1_050_000, 128_000);
     let first = assemble(&engine, "ttl", &target, vec![turn("a", "one")]);
-    match &first.static_system_blocks[1] {
+    match &first.static_system_blocks[0] {
         ContentBlock::Text { cache_control, .. } => {
             assert_eq!(cache_control, &Some(CacheControl::Ephemeral1h));
         }
-        other => panic!("expected digest block, found {other:?}"),
+        other => panic!("expected static instruction block, found {other:?}"),
     }
     let second = assemble(&engine, "ttl", &target, vec![turn("a", "one")]);
-    match &second.static_system_blocks[1] {
+    match &second.static_system_blocks[0] {
         ContentBlock::Text { cache_control, .. } => {
             assert_eq!(cache_control, &Some(CacheControl::Ephemeral5m));
         }
-        other => panic!("expected digest block, found {other:?}"),
+        other => panic!("expected static instruction block, found {other:?}"),
     }
     // Repo map breakpoints stay on the recent-churn TTL in both assemblies.
     for request in [&first, &second] {
-        match &request.static_system_blocks[2] {
+        match &request.static_system_blocks[1] {
             ContentBlock::Text {
                 text,
                 cache_control,
@@ -375,11 +375,11 @@ fn adaptive_cache_ttl_selects_1h_while_active_and_5m_after_idle() {
     let default_engine = AthenaContextEngine::new();
     for _ in 0..2 {
         let request = assemble(&default_engine, "steady", &target, vec![turn("a", "one")]);
-        match &request.static_system_blocks[1] {
+        match &request.static_system_blocks[0] {
             ContentBlock::Text { cache_control, .. } => {
                 assert_eq!(cache_control, &Some(CacheControl::Ephemeral1h));
             }
-            other => panic!("expected digest block, found {other:?}"),
+            other => panic!("expected static instruction block, found {other:?}"),
         }
     }
     // Non-Anthropic wires never receive cache markers.

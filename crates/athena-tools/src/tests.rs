@@ -21,6 +21,40 @@ fn ctx(cwd: &Path) -> ToolExecutionContext {
         approval_gate: Arc::new(Allow),
     }
 }
+
+#[tokio::test]
+async fn research_audited_production_reader_objects_are_confined_and_do_not_write() {
+    let dir=tempfile::tempdir().unwrap();let root=dir.path().join("workspace");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"),"pub fn research_symbol() {}\n").unwrap();
+    std::fs::write(dir.path().join("outside"),"forbidden sentinel").unwrap();
+    let before=std::fs::read(root.join("src/lib.rs")).unwrap();
+    let tools=AthenaToolset::new().research_tools();
+    let names:std::collections::BTreeSet<_>=tools.iter().map(|tool|tool.schema().name).collect();
+    assert_eq!(names, ["read_file","read_many_files","list_dir","grep_search","glob_search","outline_file","find_references"].into_iter().map(String::from).collect());
+    let context=ctx(&root);
+    for tool in tools {
+        let name=tool.schema().name;
+        let args=match name.as_str() {
+            "read_file"|"outline_file"=>json!({"path":"src/lib.rs"}),
+            "read_many_files"=>json!({"paths":["src/lib.rs"]}),
+            "list_dir"=>json!({"path":"."}),
+            "grep_search"=>json!({"pattern":"research_symbol"}),
+            "glob_search"=>json!({"pattern":"**/*.rs"}),
+            "find_references"=>json!({"identifier":"research_symbol"}),
+            _=>unreachable!(),
+        };
+        let output=tool.execute(args.clone(),&context).await.unwrap();
+        assert!(!output.is_error,"{name}");assert!(!output.output.contains("forbidden sentinel"));
+        let mut escape=args;
+        if name=="read_many_files" { escape["paths"]=json!(["../outside"]); }
+        else { escape["path"]=json!("../outside"); }
+        assert!(tool.execute(escape,&context).await.is_err(),"{name} accepted an out-of-scope path");
+    }
+    assert_eq!(std::fs::read(root.join("src/lib.rs")).unwrap(),before);
+    assert_eq!(std::fs::read_to_string(dir.path().join("outside")).unwrap(),"forbidden sentinel");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(),1);
+}
 #[test]
 fn hashline_rejects_stale_anchor_with_neighborhood_and_preserves_crlf() {
     let d = tempfile::tempdir().unwrap();

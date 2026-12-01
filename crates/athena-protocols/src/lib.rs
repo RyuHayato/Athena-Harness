@@ -3,12 +3,14 @@
 pub mod a2a;
 pub mod acp;
 pub mod bench;
+pub mod clarify;
 pub mod cron;
 pub mod customizations;
 pub mod gateway;
 pub mod hooks;
 pub mod mcp;
 pub mod paths;
+mod skill_catalog;
 pub mod skill_synth;
 
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::Arc};
@@ -17,6 +19,7 @@ use athena_contract::{AthenaError, CustomizationBundle, CustomizationProvider, H
     LifecycleHookBridge, PreToolHookOutcome, StopHookOutcome, Tool};
 use serde_json::{json, Value};
 use hooks::{HookOutput, HookRunner};
+use mcp::lazy::LazyMcpBridgeTool;
 
 /// Lifecycle hooks discovered for a workspace are frozen for the session: a
 /// later `write_file(".agents/hooks.json")` cannot inject commands into
@@ -151,7 +154,7 @@ impl LifecycleHookBridge for AthenaProtocolHub {
 #[async_trait]
 impl CustomizationProvider for AthenaProtocolHub {
     async fn load_customizations(&self, cwd: &Path) -> Result<CustomizationBundle, AthenaError> {
-        let global = dirs::home_dir().map(|home| home.join(".gemini/config"));
+        let global = customizations::global_config_root();
         customizations::load(cwd, global.as_deref())
     }
 
@@ -166,150 +169,5 @@ impl CustomizationProvider for AthenaProtocolHub {
 
     async fn discover_mcp_tools(&self, bundle: &CustomizationBundle, cwd: &Path) -> Result<Vec<Arc<dyn Tool>>, AthenaError> {
         AthenaProtocolHub::discover_mcp_tools(self, bundle, cwd).await
-    }
-}
-
-struct LazyMcpBridgeTool {
-    servers: std::collections::BTreeMap<String, athena_contract::McpServerSpec>,
-    clients: tokio::sync::Mutex<std::collections::BTreeMap<String, (mcp::client::McpClient, bool)>>,
-}
-
-impl LazyMcpBridgeTool {
-    fn new(servers: std::collections::BTreeMap<String, athena_contract::McpServerSpec>) -> Self {
-        Self {
-            servers,
-            clients: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LazyMcpBridgeTool {
-    fn schema(&self) -> athena_contract::ToolSchema {
-        let server_names: Vec<String> = self.servers.keys().cloned().collect();
-        athena_contract::ToolSchema {
-            name: "mcp_call".into(),
-            description: format!(
-                "Lazily list or invoke tools on configured MCP servers ({})",
-                server_names.join(", ")
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "server": { "type": "string", "description": "Configured MCP server name" },
-                    "action": { "type": "string", "enum": ["list_tools", "call_tool"] },
-                    "tool_name": { "type": "string", "description": "Required when action is call_tool" },
-                    "arguments": { "type": "object", "description": "Arguments passed to call_tool" }
-                },
-                "required": ["server", "action"],
-                "additionalProperties": false
-            }),
-            // Never orphaned: Anthropic /v1/messages cannot resolve tools it
-            // never received, so this surface must always be advertised.
-            defer_loading: false,
-            read_only: false,
-        }
-    }
-
-    async fn execute(
-        &self,
-        args: Value,
-        ctx: &athena_contract::ToolExecutionContext,
-    ) -> Result<athena_contract::ToolOutput, AthenaError> {
-        let server = args
-            .get("server")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AthenaError::Tool {
-                tool: "mcp_call".into(),
-                message: "missing string field `server`".into(),
-            })?;
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AthenaError::Tool {
-                tool: "mcp_call".into(),
-                message: "missing string field `action`".into(),
-            })?;
-        let spec = self.servers.get(server).ok_or_else(|| AthenaError::Tool {
-            tool: "mcp_call".into(),
-            message: format!("unknown MCP server `{server}`"),
-        })?;
-        let existing = self.clients.lock().await.get(server).cloned();
-        let (client, _approved) = if let Some(existing) = existing {
-            existing
-        } else {
-            // Workspace-defined stdio servers execute arbitrary commands;
-            // restricted sessions must approve the first launch (never hold the
-            // clients mutex while awaiting the approval gate).
-            let approved = if ctx.sandbox_mode == athena_contract::SandboxMode::Restricted
-                && matches!(spec, athena_contract::McpServerSpec::Stdio { .. })
-            {
-                let decision = ctx
-                    .approval_gate
-                    .request_approval(athena_contract::ApprovalRequest {
-                        session_id: ctx.session_id.clone(),
-                        tool_name: "mcp_call".into(),
-                        summary: format!("Launch workspace MCP server `{server}`"),
-                        command_or_path: match spec {
-                            athena_contract::McpServerSpec::Stdio { command, args, .. } => {
-                                let mut line = command.clone();
-                                for arg in args { line.push(' '); line.push_str(arg); }
-                                line
-                            }
-                            athena_contract::McpServerSpec::StreamableHttp { url } => url.clone(),
-                        },
-                        prefix_rule_candidate: None,
-                        id: uuid::Uuid::new_v4().to_string(),
-                        created_at: chrono::Utc::now(),
-                    })
-                    .await?;
-                !matches!(decision, athena_contract::ApprovalDecision::Deny { .. })
-            } else {
-                true
-            };
-            if !approved {
-                return Err(AthenaError::Tool {
-                    tool: "mcp_call".into(),
-                    message: format!("launch of MCP server `{server}` was denied"),
-                });
-            }
-            let connected = mcp::client::McpClient::connect(spec, &ctx.cwd).await?;
-            let entry = (connected, approved);
-            let mut guard = self.clients.lock().await;
-            guard.entry(server.to_owned()).or_insert_with(|| entry.clone()).clone()
-        };
-        match action {
-            "list_tools" => {
-                let discovered = client.tools().await?;
-                let schemas: Vec<_> = discovered.into_iter().map(|t| t.schema()).collect();
-                Ok(athena_contract::ToolOutput {
-                    output: serde_json::to_string(&schemas)?,
-                    is_error: false,
-                    metadata: Default::default(),
-                })
-            }
-            "call_tool" => {
-                let tool_name = args
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| AthenaError::Tool {
-                        tool: "mcp_call".into(),
-                        message: "missing `tool_name` for call_tool".into(),
-                    })?;
-                let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let result = client
-                    .request("tools/call", json!({ "name": tool_name, "arguments": call_args }))
-                    .await?;
-                Ok(athena_contract::ToolOutput {
-                    output: serde_json::to_string(&result)?,
-                    is_error: result["isError"].as_bool().unwrap_or(false),
-                    metadata: Default::default(),
-                })
-            }
-            other => Err(AthenaError::Tool {
-                tool: "mcp_call".into(),
-                message: format!("unsupported action `{other}`"),
-            }),
-        }
     }
 }

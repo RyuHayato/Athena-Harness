@@ -2,6 +2,8 @@
 //! hygiene, and the multi-signal curator. Every database and workspace here is
 //! temporary; nothing touches the harness checkout itself.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -718,7 +720,7 @@ async fn digest_deprioritizes_and_annotates_stale_entries() {
     assert!(digest.contains("[stale ref: src/vanished.rs]"));
     // Near the byte cap the verified entry wins the budget over the stale one:
     // the budget ends exactly where the stale block would begin.
-    let tight = digest.find("- old-design:").unwrap() + "</athena_memory>".len();
+    let tight = digest.find("- old-design [origin: not recorded (legacy)]:").unwrap() + "</athena_memory>".len();
     let capped = store.render_prompt_digest(dir.path(), tight).await.unwrap();
     assert!(capped.contains("keep/real.rs"));
     assert!(!capped.contains("src/vanished.rs"));
@@ -874,6 +876,14 @@ async fn curation_builds_postmortems_with_fixes_and_relates_edges() {
         // Diagnostic chain: error, then an edit, then the verified command
         // whose clean completion closes the recovery.
         turn(
+            TurnRole::Assistant,
+            vec![tool_use(
+                "call-1",
+                "shell",
+                json!({"command": "cargo check crates/foo/src/main.rs"}),
+            )],
+        ),
+        turn(
             TurnRole::Tool,
             vec![tool_result(
                 "call-1",
@@ -884,7 +894,20 @@ async fn curation_builds_postmortems_with_fixes_and_relates_edges() {
         ),
         turn(
             TurnRole::Assistant,
-            vec![tool_use("call-2", "apply_patch", json!({"path": "crates/foo/src/main.rs"}))],
+            vec![tool_use(
+                "call-2",
+                "apply_patch",
+                json!({"path": "crates/foo/src/main.rs"}),
+            )],
+        ),
+        turn(
+            TurnRole::Tool,
+            vec![tool_result(
+                "call-2",
+                "apply_patch",
+                "updated crates/foo/src/main.rs",
+                false,
+            )],
         ),
         turn(
             TurnRole::Assistant,
@@ -896,13 +919,31 @@ async fn curation_builds_postmortems_with_fixes_and_relates_edges() {
         ),
         turn(
             TurnRole::Tool,
-            vec![tool_result("call-4", "shell", "0 errors, clean build", false)],
+            vec![tool_result(
+                "call-3",
+                "shell",
+                "0 errors, clean build",
+                false,
+            )],
         ),
         // A separate, non-diagnostic recovery chain in the same session: this
         // becomes the CommandRecipe the postmortem points its `fixes` edge at.
         turn(
+            TurnRole::Assistant,
+            vec![tool_use(
+                "call-5",
+                "shell",
+                json!({"command": "cargo check crates/foo/src/main.rs"}),
+            )],
+        ),
+        turn(
             TurnRole::Tool,
-            vec![tool_result("call-5", "shell", "could not find manifest", true)],
+            vec![tool_result(
+                "call-5",
+                "shell",
+                "could not find manifest",
+                true,
+            )],
         ),
         turn(
             TurnRole::Assistant,
@@ -914,11 +955,21 @@ async fn curation_builds_postmortems_with_fixes_and_relates_edges() {
         ),
         turn(
             TurnRole::Tool,
-            vec![tool_result("call-7", "shell", "finished in 2.1s, 0 errors", false)],
+            vec![tool_result(
+                "call-6",
+                "shell",
+                "finished in 2.1s, 0 errors",
+                false,
+            )],
         ),
     ];
     let ids = store
-        .curate_from_turns(Some(dir.path()), "session-fix", &turns)
+        .curate_from_execution_evidence(
+            Some(dir.path()),
+            "session-fix",
+            &turns,
+            &common::completed_executions("session-fix", &turns),
+        )
         .await
         .unwrap();
     // One architecture rule, one postmortem, one recovery recipe.
@@ -930,20 +981,65 @@ async fn curation_builds_postmortems_with_fixes_and_relates_edges() {
         .unwrap();
     assert_eq!(postmortem.key, "postmortem/crates/foo/src/main.rs");
     assert!(postmortem.content.contains("apply_patch"));
-    assert!(postmortem.content.contains("cargo check crates/foo/src/main.rs"));
+    assert!(postmortem
+        .content
+        .contains("cargo check crates/foo/src/main.rs"));
     let related = store.related(&postmortem.id, 1, 10).await.unwrap();
     let relations: Vec<&str> = related
         .iter()
         .flat_map(|r| r.relations.iter().map(String::as_str))
         .collect();
-    assert!(relations.contains(&"fixes"), "postmortem must fix the recipe: {related:?}");
-    assert!(relations.contains(&"relates_to"), "postmortem must relate to the rule: {related:?}");
+    assert!(
+        relations.contains(&"fixes"),
+        "postmortem must fix the recipe: {related:?}"
+    );
+    assert!(
+        relations.contains(&"relates_to"),
+        "postmortem must relate to the rule: {related:?}"
+    );
+    let connection = rusqlite::Connection::open(dir.path().join("postmortem.sqlite")).unwrap();
+    // Give every existing link a known creation time so rewriting it on a
+    // repeated observation is observable even on a coarse system clock.
+    connection
+        .execute(
+            "UPDATE memory_edges SET created_at='2020-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+    let edge_rows = || {
+        connection
+            .prepare(
+                "SELECT source_id,target_id,relation,weight,created_at FROM memory_edges
+                 ORDER BY source_id,target_id,relation",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let edges = edge_rows();
     // Idempotent re-curation keeps the same ids and a single edge set.
     let again = store
-        .curate_from_turns(Some(dir.path()), "session-fix", &turns)
+        .curate_from_execution_evidence(
+            Some(dir.path()),
+            "session-fix",
+            &turns,
+            &common::completed_executions("session-fix", &turns),
+        )
         .await
         .unwrap();
     assert_eq!(ids, again);
+    assert_eq!(active, store.active_entries(dir.path()).await.unwrap());
+    assert_eq!(edges, edge_rows());
     let related_again = store.related(&postmortem.id, 1, 10).await.unwrap();
     assert_eq!(related.len(), related_again.len());
 }

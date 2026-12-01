@@ -117,7 +117,27 @@ pub fn resolve_model_target(model: Option<&str>) -> ModelTarget {
     target
 }
 
-/// Collect workspace-relative file paths for the TUI `@file` mention picker.
+/// Resolves a protocol request's optional model name for a session rooted at
+/// `cwd`. Protocol servers cannot depend on `athena-cli`, so the composition
+/// root injects one that reads workspace and user `athena.toml` profiles; the
+/// [`BuiltinTargetResolver`] default only knows the built-in aliases.
+pub trait TargetResolver: Send + Sync {
+    fn resolve(&self, model: Option<&str>, cwd: &Path) -> Result<ModelTarget, athena_contract::AthenaError>;
+}
+
+/// [`resolve_model_target`] with no configuration files.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuiltinTargetResolver;
+impl TargetResolver for BuiltinTargetResolver {
+    fn resolve(&self, model: Option<&str>, _cwd: &Path) -> Result<ModelTarget, athena_contract::AthenaError> {
+        Ok(resolve_model_target(model))
+    }
+}
+
+/// The resolver protocol servers use unless one is injected.
+pub fn builtin_target_resolver() -> std::sync::Arc<dyn TargetResolver> {
+    std::sync::Arc::new(BuiltinTargetResolver)
+}
 ///
 /// Walks `root` with `ignore::WalkBuilder` (honors .gitignore, skips hidden
 /// entries and prunes the vendored `.git` / `.harness` / `target` trees) and

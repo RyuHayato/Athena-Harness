@@ -25,6 +25,69 @@ use athena_tools::AthenaToolset;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[path = "support/serial19.rs"]
+mod serial19;
+#[path = "support/research20.rs"]
+mod research20;
+#[path = "support/clarification21.rs"]
+mod clarification21;
+#[path = "support/isolated22.rs"]
+mod isolated22;
+#[path = "support/timeout_diagnostics.rs"]
+mod timeout_diagnostics;
+#[path = "support/credentials23.rs"]
+mod credentials23;
+
+#[tokio::test]
+async fn profile_api_key_env_pool_reaches_provider_without_default_key_leak() {
+    credentials23::profile_api_key_env_reaches_the_wire().await;
+}
+
+#[tokio::test]
+async fn isolated_app_unavailable_fresh_and_cold_never_falls_back_to_host() {
+    isolated22::unavailable_startup().await;
+}
+
+#[tokio::test]
+async fn clarification_cold_app_answer_continue_cancel_and_headless_outputs() {
+    clarification21::cold_app().await;
+}
+
+#[tokio::test]
+async fn research_app_entry_preserves_workspace_fresh_resumed_delegated_and_forked() {
+    research20::app_entry().await;
+}
+
+#[tokio::test]
+async fn research_app_preopen_guards_leave_rejected_workspace_unchanged() {
+    research20::preopen_guards().await;
+}
+
+#[tokio::test]
+async fn ordered_recovery_reports_observed_failure() {
+    serial19::ordered_recovery().await;
+}
+
+#[tokio::test]
+async fn interrupted_edit_reopens_with_uncertainty_without_repeating_effect() {
+    serial19::interrupted_edit().await;
+}
+
+#[test]
+fn interrupted_edit_process_helper() {
+    serial19::interrupted_edit_process_helper();
+}
+
+#[tokio::test]
+async fn native_read_only_child_contains_bypass_parent_after_reopen() {
+    serial19::bypass_child().await;
+}
+
+#[tokio::test]
+async fn composed_paired_tool_exposure_is_matched_offline() {
+    serial19::composed_paired().await;
+}
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -60,8 +123,20 @@ async fn next_event(stream: &mut EventStream) -> Option<Result<HarnessEvent, Ath
 
 type MockResponder = Box<dyn Fn(&str) -> (u16, &'static str, String) + Send + Sync>;
 
+fn compound_echo(first: &str, second: &str) -> String {
+    if cfg!(windows) { format!("echo {first}; echo {second}") }
+    else { format!("echo {first} && echo {second}") }
+}
+
 async fn spawn_mock_http_server(
     responders: Vec<MockResponder>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    spawn_mock_http_server_traced(responders, None).await
+}
+
+async fn spawn_mock_http_server_traced(
+    responders: Vec<MockResponder>,
+    trace: Option<timeout_diagnostics::Trace>,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -74,9 +149,17 @@ async fn spawn_mock_http_server(
         while let Ok((mut socket, _)) = listener.accept().await {
             let queue = queue.clone();
             let recorded = recorded_clone.clone();
+            let trace = trace.clone();
             tokio::spawn(async move {
                 let body = read_http_request_body(&mut socket).await;
-                recorded.lock().unwrap().push(body.clone());
+                let request_number = {
+                    let mut requests = recorded.lock().unwrap();
+                    requests.push(body.clone());
+                    requests.len()
+                };
+                if let Some(trace) = &trace {
+                    trace.mark(format!("provider.request number={request_number} bytes={}", body.len()));
+                }
                 let responder = queue.lock().unwrap().pop_front();
                 let (status, content_type, response_body) = match responder {
                     Some(handler) => handler(&body),
@@ -98,6 +181,9 @@ async fn spawn_mock_http_server(
                 let _ = socket.write_all(header.as_bytes()).await;
                 let _ = socket.write_all(response_body.as_bytes()).await;
                 let _ = socket.shutdown().await;
+                if let Some(trace) = &trace {
+                    trace.mark(format!("provider.response_sent number={request_number} status={status}"));
+                }
             });
         }
     });
@@ -146,25 +232,48 @@ fn build_full_stack(
     sandbox: SandboxMode,
     verification: bool,
 ) -> (Arc<AthenaKernel>, Arc<AthenaMemoryStore>) {
+    build_full_stack_traced(data_dir, budget, sandbox, verification, None)
+}
+
+fn build_full_stack_traced(
+    data_dir: &Path,
+    budget: BudgetPolicy,
+    sandbox: SandboxMode,
+    verification: bool,
+    trace: Option<timeout_diagnostics::Trace>,
+) -> (Arc<AthenaKernel>, Arc<AthenaMemoryStore>) {
     let vault = AuthVault::new();
     vault.register("openai", "sk-test-openai-key");
     vault.register("anthropic", "sk-ant-test-key");
     vault.register("zhipu", "sk-zhipu-test-key");
     let provider = Arc::new(MultiProtocolRouter::with_vault(Arc::new(vault)));
     let context = Arc::new(AthenaContextEngine::new().with_budget_policy(budget));
-    let toolset = Arc::new(AthenaToolset::new());
+    let toolset: Arc<dyn athena_contract::ToolsetProvider> = Arc::new(AthenaToolset::new());
+    let toolset = match &trace {
+        Some(trace) => timeout_diagnostics::toolset(toolset, trace.clone()),
+        None => toolset,
+    };
     let protocols = Arc::new(AthenaProtocolHub::new());
+    let hooks: Arc<dyn athena_contract::LifecycleHookBridge> = protocols.clone();
+    let hooks = match &trace {
+        Some(trace) => timeout_diagnostics::hooks(hooks, trace.clone()),
+        None => hooks,
+    };
     let memory = Arc::new(
         AthenaMemoryStore::open(data_dir.join("memory.db")).expect("open memory store"),
     );
-    let eval = Arc::new(AthenaEvalRunner::new());
+    let eval: Arc<dyn athena_contract::EvalEngine> = Arc::new(AthenaEvalRunner::new());
+    let eval = match &trace {
+        Some(trace) => timeout_diagnostics::evaluator(eval, trace.clone()),
+        None => eval,
+    };
     let kernel = Arc::new(
         AthenaKernel::open(
             data_dir.join("state.db"),
             provider,
             context,
             toolset,
-            protocols.clone(),
+            hooks,
             protocols,
         )
         .expect("open kernel")
@@ -197,15 +306,20 @@ data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{resp_id}\",\"st
 
 #[tokio::test]
 async fn full_stack_openai_eval_handles_write_and_compound_shell_without_deadlock() {
+    let trace = timeout_diagnostics::Trace::new("compound_eval");
+    let shell_command = compound_echo("step1", "step2");
+    let emitted_command = shell_command.clone();
+    let receipt_trace = trace.clone();
     let data_dir = TempDirGuard::new("eval-data");
-    let (kernel, _) = build_full_stack(
+    let (kernel, _) = build_full_stack_traced(
         data_dir.path(),
         BudgetPolicy::default(),
         SandboxMode::Restricted,
         false,
+        Some(trace.clone()),
     );
 
-    let (base_url, recorded) = spawn_mock_http_server(vec![
+    let (base_url, recorded) = spawn_mock_http_server_traced(vec![
         Box::new(|_body| {
             (
                 200,
@@ -219,26 +333,23 @@ async fn full_stack_openai_eval_handles_write_and_compound_shell_without_deadloc
                 ),
             )
         }),
-        Box::new(|_body| {
-            let cmd = r#"{"command":"echo step1 && echo step2"}"#;
+        Box::new(move |_body| {
+            let cmd = serde_json::json!({"command": emitted_command}).to_string();
             (
                 200,
                 "text/event-stream",
-                openai_sse_tool_call("call_s1", "shell", cmd, 120, 20),
+                openai_sse_tool_call("call_s1", "shell", &cmd, 120, 20),
             )
         }),
-        Box::new(|body| {
-            assert!(
-                body.contains("step2"),
-                "compound shell output must reach next model turn: {body}"
-            );
+        Box::new(move |body| {
+            receipt_trace.assert_shell_success(body, "call_s1", &shell_command, &["step1", "step2"]);
             (
                 200,
                 "text/event-stream",
                 openai_sse_text("resp_done", "EVAL_COMPLETE", 140, 15),
             )
         }),
-    ])
+    ], Some(trace.clone()))
     .await;
 
     let mut target = ModelTarget::gpt_6_1_sol_default();
@@ -267,12 +378,20 @@ async fn full_stack_openai_eval_handles_write_and_compound_shell_without_deadloc
         timeout_secs: 30,
     };
 
-    let report = tokio::time::timeout(
+    // The original 20s functional budget includes provider, approval, tools,
+    // graders and finalization. Only the real baseline and two real Git
+    // checkpoints have separate 30s readiness bounds.
+    trace.mark("test.functional20s.begin readiness30s.each expected=baseline1/checkpoints2");
+    let report = trace.within_readiness(
         Duration::from_secs(20),
+        timeout_diagnostics::ReadinessCounts { baseline: 1, checkpoints: 2 },
         kernel.run_eval_suite(vec![task], 1, 1),
     )
     .await
-    .expect("real full-stack eval must not deadlock on compound shell approval")
+    .unwrap_or_else(|error| panic!(
+        "real full-stack eval must not deadlock on compound shell approval: {error:?}; requests={}; trace={:#?}",
+        recorded.lock().unwrap().len(), trace.summary()
+    ))
     .expect("eval suite result");
 
     assert_eq!(report.cases.len(), 1);
@@ -283,6 +402,7 @@ async fn full_stack_openai_eval_handles_write_and_compound_shell_without_deadloc
     );
     assert_eq!(report.mean_pass_at_1, 1.0);
     assert_eq!(recorded.lock().unwrap().len(), 3);
+    trace.mark("test.complete requests=3");
 }
 
 #[tokio::test]
@@ -508,35 +628,40 @@ async fn full_stack_budget_guardrail_and_memory_flywheel() {
 
 #[tokio::test]
 async fn full_stack_headless_cli_auto_denies_and_yolo_approves() {
+    let trace = timeout_diagnostics::Trace::new("headless_cli");
+    let denied_command = compound_echo("a", "b");
+    let emitted_denied_command = denied_command.clone();
+    let denied_trace = trace.clone();
+    let yolo_command = compound_echo("yolo_a", "yolo_b");
+    let emitted_yolo_command = yolo_command.clone();
+    let yolo_trace = trace.clone();
     let data_dir = TempDirGuard::new("cli-data");
     let workspace = TempDirGuard::new("cli-ws");
-    let (kernel, _) = build_full_stack(
+    let (kernel, _) = build_full_stack_traced(
         data_dir.path(),
         BudgetPolicy::default(),
         SandboxMode::Restricted,
         false,
+        Some(trace.clone()),
     );
 
-    let (base_url, recorded) = spawn_mock_http_server(vec![
+    let (base_url, recorded) = spawn_mock_http_server_traced(vec![
         // Session 1 (auto_approve = false): tool call gets auto-denied immediately
-        Box::new(|_| {
+        Box::new(move |_| {
             (
                 200,
                 "text/event-stream",
                 openai_sse_tool_call(
                     "call_deny",
                     "shell",
-                    r#"{"command":"echo a && echo b"}"#,
+                    &serde_json::json!({"command": emitted_denied_command}).to_string(),
                     50,
                     10,
                 ),
             )
         }),
-        Box::new(|body| {
-            assert!(
-                body.contains("headless non-interactive mode") || body.contains("denied"),
-                "model should receive denial feedback: {body}"
-            );
+        Box::new(move |body| {
+            denied_trace.assert_shell_denied(body, "call_deny", &denied_command);
             (
                 200,
                 "text/event-stream",
@@ -544,31 +669,28 @@ async fn full_stack_headless_cli_auto_denies_and_yolo_approves() {
             )
         }),
         // Session 2 (auto_approve = true / --yolo): tool call executes
-        Box::new(|_| {
+        Box::new(move |_| {
             (
                 200,
                 "text/event-stream",
                 openai_sse_tool_call(
                     "call_yolo",
                     "shell",
-                    r#"{"command":"echo yolo_a && echo yolo_b"}"#,
+                    &serde_json::json!({"command": emitted_yolo_command}).to_string(),
                     50,
                     10,
                 ),
             )
         }),
-        Box::new(|body| {
-            assert!(
-                body.contains("yolo_b"),
-                "yolo session must execute compound shell command: {body}"
-            );
+        Box::new(move |body| {
+            yolo_trace.assert_shell_success(body, "call_yolo", &yolo_command, &["yolo_a", "yolo_b"]);
             (
                 200,
                 "text/event-stream",
                 openai_sse_text("resp_yolo", "YOLO_OK", 60, 10),
             )
         }),
-    ])
+    ], Some(trace.clone()))
     .await;
 
     let mut target = ModelTarget::gpt_6_1_sol_default();
@@ -578,30 +700,44 @@ async fn full_stack_headless_cli_auto_denies_and_yolo_approves() {
         .create_session(workspace.path().to_path_buf(), target.clone())
         .await
         .unwrap();
+    let s1 = timeout_diagnostics::session(s1, trace.clone());
     let mut out1 = Vec::new();
-    tokio::time::timeout(
+    trace.mark("headless.auto_deny.functional10s.begin readiness30s expected=checkpoint1");
+    trace.within_readiness(
         Duration::from_secs(10),
+        timeout_diagnostics::ReadinessCounts { baseline: 0, checkpoints: 1 },
         run_headless_with_policy(s1, "run shell".into(), OutputFormat::Text, &mut out1, false),
     )
     .await
-    .expect("headless auto-deny must not deadlock")
+    .unwrap_or_else(|error| panic!(
+        "headless auto-deny must not deadlock: {error:?}; requests={}; output_bytes={}; trace={:#?}",
+        recorded.lock().unwrap().len(), out1.len(), trace.summary()
+    ))
     .unwrap();
     assert_eq!(String::from_utf8(out1).unwrap(), "DENIED_OK");
+    trace.mark("headless.auto_deny10s.complete");
 
     let s2 = kernel
         .create_session(workspace.path().to_path_buf(), target)
         .await
         .unwrap();
+    let s2 = timeout_diagnostics::session(s2, trace.clone());
     let mut out2 = Vec::new();
-    tokio::time::timeout(
+    trace.mark("headless.yolo.functional10s.begin readiness30s expected=checkpoint1");
+    trace.within_readiness(
         Duration::from_secs(10),
+        timeout_diagnostics::ReadinessCounts { baseline: 0, checkpoints: 1 },
         run_headless_with_policy(s2, "run shell".into(), OutputFormat::Text, &mut out2, true),
     )
     .await
-    .expect("headless --yolo must execute cleanly")
+    .unwrap_or_else(|error| panic!(
+        "headless --yolo must execute cleanly: {error:?}; requests={}; output_bytes={}; trace={:#?}",
+        recorded.lock().unwrap().len(), out2.len(), trace.summary()
+    ))
     .unwrap();
     assert_eq!(String::from_utf8(out2).unwrap(), "YOLO_OK");
     assert_eq!(recorded.lock().unwrap().len(), 4);
+    trace.mark("test.complete requests=4");
 }
 
 #[tokio::test]
@@ -615,7 +751,7 @@ async fn full_stack_session_cancel_releases_submit_lock_while_approval_pending()
         false,
     );
 
-    let (base_url, _) = spawn_mock_http_server(vec![
+    let (base_url, recorded_requests) = spawn_mock_http_server(vec![
         Box::new(|_| {
             (
                 200,
@@ -644,17 +780,50 @@ async fn full_stack_session_cancel_releases_submit_lock_while_approval_pending()
 
     let config = SessionConfig::new(workspace.path().to_path_buf(), target);
     let session = kernel.create_session_with_config(config).await.unwrap();
+    let started = std::time::Instant::now();
+    let mut event_trace = Vec::new();
+    let event_label = |event: &Result<HarnessEvent, AthenaError>| match event {
+        Ok(event) => {
+            let value = serde_json::to_value(event).unwrap();
+            format!("{}:{}", value["type"].as_str().unwrap_or("unknown"),
+                value.pointer("/turn/role").or_else(|| value.pointer("/delta/type"))
+                    .and_then(serde_json::Value::as_str).unwrap_or(""))
+        }
+        Err(error) => format!("error:{error}"),
+    };
     let mut stream = session
         .submit_prompt("trigger approval".into(), TaskPhase::Implement)
         .await
         .unwrap();
 
+    // The real toolset checkpoints before entering shell execution. Its six
+    // to seven Git subprocesses are readiness work, not approval latency.
+    // Bound that phase independently while preserving the cancellation checks.
+    let checkpoint_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut saw_checkpoint = false;
+    while let Some(ev) = tokio::time::timeout_at(checkpoint_deadline, next_event(&mut stream))
+        .await
+        .unwrap_or_else(|error| panic!("checkpoint readiness: {error}; elapsed={:?}; requests={}; events={event_trace:?}",
+            started.elapsed(), recorded_requests.lock().unwrap().len()))
+    {
+        event_trace.push(format!("{:?} {}", started.elapsed(), event_label(&ev)));
+        assert!(!matches!(ev, Ok(HarnessEvent::ApprovalQueued { .. })),
+            "shell approval must follow the workspace checkpoint");
+        if matches!(ev, Ok(HarnessEvent::CheckpointCreated { .. })) {
+            saw_checkpoint = true;
+            break;
+        }
+    }
+    assert!(saw_checkpoint, "expected workspace checkpoint before shell approval");
+
     // Wait until ApprovalQueued arrives, then invoke explicit session.cancel().
     let mut saw_approval = false;
     while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), next_event(&mut stream))
         .await
-        .expect("approval event arrives promptly")
+        .unwrap_or_else(|error| panic!("approval event arrives promptly: {error}; elapsed={:?}; requests={}; events={event_trace:?}",
+            started.elapsed(), recorded_requests.lock().unwrap().len()))
     {
+        event_trace.push(format!("{:?} {}", started.elapsed(), event_label(&ev)));
         if matches!(ev, Ok(HarnessEvent::ApprovalQueued { .. })) {
             saw_approval = true;
             session.cancel().await.unwrap();
@@ -672,8 +841,10 @@ async fn full_stack_session_cancel_releases_submit_lock_while_approval_pending()
     let mut reply = String::new();
     while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), next_event(&mut stream2))
         .await
-        .expect("subsequent turn after cancel must not deadlock")
+        .unwrap_or_else(|error| panic!("subsequent turn after cancel must not deadlock: {error}; elapsed={:?}; requests={}; events={event_trace:?}",
+            started.elapsed(), recorded_requests.lock().unwrap().len()))
     {
+        event_trace.push(format!("{:?} {}", started.elapsed(), event_label(&ev)));
         if let HarnessEvent::StreamDelta {
             delta: StreamDelta::TextDelta { delta },
             ..
@@ -683,6 +854,8 @@ async fn full_stack_session_cancel_releases_submit_lock_while_approval_pending()
         }
     }
     assert_eq!(reply, "RECOVERED_AFTER_CANCEL");
+    eprintln!("cancellation trace: elapsed={:?}; requests={}; events={event_trace:?}",
+        started.elapsed(), recorded_requests.lock().unwrap().len());
 }
 
 #[tokio::test]

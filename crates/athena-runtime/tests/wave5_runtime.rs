@@ -112,6 +112,7 @@ impl ContextEngine for TestContext {
         previous_response_id: Option<String>,
     ) -> ModelInvocationRequest {
         ModelInvocationRequest {
+            research_mode: false,
             session_id: session_id.into(),
             target: target.clone(),
             static_system_blocks: vec![ContentBlock::Text {
@@ -376,6 +377,95 @@ fn allow_all(_: &ApprovalRequest) -> ApprovalDecision {
     ApprovalDecision::AllowOnce
 }
 
+// Prompt 21: registered fixture tools survive a fresh-process kernel reopen.
+// The app suite additionally exercises these boundaries with AthenaToolset.
+struct ClarificationFixtureTool { root:PathBuf, write:bool }
+#[async_trait]
+impl Tool for ClarificationFixtureTool {
+    fn schema(&self)->ToolSchema{ToolSchema{name:if self.write{"write_file"}else{"read_file"}.into(),description:"registered clarification fixture".into(),input_schema:json!({"type":"object"}),read_only:!self.write,defer_loading:false}}
+    async fn execute(&self,args:Value,ctx:&ToolExecutionContext)->Result<ToolOutput,AthenaError>{
+        let stage=args["stage"].as_str().unwrap_or("suffix");
+        if self.write {
+            let decision=ctx.approval_gate.request_approval(ApprovalRequest{id:uuid::Uuid::new_v4().to_string(),session_id:ctx.session_id.clone(),tool_name:"write_file".into(),summary:"dependent write".into(),command_or_path:"result.txt".into(),prefix_rule_candidate:None,created_at:chrono::Utc::now()}).await?;
+            if matches!(decision,ApprovalDecision::Deny{..}) {return Ok(ToolOutput{output:"write denied".into(),is_error:true,metadata:Default::default()});}
+            append_fixture(&self.root.join("effects.log"),"write");
+            std::fs::write(ctx.cwd.join("result.txt"),"answered")?;
+        } else {append_fixture(&self.root.join("reads.log"),stage);}
+        Ok(ToolOutput{output:std::fs::read_to_string(ctx.cwd.join("result.txt")).unwrap_or_else(|_|"before".into()),is_error:false,metadata:Default::default()})
+    }
+}
+fn append_fixture(path:&Path,text:&str){use std::io::Write;let mut f=std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();writeln!(f,"{text}").unwrap();}
+fn fixture_lines(path:&Path)->Vec<String>{std::fs::read_to_string(path).unwrap_or_default().lines().map(str::to_owned).collect()}
+struct ClarificationFixtureHooks(PathBuf);
+#[async_trait]
+impl LifecycleHookBridge for ClarificationFixtureHooks {
+    async fn on_session_start(&self,_:&HookInputCommon)->Result<Vec<String>,AthenaError>{append_fixture(&self.0.join("start.log"),"start");Ok(vec![])}
+    async fn on_pre_tool_use(&self,_:&HookInputCommon,id:&str,name:&str,_:&Value,_:usize)->Result<PreToolHookOutcome,AthenaError>{append_fixture(&self.0.join("pre.log"),&format!("{id}:{name}"));Ok(PreToolHookOutcome{decision:"allow".into(),reason:None,overwrite:None})}
+    async fn on_post_tool_use(&self,_:&HookInputCommon,id:&str,_:&str,_:&Value,_:usize,_:Option<&str>)->Result<(),AthenaError>{append_fixture(&self.0.join("post.log"),id);Ok(())}
+    async fn on_stop(&self,_:&HookInputCommon,_:usize,_:&str,_:bool,_:bool)->Result<StopHookOutcome,AthenaError>{Ok(StopHookOutcome{decision:"stop".into(),reason:None})}
+}
+fn clarification_kernel(root:&Path,scripts:Vec<Vec<StreamDelta>>)->(AthenaKernel,Arc<ScriptedProvider>,Arc<RecordingToolset>){
+    let provider=ScriptedProvider::scripted(scripts);
+    let tools=Arc::new(RecordingToolset{tools:vec![Arc::new(ClarificationFixtureTool{root:root.into(),write:false}),Arc::new(ClarificationFixtureTool{root:root.into(),write:true})],..Default::default()});
+    let k=AthenaKernel::open(root.join("events.sqlite"),provider.clone(),Arc::new(TestContext),tools.clone(),Arc::new(ClarificationFixtureHooks(root.into())),Arc::new(TestCustomizations)).unwrap();(k,provider,tools)
+}
+fn clarification_batch()->Vec<StreamDelta>{vec![call("prefix","read_file",json!({"stage":"prefix"})),call("question","request_clarification",json!({"prompt":"Choose output","choices":[{"id":"yes","label":"Write it"}],"allow_free_text":false,"blocked_operation":"write result.txt"})),call("suffix","write_file",json!({})),call("after","read_file",json!({"stage":"after"}))]}
+async fn paused_clarification(root:&Path,policy:athena_contract::ApprovalPolicy,max_steps:usize)->(AthenaKernel,Arc<dyn HarnessSession>,Arc<RecordingToolset>){
+    std::fs::create_dir_all(root.join("work")).unwrap();let(k,_,tools)=clarification_kernel(root,vec![clarification_batch()]);
+    let mut config=SessionConfig::new(root.join("work"),ModelTarget::gpt_6_1_sol_default());config.verification_enabled=false;config.approval_policy=policy;config.max_steps=Some(max_steps);
+    let s=k.create_session_with_config(config).await.unwrap();let events=drive_ok(&s,"clarify before writing",TaskPhase::Implement).await;
+    assert!(events.iter().any(|e|matches!(e,HarnessEvent::Notice{message,..}if athena_contract::ClarificationNotice::from_notice(message).is_some())));
+    assert!(!events.iter().any(|e|matches!(e,HarnessEvent::ApprovalQueued{..}|HarnessEvent::CheckpointCreated{..})));
+    assert_eq!(tools.snapshots.load(Ordering::SeqCst),0);
+    assert_eq!(fixture_lines(&root.join("pre.log")),vec!["prefix:read_file"]);
+    assert_eq!(fixture_lines(&root.join("start.log")).len(),1);
+    (k,s,tools)
+}
+async fn drain_clarification(s:&Arc<dyn HarnessSession>,id:&str)->Vec<Result<HarnessEvent,AthenaError>>{let mut stream=s.continue_clarification(id).await.unwrap();let mut out=vec![];while let Some(e)=stream.next().await{out.push(e);}out}
+#[tokio::test]
+async fn clarification_cold_process_fixture(){
+    use athena_contract::{ClarificationAnswer as A,ClarificationContinuationStatus as C,ClarificationDisposition as D};
+    let Ok(root)=std::env::var("ATHENA_CLARIFICATION_ROOT")else{return;};let root=PathBuf::from(root);let stage=std::env::var("ATHENA_CLARIFICATION_STAGE").unwrap();
+    if stage=="pause" {let(_k,s,_)=paused_clarification(&root,athena_contract::ApprovalPolicy::AutoAllow,2).await;let q=s.current_clarification().await.unwrap().unwrap();assert_eq!(q.blocked_call_ids,vec!["suffix","after"]);std::fs::write(root.join("question.json"),serde_json::to_vec(&q).unwrap()).unwrap();return;}
+    let q:athena_contract::ClarificationQuestion=serde_json::from_slice(&std::fs::read(root.join("question.json")).unwrap()).unwrap();
+    let(k,provider,tools)=clarification_kernel(&root,vec![done()]);let s=k.resume_session(&q.session_id).await.unwrap();let current=s.current_clarification().await.unwrap().unwrap();
+    assert_eq!(current.question_id,q.question_id);assert_eq!(current.raising_turn_id,q.raising_turn_id);assert_eq!(current.call_id,q.call_id);
+    assert_eq!(fixture_lines(&root.join("start.log")).len(),1,"cold query cannot replay startup");
+    if stage=="answer" {
+        assert_eq!(current.continuation_status,C::Waiting);assert_eq!(s.answer_clarification(&q.question_id,A::Choice{choice_id:"yes".into()}).await.unwrap().disposition,D::Accepted);
+        assert_eq!(s.answer_clarification(&q.question_id,A::Choice{choice_id:"yes".into()}).await.unwrap().disposition,D::Duplicate);assert_eq!(s.current_clarification().await.unwrap().unwrap().continuation_status,C::Ready);assert_eq!(provider.requests.lock().unwrap().len(),0);assert!(!root.join("work/result.txt").exists());return;
+    }
+    assert_eq!(current.continuation_status,C::Ready);let out=drain_clarification(&s,&q.question_id).await;assert!(out.iter().all(Result::is_ok),"{out:?}");
+    assert_eq!(s.current_clarification().await.unwrap().unwrap().continuation_status,C::Consumed);assert_eq!(fixture_lines(&root.join("effects.log")),vec!["write"]);assert_eq!(fixture_lines(&root.join("reads.log")),vec!["prefix","after"]);assert_eq!(fixture_lines(&root.join("start.log")).len(),1);assert_eq!(tools.snapshots.load(Ordering::SeqCst),1);
+    assert_eq!(provider.requests.lock().unwrap().len(),1,"original model step must not replay");
+    let events=out.into_iter().map(Result::unwrap).collect::<Vec<_>>();assert_eq!(tool_results(&events,"read_file"),vec![("before".into(),false),("answered".into(),false)]);
+    let exported=k.export_trajectory(&q.session_id,TrajectoryFormat::AtroposJsonl).await.unwrap();
+    let rollout:Value=serde_json::from_str(exported.lines().next().unwrap()).unwrap();
+    let user_turns=rollout["messages"].as_array().unwrap().iter().filter(|message|message["role"]=="user").count();assert_eq!(user_turns,1);
+    assert_eq!(s.answer_clarification(&q.question_id,A::Choice{choice_id:"yes".into()}).await.unwrap().disposition,D::Continued);assert!(drain_clarification(&s,&q.question_id).await.iter().all(Result::is_ok));assert_eq!(fixture_lines(&root.join("effects.log")),vec!["write"]);
+}
+#[test]
+fn clarification_pending_answered_and_consumed_survive_three_processes(){
+    let dir=tempfile::tempdir().unwrap();
+    for stage in ["pause","answer","continue"] {let output=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","clarification_cold_process_fixture","--nocapture"]).env("ATHENA_CLARIFICATION_ROOT",dir.path()).env("ATHENA_CLARIFICATION_STAGE",stage).output().unwrap();assert!(output.status.success(),"stage {stage}: {} {}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));}
+}
+#[tokio::test]
+async fn clarification_answer_never_grants_permission_and_retains_original_budget(){
+    use athena_contract::{ClarificationAnswer as A,ClarificationContinuationStatus as C};
+    let dir=tempfile::tempdir().unwrap();let(_k,s,_)=paused_clarification(dir.path(),athena_contract::ApprovalPolicy::DenyAll,1).await;let q=s.current_clarification().await.unwrap().unwrap();s.answer_clarification(&q.question_id,A::Choice{choice_id:"yes".into()}).await.unwrap();
+    let out=drain_clarification(&s,&q.question_id).await;assert!(out.iter().any(|e|matches!(e,Err(AthenaError::Tool{message,..})if message.contains("1-step"))));assert!(!dir.path().join("work/result.txt").exists());assert!(fixture_lines(&dir.path().join("effects.log")).is_empty());
+    let events=out.into_iter().filter_map(Result::ok).collect::<Vec<_>>();assert_eq!(tool_results(&events,"write_file"),vec![("write denied".into(),true)]);assert_eq!(s.current_clarification().await.unwrap().unwrap().continuation_status,C::NeedsReconciliation);
+}
+#[tokio::test]
+async fn clarification_immediate_stream_drop_releases_claim_without_suffix_effects(){
+    use athena_contract::{ClarificationAnswer as A,ClarificationContinuationStatus as C};
+    let dir=tempfile::tempdir().unwrap();let(_k,s,_)=paused_clarification(dir.path(),athena_contract::ApprovalPolicy::AutoAllow,2).await;let q=s.current_clarification().await.unwrap().unwrap();s.answer_clarification(&q.question_id,A::Choice{choice_id:"yes".into()}).await.unwrap();drop(s.continue_clarification(&q.question_id).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(5),async{loop{if s.current_clarification().await.unwrap().unwrap().continuation_status!=C::Running{break;}tokio::task::yield_now().await;}}).await.unwrap();
+    assert_eq!(s.current_clarification().await.unwrap().unwrap().continuation_status,C::Ready);assert!(fixture_lines(&dir.path().join("effects.log")).is_empty());
+    // A new explicit continuation is allowed after disconnect; it is not automatic.
+    let out=drain_clarification(&s,&q.question_id).await;assert!(!out.is_empty());assert_eq!(fixture_lines(&dir.path().join("effects.log")),vec!["write"]);
+}
+
 fn tool_results(events: &[HarnessEvent], tool_name: &str) -> Vec<(String, bool)> {
     events
         .iter()
@@ -523,6 +613,7 @@ async fn fork_preserves_target_sandbox_and_pre_fork_checkpoints() {
         approval_policy: athena_contract::ApprovalPolicy::AutoAllow,
         verification_enabled: false,
         read_only: false,
+        research_mode: false,
         worktree_path: None,
         max_steps: None,
         extra_tools: Vec::new(),
@@ -1565,6 +1656,7 @@ async fn swarm_merge_and_checkpoint_tools_follow_depth_and_read_only_policy() {
         approval_policy: athena_contract::ApprovalPolicy::AutoAllow,
         verification_enabled: false,
         read_only: true,
+        research_mode: false,
         worktree_path: None,
         max_steps: None,
         extra_tools: Vec::new(),

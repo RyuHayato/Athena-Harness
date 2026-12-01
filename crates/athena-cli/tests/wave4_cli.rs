@@ -253,6 +253,44 @@ fn doctor_checks_athena_on_path_localhost_custom_and_cli_bridge() {
     assert!(!creds.detail.contains("OPENAI_API_KEY"));
 }
 
+#[test]
+fn doctor_credential_names_match_the_runtime_vault_for_every_provider_shape() {
+    let temp = TempDir::new().unwrap();
+    std::fs::create_dir(temp.path().join(".git")).unwrap();
+    let credentials = |profile: &str| {
+        std::fs::write(temp.path().join("athena.toml"), format!("model = 'probe'\n[profiles.probe]\n{profile}")).unwrap();
+        athena_cli::config::doctor(temp.path()).into_iter().find(|d| d.name == "credentials").unwrap()
+    };
+    let remote = "protocol = 'openai-chat-completions'\nbase_url = 'https://example.invalid/v1'\nmodel = 'm'\n";
+    for provider in ["openrouter", "groq", "deepseek", "gemini", "custom", "zai", "athena-doctor-probe"] {
+        let diag = credentials(&format!("provider = '{provider}'\n{remote}"));
+        // The exact names AuthVault reads for this pool, never OPENAI_API_KEY.
+        let runtime = credential_env_names(provider);
+        assert!(!runtime.is_empty(), "{provider}");
+        if let Some(listed) = diag.detail.strip_prefix("none of ") {
+            assert_eq!(listed, format!("{} is set", runtime.join(", ")), "{provider}");
+            assert!(!diag.ok && diag.required, "{provider}: {diag:?}");
+        } else {
+            let found = diag.detail.trim_end_matches(" is set");
+            assert!(runtime.iter().any(|name| name == found), "{provider}: {diag:?}");
+        }
+        assert!(!diag.detail.contains("OPENAI_API_KEY") || provider == "custom", "{provider}: {diag:?}");
+    }
+    assert_eq!(credential_env_names("custom"), ["CUSTOM_OPENAI_API_KEYS", "CUSTOM_OPENAI_API_KEY"]);
+    assert_eq!(credential_env_names("athena-doctor-probe"), ["ATHENA_DOCTOR_PROBE_API_KEYS", "ATHENA_DOCTOR_PROBE_API_KEY"]);
+    // An explicit api_key_env replaces the provider names exactly (no invented
+    // `...S` sibling), matching MultiProtocolRouter::with_credential_env.
+    let explicit = credentials(&format!("provider = 'anthropic'\napi_key_env = 'ATHENA_DOCTOR_PROBE_UNSET_KEY'\n{remote}"));
+    assert_eq!(explicit.detail, "none of ATHENA_DOCTOR_PROBE_UNSET_KEY is set");
+    let invalid = credentials(&format!("provider = 'anthropic'\napi_key_env = 'BAD-NAME'\n{remote}"));
+    assert!(!invalid.ok && invalid.detail.contains("not a valid variable name"), "{invalid:?}");
+    let config = AthenaConfig::load_paths(temp.path(), None).unwrap();
+    let overrides = config.credential_overrides();
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0].0.provider_id, "anthropic");
+    assert_eq!(overrides[0].1, "BAD-NAME", "the router binds invalid names to an empty pool");
+}
+
 #[tokio::test]
 async fn gateway_command_refuses_non_loopback_bind_without_token() {
     let temp = TempDir::new().unwrap();

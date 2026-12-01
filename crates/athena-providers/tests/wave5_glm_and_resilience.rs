@@ -99,6 +99,7 @@ fn glm_target(base: String, effort: Option<ReasoningEffort>) -> ModelTarget {
 
 fn glm_request(target: ModelTarget, turns: Vec<ConversationTurn>) -> ModelInvocationRequest {
     ModelInvocationRequest {
+        research_mode: false,
         session_id: "wave5-glm".into(),
         target,
         static_system_blocks: vec![],

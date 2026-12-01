@@ -63,6 +63,7 @@ fn request(base: String) -> ModelInvocationRequest {
     let mut target = ModelTarget::gpt_6_1_sol_default();
     target.base_url = Some(base);
     ModelInvocationRequest {
+        research_mode: false,
         session_id: "session".into(),
         target,
         static_system_blocks: vec![],

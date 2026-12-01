@@ -17,11 +17,40 @@ use crate::AthenaMemoryStore;
 
 type Reply<T> = oneshot::Sender<Result<T, AthenaError>>;
 
+/// Assigned by the curation entry point, never inferred from entry content or
+/// accepted from a model/imported record. Kept private to the memory crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryOrigin {
+    RuntimeObserved,
+    CallerSupplied,
+}
+
+impl MemoryOrigin {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::RuntimeObserved => "runtime-observed",
+            Self::CallerSupplied => "caller-supplied memory_curate arguments",
+        }
+    }
+
+    fn from_stored(value: &str) -> Result<Self, AthenaError> {
+        match value {
+            "runtime-observed" => Ok(Self::RuntimeObserved),
+            "caller-supplied memory_curate arguments" => Ok(Self::CallerSupplied),
+            _ => Err(storage("invalid stored memory origin")),
+        }
+    }
+}
+
+pub(crate) type OriginMap = HashMap<String, MemoryOrigin>;
+
 pub(crate) enum Command {
     Remember(MemoryEntry, Reply<String>),
     Import(Vec<MemoryEntry>, Reply<()>),
+    Curated(Vec<MemoryEntry>, MemoryOrigin, Reply<()>),
     Recall(MemoryQuery, Reply<Vec<MemoryEntry>>),
     Active(PathBuf, Reply<Vec<MemoryEntry>>),
+    DigestEntries(PathBuf, Reply<(Vec<MemoryEntry>, OriginMap)>),
     Forget(String, Option<PathBuf>, Reply<bool>),
     History(String, Reply<Vec<MemoryEntry>>),
     Link {
@@ -154,7 +183,10 @@ pub(crate) fn open_actor(path: &Path) -> Result<Arc<Actor>, AthenaError> {
                                 let _ = reply.send(remember(&mut connection, entry));
                             }
                             Command::Import(entries, reply) => {
-                                let _ = reply.send(import(&mut connection, entries));
+                                let _ = reply.send(import(&mut connection, entries, None));
+                            }
+                            Command::Curated(entries, origin, reply) => {
+                                let _ = reply.send(import(&mut connection, entries, Some(origin)));
                             }
                             Command::Recall(query, reply) => {
                                 let _ = reply.send(recall(&connection, &query));
@@ -164,6 +196,9 @@ pub(crate) fn open_actor(path: &Path) -> Result<Arc<Actor>, AthenaError> {
                                     reply.send(active(&connection, Some(&workspace), None).map(
                                         |rows| rows.into_iter().map(|(entry, _)| entry).collect(),
                                     ));
+                            }
+                            Command::DigestEntries(workspace, reply) => {
+                                let _ = reply.send(digest_entries(&connection, &workspace));
                             }
                             Command::Forget(id, workspace, reply) => {
                                 let _ = reply.send(forget(&connection, &id, workspace.as_deref()));
@@ -287,6 +322,23 @@ impl AthenaMemoryStore {
         self.request(|reply| Command::Import(entries, reply)).await
     }
 
+    pub(crate) async fn import_curated_entries(
+        &self,
+        entries: Vec<MemoryEntry>,
+        origin: MemoryOrigin,
+    ) -> Result<(), AthenaError> {
+        self.request(|reply| Command::Curated(entries, origin, reply))
+            .await
+    }
+
+    pub(crate) async fn digest_entries(
+        &self,
+        cwd: &Path,
+    ) -> Result<(Vec<MemoryEntry>, OriginMap), AthenaError> {
+        self.request(|reply| Command::DigestEntries(cwd.to_path_buf(), reply))
+            .await
+    }
+
     pub(crate) async fn retire_entry(
         &self,
         id: &str,
@@ -345,6 +397,11 @@ pub(crate) fn initialize(path: &Path) -> Result<Connection, AthenaError> {
              WHERE superseded_by IS NULL AND retired_at IS NULL;
          CREATE INDEX IF NOT EXISTS memories_scope ON memories(workspace, category);
          CREATE INDEX IF NOT EXISTS memories_successor ON memories(superseded_by);
+         CREATE TABLE IF NOT EXISTS memory_origins (
+             entry_id TEXT PRIMARY KEY NOT NULL REFERENCES memories(id),
+             origin TEXT NOT NULL CHECK(origin IN
+                 ('runtime-observed', 'caller-supplied memory_curate arguments'))
+         );
          CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
              key, content, content='memories', content_rowid='rowid',
              tokenize='unicode61 remove_diacritics 2'
@@ -539,7 +596,9 @@ pub(crate) fn validate_entry(entry: &MemoryEntry) -> Result<(), AthenaError> {
             )));
         }
         if value.contains('\0') {
-            return Err(storage(format!("memory {field} must not contain NUL bytes")));
+            return Err(storage(format!(
+                "memory {field} must not contain NUL bytes"
+            )));
         }
         Ok(())
     };
@@ -651,9 +710,15 @@ fn insert_entry(
             )
             .map_err(storage)?;
         let rows = statement
-            .query_map(params![workspace, category_name(entry.category), entry.key, entry.id], |row| {
-                row.get::<_, String>(0)
-            })
+            .query_map(
+                params![
+                    workspace,
+                    category_name(entry.category),
+                    entry.key,
+                    entry.id
+                ],
+                |row| row.get::<_, String>(0),
+            )
             .map_err(storage)?;
         for row in rows {
             replaced_ids.push(row.map_err(storage)?);
@@ -712,7 +777,11 @@ fn remember(connection: &mut Connection, entry: MemoryEntry) -> Result<String, A
     Ok(entry.id)
 }
 
-fn import(connection: &mut Connection, entries: Vec<MemoryEntry>) -> Result<(), AthenaError> {
+fn import(
+    connection: &mut Connection,
+    entries: Vec<MemoryEntry>,
+    origin: Option<MemoryOrigin>,
+) -> Result<(), AthenaError> {
     let entries = entries
         .into_iter()
         .map(prepare_entry)
@@ -722,8 +791,40 @@ fn import(connection: &mut Connection, entries: Vec<MemoryEntry>) -> Result<(), 
         .map_err(storage)?;
     for entry in entries {
         insert_entry(&tx, &entry, true)?;
+        if let Some(origin) = origin {
+            tx.execute(
+                "INSERT INTO memory_origins(entry_id, origin) VALUES (?1, ?2)
+                 ON CONFLICT(entry_id) DO NOTHING",
+                params![entry.id, origin.label()],
+            )
+            .map_err(storage)?;
+        }
     }
     tx.commit().map_err(storage)
+}
+
+fn digest_entries(
+    connection: &Connection,
+    workspace: &Path,
+) -> Result<(Vec<MemoryEntry>, OriginMap), AthenaError> {
+    let entries = active(connection, Some(workspace), None)?
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect::<Vec<_>>();
+    let mut origins = OriginMap::new();
+    let mut statement = connection
+        .prepare("SELECT origin FROM memory_origins WHERE entry_id=?1")
+        .map_err(storage)?;
+    for entry in &entries {
+        if let Some(value) = statement
+            .query_row([&entry.id], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(storage)?
+        {
+            origins.insert(entry.id.clone(), MemoryOrigin::from_stored(&value)?);
+        }
+    }
+    Ok((entries, origins))
 }
 
 pub(crate) fn active(
@@ -942,8 +1043,14 @@ mod tests {
         let error = validate_entry(&candidate("ok", "k", &"x".repeat(70_000)))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("content") && error.contains("65536"), "{error}");
-        assert!(!error.contains("xxx"), "oversized payloads must not be echoed");
+        assert!(
+            error.contains("content") && error.contains("65536"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("xxx"),
+            "oversized payloads must not be echoed"
+        );
     }
 
     #[test]

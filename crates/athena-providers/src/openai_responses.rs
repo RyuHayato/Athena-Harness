@@ -782,6 +782,7 @@ mod tests {
     use super::*;
     fn request() -> ModelInvocationRequest {
         ModelInvocationRequest {
+            research_mode: false,
             session_id: "s".into(),
             target: athena_contract::ModelTarget::gpt_6_1_sol_default(),
             static_system_blocks: vec![],

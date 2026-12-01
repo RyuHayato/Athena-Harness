@@ -4,16 +4,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use async_trait::async_trait;
-use athena_contract::{
-    AthenaError, CustomizationBundle, McpServerSpec, SkillSummary, Tool, ToolExecutionContext,
-    ToolOutput, ToolSchema,
+use athena_contract::{AthenaError, CustomizationBundle, McpServerSpec, SkillSummary};
+use serde_json::Value;
+
+use crate::paths::normalize_canonical_path;
+pub use crate::skill_catalog::{
+    skill_tools, ActivateSkill, SearchSkills, MAX_SKILL_PAGE_BYTES, MAX_SKILL_RESULT_BYTES,
 };
-use serde_json::{json, Value};
-
-use crate::paths::{normalize_canonical_path, strip_verbatim_prefix};
 
 const MAX_FRONTMATTER: usize = 65_536;
 
@@ -92,13 +90,52 @@ struct DeclaredEntry {
     filter: FilterSpec,
 }
 
+/// An explicit Athena config root replaces platform-global customization
+/// discovery. It contains `athena.toml` and an `antigravity` directory; it also
+/// serves as the home for declared `~/` paths so isolation never falls back to
+/// the real user's home directory.
+pub(crate) fn global_config_root() -> Option<PathBuf> {
+    global_config_root_with(
+        std::env::var_os("ATHENA_CONFIG_DIR").map(PathBuf::from),
+        dirs::home_dir,
+    )
+}
+
+fn global_config_root_with(
+    explicit: Option<PathBuf>,
+    platform_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    match explicit {
+        Some(root) => Some(root.join("antigravity")),
+        None => platform_home().map(|home| home.join(".gemini/config")),
+    }
+}
+
+fn customization_home_with(
+    explicit: Option<PathBuf>,
+    platform_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    explicit.or_else(platform_home)
+}
+
 fn expand_tilde_path(raw: &str) -> PathBuf {
+    let home = || customization_home_with(
+        std::env::var_os("ATHENA_CONFIG_DIR").map(PathBuf::from),
+        dirs::home_dir,
+    );
+    expand_tilde_path_with_home(raw, home)
+}
+
+fn expand_tilde_path_with_home(
+    raw: &str,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = home() {
             return home.join(rest);
         }
     } else if raw == "~" {
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = home() {
             return home;
         }
     }
@@ -542,7 +579,7 @@ pub fn declared_paths(manifest: &Path, key: &str) -> Result<Vec<PathBuf>, Athena
 }
 
 pub fn plugin_roots(cwd: &Path) -> Result<Vec<PathBuf>, AthenaError> {
-    let global = dirs::home_dir().map(|home| home.join(".gemini/config"));
+    let global = global_config_root();
     plugin_roots_with_global(cwd, global.as_deref())
 }
 
@@ -741,63 +778,77 @@ fn yaml_scalar(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
-pub fn skill_tools(bundle: &CustomizationBundle) -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(ActivateSkill {
-        skills: bundle.discovered_skills.clone(),
-    })]
-}
+#[cfg(test)]
+mod config_root_tests {
+    use super::*;
 
-#[derive(Clone)]
-pub struct ActivateSkill {
-    pub skills: Vec<SkillSummary>,
-}
-
-#[async_trait]
-impl Tool for ActivateSkill {
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: "activate_skill".into(),
-            description: format!(
-                "Load a discovered skill's full instructions on demand. Available skills: {}",
-                self.skills
-                    .iter()
-                    .map(|skill| format!("{}: {}", skill.name, skill.description))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
-            input_schema: json!({"type":"object","properties":{"name":{"type":"string","enum":self.skills.iter().map(|skill| &skill.name).collect::<Vec<_>>() }},"required":["name"],"additionalProperties":false}),
-            defer_loading: false,
-            read_only: true,
-        }
+    #[test]
+    fn explicit_config_root_does_not_consult_platform_home() {
+        let root = PathBuf::from("isolated-config");
+        assert_eq!(
+            global_config_root_with(Some(root.clone()), || panic!("platform home consulted")),
+            Some(root.join("antigravity")),
+        );
+        assert_eq!(
+            global_config_root_with(None, || Some(PathBuf::from("real-home"))),
+            Some(PathBuf::from("real-home").join(".gemini/config")),
+        );
+        assert_eq!(global_config_root_with(None, || None), None);
     }
 
-    async fn execute(
-        &self,
-        args: Value,
-        _ctx: &ToolExecutionContext,
-    ) -> Result<ToolOutput, AthenaError> {
-        let name = args
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AthenaError::Config("activate_skill requires name".into()))?;
-        let skill = self
-            .skills
-            .iter()
-            .find(|skill| skill.name == name)
-            .ok_or_else(|| {
-                AthenaError::Config(format!("unknown skill {name}; rediscover workspace skills"))
-            })?;
-        let current = strip_verbatim_prefix(&tokio::fs::canonicalize(&skill.skill_md_path).await?);
-        if current != skill.skill_md_path {
-            return Err(AthenaError::Config(
-                "skill path changed after discovery; rediscover workspace skills".into(),
-            ));
-        }
-        let output = tokio::fs::read_to_string(&skill.skill_md_path).await?;
-        Ok(ToolOutput {
-            output,
-            is_error: false,
-            metadata: BTreeMap::from([("skill_path".into(), json!(skill.skill_md_path))]),
-        })
+    #[test]
+    fn explicit_config_root_is_the_home_for_declared_tilde_paths() {
+        let root = PathBuf::from("isolated-config");
+        let home = || customization_home_with(
+            Some(root.clone()),
+            || panic!("platform home consulted"),
+        );
+        assert_eq!(expand_tilde_path_with_home("~", home), root);
+        assert_eq!(
+            expand_tilde_path_with_home("~/.agents/skills", home),
+            root.join(".agents/skills"),
+        );
+        assert_eq!(
+            expand_tilde_path_with_home("~\\plugins", home),
+            root.join("plugins"),
+        );
+        assert_eq!(
+            expand_tilde_path_with_home("relative-skill", || panic!("home consulted")),
+            PathBuf::from("relative-skill"),
+        );
+        assert_eq!(
+            expand_tilde_path_with_home("~/skills", || Some(PathBuf::from("real-home"))),
+            PathBuf::from("real-home").join("skills"),
+        );
+    }
+
+    #[test]
+    fn isolated_root_drives_global_rules_skills_and_plugin_discovery() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(cwd.join(".git")).unwrap();
+        let config = temp.path().join("isolated-config");
+        let global = global_config_root_with(Some(config), || panic!("platform home consulted"))
+            .unwrap();
+        let plugin = global.join("plugins/isolated-plugin");
+        fs::create_dir_all(plugin.join("skills/isolated")).unwrap();
+        fs::write(global.join("GEMINI.md"), "isolated-global-rule").unwrap();
+        fs::write(
+            plugin.join("skills/isolated/SKILL.md"),
+            "---\nname: isolated-skill\ndescription: isolated description\n---\nisolated body",
+        ).unwrap();
+        let real_home = temp.path().join("real-home/.gemini/config");
+        fs::create_dir_all(&real_home).unwrap();
+        fs::write(real_home.join("GEMINI.md"), "real-user-rule").unwrap();
+
+        let bundle = load(&cwd, Some(&global)).unwrap();
+        assert!(bundle.merged_rules_markdown.contains("isolated-global-rule"));
+        assert!(!bundle.merged_rules_markdown.contains("real-user-rule"));
+        assert_eq!(bundle.discovered_skills.len(), 1);
+        assert_eq!(bundle.discovered_skills[0].name, "isolated-skill");
+        assert_eq!(
+            plugin_roots_with_global(&cwd, Some(&global)).unwrap(),
+            vec![normalize_canonical_path(&plugin).unwrap()],
+        );
     }
 }

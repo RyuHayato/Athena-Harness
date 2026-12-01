@@ -192,7 +192,7 @@ fn static_prefix_is_byte_identical_across_tool_order_history_and_gear_changes() 
 }
 
 #[test]
-fn anthropic_prefix_orders_instructions_tool_digest_and_repo_cache_breakpoints() {
+fn anthropic_prefix_caches_instructions_and_repo_without_duplicating_schemas() {
     let engine = AthenaContextEngine::new();
     let mut target = ModelTarget::gpt_6_1_sol_default();
     target.wire_protocol = WireProtocol::AnthropicMessages;
@@ -208,22 +208,12 @@ fn anthropic_prefix_orders_instructions_tool_digest_and_repo_cache_breakpoints()
         vec![],
         None,
     );
+    assert_eq!(request.static_system_blocks.len(), 2);
     assert!(
-        matches!(&request.static_system_blocks[0], ContentBlock::Text { text, cache_control: None } if text == "instructions")
+        matches!(&request.static_system_blocks[0], ContentBlock::Text { text, cache_control: Some(CacheControl::Ephemeral1h) } if text == "instructions")
     );
-    match &request.static_system_blocks[1] {
-        ContentBlock::Text {
-            text,
-            cache_control,
-        } => {
-            assert_eq!(cache_control, &Some(CacheControl::Ephemeral1h));
-            assert!(text.contains("core"));
-            assert!(!text.contains("huge-deferred-mcp"));
-        }
-        _ => panic!("expected digest text"),
-    }
     assert!(
-        matches!(&request.static_system_blocks[2], ContentBlock::Text { text, cache_control: Some(CacheControl::Ephemeral5m) } if text == "repo map")
+        matches!(&request.static_system_blocks[1], ContentBlock::Text { text, cache_control: Some(CacheControl::Ephemeral5m) } if text == "repo map")
     );
     assert_eq!(request.tools.len(), 2);
 }
@@ -352,7 +342,8 @@ async fn native_compaction_removes_folded_turns_only_after_confirmed_boundary() 
 #[test]
 fn compacted_payload_and_signature_round_trip_and_pins_cannot_be_replaced() {
     let engine = AthenaContextEngine::new();
-    let target = ModelTarget::gpt_6_1_sol_default();
+    let mut target = ModelTarget::gpt_6_1_sol_default();
+    target.wire_protocol = WireProtocol::AnthropicMessages;
     let mut pinned = turn("pinned", "decision");
     pinned.pinned = true;
     let original = vec![pinned, turn("old", "noise")];
@@ -698,8 +689,9 @@ fn subsequent_native_compaction_retires_earlier_boundary_and_keeps_opaque_payloa
             "s",
             CompactionResult {
                 compacted_block: ContentBlock::Compaction {
-                    payload: "second opaque".into(),
-                    signature: Some("signed".into()),
+                    payload: json!([{"type":"compaction","encrypted_content":"second opaque"}])
+                        .to_string(),
+                    signature: None,
                 },
                 replaced_turn_ids: first_request
                     .turns
@@ -720,10 +712,8 @@ fn subsequent_native_compaction_retires_earlier_boundary_and_keeps_opaque_payloa
     assert_eq!(projected.turns[0], second);
     assert_eq!(projected.turns[1].id, "tail");
     assert_eq!(engine.session_snapshot("s").unwrap().turns.len(), 5);
-    // Anthropic now projects natively-replayable boundaries too: folds into
-    // the signed compaction summary hide exactly as on OpenAI, while the
-    // fold behind the OpenAI-only encrypted boundary still restores its
-    // original because Anthropic cannot decrypt that opaque state.
+    // Neither Responses boundary can hide its originals on Anthropic, which
+    // projects their opaque state as portable text rather than native state.
     let mut cross_provider = target;
     cross_provider.wire_protocol = WireProtocol::AnthropicMessages;
     let preserved = assemble(
@@ -738,7 +728,7 @@ fn subsequent_native_compaction_retires_earlier_boundary_and_keeps_opaque_payloa
             .iter()
             .map(|turn| turn.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["old", second.id.as_str(), "tail"]
+        vec!["old", first.id.as_str(), "next", second.id.as_str(), "tail"]
     );
 }
 

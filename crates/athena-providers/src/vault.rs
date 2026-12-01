@@ -31,6 +31,9 @@ impl Pool {
 #[derive(Default)]
 pub struct AuthVault {
     pools: Mutex<HashMap<String, Pool>>,
+    /// Pools whose keys come from an explicit environment variable (a
+    /// profile's `api_key_env`) instead of the provider-wide names.
+    bound_envs: Mutex<HashMap<String, Vec<String>>>,
 }
 
 pub struct KeyLease {
@@ -60,39 +63,10 @@ fn provider_for_env(prefix: &str) -> Option<String> {
 }
 
 /// Environment variable names for a provider pool, most specific first.
-/// Z.ai and Zhipu publish the same GLM models under both pool names, so
-/// setting either credential variable authenticates both target pools.
+/// Shared with diagnostics through `athena_contract::credential_env_names`,
+/// including Z.ai <-> Zhipu aliasing and the `custom` isolation rule.
 fn env_names(provider: &str) -> Vec<String> {
-    if provider == "custom" {
-        return ["CUSTOM_OPENAI_API_KEYS", "CUSTOM_OPENAI_API_KEY"]
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect();
-    }
-    let prefix = provider.to_ascii_uppercase().replace('-', "_");
-    // A named endpoint must not obtain the aggregate credential through an
-    // alias such as `custom-openai`, or construct arbitrary environment names.
-    if prefix == "CUSTOM_OPENAI"
-        || prefix.is_empty()
-        || !prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Vec::new();
-    }
-    let mut names = vec![format!("{prefix}_API_KEYS"), format!("{prefix}_API_KEY")];
-    match prefix.as_str() {
-        "ZAI" => {
-            names.push("ZHIPU_API_KEYS".into());
-            names.push("ZHIPU_API_KEY".into());
-        }
-        "ZHIPU" => {
-            names.push("ZAI_API_KEYS".into());
-            names.push("ZAI_API_KEY".into());
-        }
-        _ => {}
-    }
-    names
+    athena_contract::credential_env_names(provider)
 }
 
 impl AuthVault {
@@ -111,6 +85,24 @@ impl AuthVault {
         }
         Self {
             pools: Mutex::new(pools),
+            bound_envs: Mutex::default(),
+        }
+    }
+    /// Draw `pool`'s keys from `env_name` alone (one key or a comma-separated
+    /// list), never from the provider-wide `<PROVIDER>_API_KEY(S)` names. The
+    /// variable is read lazily on first use, like every other pool. Invalid
+    /// names bind the pool to nothing, so it can never fall back to a default.
+    pub fn bind_env_pool(&self, pool: impl Into<String>, env_name: &str) {
+        let names = athena_contract::profile_credential_env_names("", Some(env_name));
+        self.bound_envs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pool.into(), names);
+    }
+    fn pool_env_names(&self, provider: &str) -> Vec<String> {
+        match self.bound_envs.lock().unwrap_or_else(|p| p.into_inner()).get(provider) {
+            Some(bound) => bound.clone(),
+            None => env_names(provider),
         }
     }
     pub fn register(&self, provider: impl Into<String>, key: impl Into<String>) {
@@ -143,13 +135,16 @@ impl AuthVault {
         })
     }
     fn load_env_pool(pools: &mut HashMap<String, Pool>, provider: &str) {
+        Self::load_named_env_pool(pools, provider, env_names(provider));
+    }
+    fn load_named_env_pool(pools: &mut HashMap<String, Pool>, provider: &str, names: Vec<String>) {
         if pools.contains_key(provider) {
             return;
         }
         // Publish the whole pool at once. A concurrent 429 retry must not
         // mistake a partially registered list for an exhausted provider.
         let mut pool = Pool::default();
-        for name in env_names(provider) {
+        for name in names {
             if let Ok(value) = std::env::var(name) {
                 for key in split_keys(&value) {
                     pool.add(key.to_owned());
@@ -168,8 +163,9 @@ impl AuthVault {
         provider: &str,
         excluded: &HashSet<usize>,
     ) -> Result<Option<KeyLease>, AthenaError> {
+        let names = self.pool_env_names(provider);
         let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
-        Self::load_env_pool(&mut pools, provider);
+        Self::load_named_env_pool(&mut pools, provider, names);
         let Some(pool) = pools.get_mut(provider) else {
             return Ok(None);
         };

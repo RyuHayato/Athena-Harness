@@ -1090,6 +1090,7 @@ mod tests {
             ),
         ];
         let req = ModelInvocationRequest {
+            research_mode: false,
             session_id: "normalize".into(),
             target: ModelTarget::gpt_6_1_sol_default(),
             static_system_blocks: vec![],
@@ -1171,6 +1172,7 @@ mod tests {
     #[test]
     fn capability_flags_control_native_schema_and_fallback_instruction() {
         let req = ModelInvocationRequest {
+            research_mode: false,
             session_id: "test".into(),
             target: ModelTarget::gpt_6_1_sol_default(),
             static_system_blocks: vec![],
@@ -1223,6 +1225,7 @@ mod tests {
             .custom_headers
             .insert("x-custom".into(), "local".into());
         let req = ModelInvocationRequest {
+            research_mode: false,
             session_id: "local".into(),
             target,
             static_system_blocks: vec![],
@@ -1509,6 +1512,7 @@ mod tests {
             )
         };
         let request = |target: ModelTarget| ModelInvocationRequest {
+            research_mode: false,
             session_id: "glm".into(),
             target,
             static_system_blocks: vec![],
@@ -1665,6 +1669,7 @@ mod tests {
             target.wire_protocol = WireProtocol::OpenaiChatCompletions;
             target.base_url = Some(base);
             let req = ModelInvocationRequest {
+                research_mode: false,
                 session_id: "trailer".into(),
                 target,
                 static_system_blocks: vec![],
@@ -1753,6 +1758,7 @@ mod tests {
             folded_into_turn_id: None,
         };
         let req = ModelInvocationRequest {
+            research_mode: false,
             session_id: "vision".into(),
             target: ModelTarget::gpt_6_1_sol_default(),
             static_system_blocks: vec![],

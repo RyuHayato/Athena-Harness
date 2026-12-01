@@ -82,8 +82,12 @@ impl Default for AthenaConfig {
     }
 }
 impl AthenaConfig {
+    /// Load the user and workspace configuration. ATHENA_CONFIG_DIR, when
+    /// present, selects a directory containing athena.toml instead of the
+    /// platform user configuration directory. This also permits isolated
+    /// embedders and offline fixtures without reading a real user's settings.
     pub fn load(cwd: &Path) -> anyhow::Result<Self> {
-        let user = dirs::config_dir().map(|p| p.join("athena/athena.toml"));
+        let user = user_config_file(std::env::var_os("ATHENA_CONFIG_DIR").as_deref(), dirs::config_dir());
         Self::load_paths(cwd, user.as_deref())
     }
     pub fn load_paths(cwd: &Path, user: Option<&Path>) -> anyhow::Result<Self> {
@@ -121,6 +125,39 @@ impl AthenaConfig {
     pub fn model_for_phase(&self, phase: &str) -> String {
         self.phase_overrides.get(phase).cloned().unwrap_or_else(|| self.model.clone())
     }
+    /// `(target, api_key_env)` for every HTTP profile with an explicit
+    /// credential variable, for `MultiProtocolRouter::with_credential_env`.
+    /// Profiles that fail to resolve, and CLI bridges, are skipped.
+    pub fn credential_overrides(&self) -> Vec<(ModelTarget, String)> {
+        self.profiles
+            .iter()
+            .filter_map(|(name, profile)| {
+                let env = profile.api_key_env.as_deref()?.trim();
+                let target = self.target(Some(name)).ok()?;
+                (target.wire_protocol != WireProtocol::CliBridge).then(|| (target, env.to_owned()))
+            })
+            .collect()
+    }
+}
+
+fn user_config_file(explicit: Option<&std::ffi::OsStr>, platform: Option<PathBuf>) -> Option<PathBuf> {
+    explicit.map(|path| PathBuf::from(path).join("athena.toml"))
+        .or_else(|| platform.map(|path| path.join("athena/athena.toml")))
+}
+
+#[cfg(test)]
+mod config_directory_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_user_config_directory_replaces_platform_settings() {
+        let isolated = Path::new("isolated-config");
+        assert_eq!(user_config_file(Some(isolated.as_os_str()), Some(PathBuf::from("real-user"))),
+            Some(isolated.join("athena.toml")));
+        assert_eq!(user_config_file(None, Some(PathBuf::from("real-user"))),
+            Some(PathBuf::from("real-user").join("athena/athena.toml")));
+        assert_eq!(user_config_file(None, None), None);
+    }
 }
 fn read(path: &Path) -> anyhow::Result<toml::Value> {
     use anyhow::Context; toml::from_str(&std::fs::read_to_string(path)?).with_context(|| format!("invalid config {}", path.display()))
@@ -136,29 +173,12 @@ pub fn parse_tier(s: &str) -> anyhow::Result<ServiceTier> { Ok(match s { "flex" 
 #[derive(Debug, Clone, Serialize)]
 pub struct Diagnostic { pub name: String, pub ok: bool, pub required: bool, pub detail: String }
 
-/// All accepted credential environment variable names for HTTP wire protocols,
-/// matching `athena_providers::vault::AuthVault` (including Z.ai <-> Zhipu aliasing).
+/// All accepted credential environment variable names for HTTP wire protocols:
+/// the same rule `athena_providers::vault::AuthVault` reads at runtime
+/// (`<PROVIDER>_API_KEYS`, `<PROVIDER>_API_KEY`, `custom` -> `CUSTOM_OPENAI_*`,
+/// Z.ai <-> Zhipu aliasing), or exactly the profile's `api_key_env`.
 fn credential_envs(provider: &str, api_key_env: Option<&str>) -> Vec<String> {
-    if let Some(explicit) = api_key_env {
-        return vec![explicit.to_owned(), format!("{explicit}S")];
-    }
-    match provider {
-        "anthropic" => vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_API_KEYS".into()],
-        "custom" => vec!["CUSTOM_OPENAI_API_KEY".into(), "CUSTOM_OPENAI_API_KEYS".into()],
-        "zhipu" => vec![
-            "ZHIPU_API_KEY".into(),
-            "ZHIPU_API_KEYS".into(),
-            "ZAI_API_KEY".into(),
-            "ZAI_API_KEYS".into(),
-        ],
-        "zai" => vec![
-            "ZAI_API_KEY".into(),
-            "ZAI_API_KEYS".into(),
-            "ZHIPU_API_KEY".into(),
-            "ZHIPU_API_KEYS".into(),
-        ],
-        _ => vec!["OPENAI_API_KEY".into(), "OPENAI_API_KEYS".into()],
-    }
+    athena_contract::profile_credential_env_names(provider, api_key_env)
 }
 
 fn is_localhost_url(base_url: Option<&str>) -> bool {
@@ -212,15 +232,28 @@ pub fn doctor(cwd: &Path) -> Vec<Diagnostic> {
                         },
                     });
                 } else {
-                    let candidates = credential_envs(
-                        profile.map(|p| p.provider.as_str()).unwrap_or(target.provider_id.as_str()),
-                        profile.and_then(|p| p.api_key_env.as_deref()),
-                    );
-                    let primary = candidates.first().map(String::as_str).unwrap_or("OPENAI_API_KEY");
+                    let provider = match (target.provider_id.as_str(), target.wire_protocol) {
+                        // Mirrors `MultiProtocolRouter::pool_id` for unnamed providers.
+                        ("", WireProtocol::OpenaiResponses) => "openai",
+                        ("", WireProtocol::AnthropicMessages) => "anthropic",
+                        ("", _) => "custom",
+                        (named, _) => named,
+                    };
+                    let api_key_env = profile.and_then(|p| p.api_key_env.as_deref());
+                    let candidates = credential_envs(provider, api_key_env);
                     let localhost = is_localhost_url(target.base_url.as_deref());
-                    let matched = candidates
-                        .iter()
-                        .find(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()));
+                    // The vault ignores empty entries of a comma-separated pool.
+                    let matched = candidates.iter().find(|name| {
+                        std::env::var(name).is_ok_and(|v| v.split(',').any(|key| !key.trim().is_empty()))
+                    });
+                    let expected = if candidates.is_empty() {
+                        match api_key_env {
+                            Some(name) => format!("api_key_env `{name}` is not a valid variable name (use letters, digits and _)"),
+                            None => format!("provider `{provider}` has no credential variable"),
+                        }
+                    } else {
+                        format!("none of {} is set", candidates.join(", "))
+                    };
                     out.push(Diagnostic {
                         name: "credentials".into(),
                         ok: matched.is_some() || localhost,
@@ -228,9 +261,9 @@ pub fn doctor(cwd: &Path) -> Vec<Diagnostic> {
                         detail: if let Some(found) = matched {
                             format!("{found} is set")
                         } else if localhost {
-                            format!("{primary} not set (optional for localhost endpoint {})", target.base_url.as_deref().unwrap_or(""))
+                            format!("{expected} (optional for localhost endpoint {})", target.base_url.as_deref().unwrap_or(""))
                         } else {
-                            format!("{primary} is not set")
+                            expected
                         },
                     });
                 }
@@ -238,7 +271,8 @@ pub fn doctor(cwd: &Path) -> Vec<Diagnostic> {
         }
         Err(error) => out.push(Diagnostic { name: "config".into(), ok: false, required: true, detail: error.to_string() }),
     }
-    let user_path: PathBuf = dirs::config_dir().unwrap_or_default().join("athena/athena.toml");
+    let user_path = user_config_file(std::env::var_os("ATHENA_CONFIG_DIR").as_deref(), dirs::config_dir())
+        .unwrap_or_else(|| PathBuf::from("athena/athena.toml"));
     out.push(Diagnostic { name: "user_config".into(), ok: true, required: false, detail: user_path.display().to_string() });
     for program in ["git", "agy", "claude", "codex", "athena"] {
         let found = command_on_path(program);

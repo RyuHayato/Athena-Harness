@@ -1,6 +1,6 @@
 //! Pure state transitions; event ingestion never draws a terminal frame.
 use std::{cell::Cell, collections::VecDeque, path::PathBuf};
-use athena_contract::{ApprovalDecision, ApprovalRequest, ContentBlock, HarnessEvent, ModelTarget, StreamDelta, TurnRole};
+use athena_contract::{ApprovalDecision, ApprovalRequest, ClarificationAnswer, ClarificationQuestion, ContentBlock, HarnessEvent, ModelTarget, StreamDelta, TurnRole};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::picker;
@@ -10,6 +10,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/search", "/swarm", "/inspect", "/checkpoint", "/verify", "/tools", "/cache", "/export",
     "/memory", "/bench", "/cron", "/gateway", "/compact", "/compact-tools", "/terminal", "/clear", "/cost", "/resume",
     "/theme", "/help", "/quit", "/exit",
+    "/question", "/answer", "/continue-question", "/cancel-question",
 ];
 /// Upper bound on recalled prompt history entries (oldest dropped first).
 pub const HISTORY_LIMIT: usize = 100;
@@ -25,6 +26,7 @@ pub enum Action {
     Approvals, Skills, Search(String), Inspector, Swarm, Models, Export(String), Memory(String),
     Bench, Cron, Gateway, Compact, Checkpoint, Verify, Tools, Cache, Clear, Cost, Resume(String), Theme(Option<String>), CompactTools, Terminal,
     Help, Exit, Interrupt, Approve(String, ApprovalDecision),
+    Question, AnswerQuestion(String, ClarificationAnswer), ContinueQuestion(String), CancelQuestion(String),
 }
 pub fn slash_command(input: &str) -> anyhow::Result<Action> {
     let mut fields = input.split_whitespace();
@@ -43,6 +45,20 @@ pub fn slash_command(input: &str) -> anyhow::Result<Action> {
         "/fork" => Action::Fork(argument.into()),
         "/worktree" => Action::Worktree(if argument.is_empty() { "auto".into() } else { argument.into() }),
         "/approvals" => Action::Approvals,
+        "/question" => Action::Question,
+        "/answer" => {
+            let (id, answer) = argument.split_once(' ').ok_or_else(|| anyhow::anyhow!("usage: /answer <QUESTION_ID> --choice <ID> | --text <TEXT>"))?;
+            let answer = if let Some(text) = answer.strip_prefix("--text ") {
+                anyhow::ensure!(!text.trim().is_empty(), "answer text cannot be empty");
+                ClarificationAnswer::Text { text: text.into() }
+            } else if let Some(choice) = answer.strip_prefix("--choice ") {
+                anyhow::ensure!(!choice.is_empty() && !choice.contains(char::is_whitespace), "usage: /answer <QUESTION_ID> --choice <ID>");
+                ClarificationAnswer::Choice { choice_id: choice.into() }
+            } else { anyhow::bail!("usage: /answer <QUESTION_ID> --choice <ID> | --text <TEXT>"); };
+            Action::AnswerQuestion(id.into(), answer)
+        }
+        "/continue-question" if !argument.is_empty() && !argument.contains(char::is_whitespace) => Action::ContinueQuestion(argument.into()),
+        "/cancel-question" if !argument.is_empty() && !argument.contains(char::is_whitespace) => Action::CancelQuestion(argument.into()),
         "/skills" => Action::Skills,
         "/search" => Action::Search(argument.into()),
         "/inspect" => Action::Inspector,
@@ -70,6 +86,8 @@ pub fn slash_command(input: &str) -> anyhow::Result<Action> {
         "/export" => anyhow::bail!("usage: /export <atropos|openhands|markdown>"),
         "/memory" => anyhow::bail!("usage: /memory <query>"),
         "/resume" => anyhow::bail!("usage: /resume <session_id>"),
+        "/continue-question" => anyhow::bail!("usage: /continue-question <QUESTION_ID>"),
+        "/cancel-question" => anyhow::bail!("usage: /cancel-question <QUESTION_ID>"),
         "/gear" => anyhow::bail!("usage: /gear <low|medium|high|xhigh|max> [flex|standard|fast|ultrafast]"),
         _ => anyhow::bail!("unknown command; use /help"),
     })
@@ -83,6 +101,8 @@ pub struct TuiState {
     pub max_scroll: Cell<Option<u16>>,
     pub dirty: bool, pub busy: bool, pub last_turn_id: Option<String>,
     pub checkpoint: Option<String>, pub verification_status: String, pub active_tool: Option<String>,
+    verification: crate::verification::VerificationView,
+    clarification: crate::clarification::ClarificationView,
     pub checkpoints: Vec<String>,
     pub estimated_savings_usd: f64, pub inspector_visible: bool, pub theme: String, pub tools_expanded: bool,
     pub events_reduced: usize, pub frames_drawn: usize,
@@ -100,6 +120,8 @@ pub struct TuiState {
 impl TuiState {
     pub fn new(target: ModelTarget, cwd: PathBuf, worktree: Option<PathBuf>, session_id: String) -> Self {
         Self {
+            verification: crate::verification::VerificationView::new(&session_id),
+            clarification: crate::clarification::ClarificationView::new(&session_id),
             target, cwd, worktree, session_id, transcript: Vec::new(), composer: String::new(),
             pending_approvals: VecDeque::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0,
             cost_usd: 0.0, thinking_visible: false, scroll: 0, max_scroll: Cell::new(None),
@@ -111,6 +133,20 @@ impl TuiState {
         }
     }
     pub fn cache_hit_percent(&self) -> f64 { if self.input_tokens == 0 { 0.0 } else { (self.cached_tokens as f64 / self.input_tokens as f64 * 100.0).clamp(0.0, 100.0) } }
+    /// Session switches and undo must clear the old result before new events arrive.
+    pub fn clear_verification(&mut self) {
+        self.verification = crate::verification::VerificationView::new(&self.session_id);
+        self.verification_status = "not recorded".into();
+        self.dirty = true;
+    }
+    pub fn current_clarification(&self) -> Option<&ClarificationQuestion> { self.clarification.current() }
+    pub(crate) fn hydrate_clarification(&mut self, question: Option<ClarificationQuestion>) -> anyhow::Result<()> {
+        self.clarification = crate::clarification::ClarificationView::new(&self.session_id);
+        self.clarification.hydrate(question)?;
+        if let Some(question) = self.clarification.current() { self.push(SegmentKind::Notice, crate::clarification::render_question(question)); }
+        self.dirty = true;
+        Ok(())
+    }
     pub fn push(&mut self, kind: SegmentKind, text: impl AsRef<str>) {
         let text = text.as_ref();
         if let Some(last) = self.transcript.last_mut().filter(|last| last.kind == kind && matches!(kind, SegmentKind::Text | SegmentKind::Thinking)) { last.text.push_str(text); }
@@ -119,8 +155,20 @@ impl TuiState {
     }
     pub fn reduce(&mut self, event: HarnessEvent) {
         self.events_reduced += 1;
+        if let Some(text) = self.clarification.observe(&event) { self.push(SegmentKind::Notice, text); }
+        let had_result = self.verification.current().is_some();
+        self.verification.set_session(&self.session_id);
+        if let Some(report) = self.verification.observe(&event) {
+            self.verification_status = report.summary;
+            self.push(SegmentKind::Notice, report.text);
+        } else if had_result && self.verification.current().is_none() {
+            self.verification_status = "not recorded".into();
+        }
         match event {
-            HarnessEvent::SessionStarted { session_id, cwd, .. } => { self.session_id = session_id; self.cwd = cwd; }
+            HarnessEvent::SessionStarted { session_id, cwd, .. } => {
+                if session_id != self.session_id { self.session_id = session_id; let _ = self.hydrate_clarification(None); }
+                self.cwd = cwd; self.clear_verification();
+            }
             HarnessEvent::StreamDelta { delta, .. } => match delta {
                 StreamDelta::TextDelta { delta } => self.push(SegmentKind::Text, delta),
                 StreamDelta::ThinkingDelta { delta, .. } => self.push(SegmentKind::Thinking, delta),
@@ -149,8 +197,10 @@ impl TuiState {
             HarnessEvent::ToolCompleted { tool_name, is_error, duration_ms, .. } => { self.active_tool = None; self.push(SegmentKind::Tool, format!("[{} {tool_name} {duration_ms}ms]\n", if is_error { "failed" } else { "done" })); },
             HarnessEvent::ApprovalQueued { request, .. } => { if !self.pending_approvals.iter().any(|r| r.id == request.id) { self.pending_approvals.push_back(request); } }
             HarnessEvent::ApprovalResolved { request_id, .. } => self.pending_approvals.retain(|r| r.id != request_id),
-            HarnessEvent::Notice { message, .. } => self.push(SegmentKind::Notice, format!("{message}\n")),
-            HarnessEvent::VerificationFailed { reason, .. } => { self.verification_status = "failed".into(); self.push(SegmentKind::Notice, format!("Verification blocked: {reason}\n")); },
+            HarnessEvent::Notice { message, .. } => {
+                if !crate::verification::is_verification_notice(&message) && !crate::clarification::is_notice(&message) { self.push(SegmentKind::Notice, format!("{message}\n")); }
+            }
+            HarnessEvent::VerificationFailed { .. } => {}
             HarnessEvent::CheckpointCreated { turn_id, shadow_commit_sha, .. } => { self.last_turn_id = Some(turn_id); self.checkpoint = Some(shadow_commit_sha.clone()); if self.checkpoints.last() != Some(&shadow_commit_sha) { self.checkpoints.push(shadow_commit_sha); } self.verification_status = "checkpointed".into(); },
         }
         self.dirty = true;
@@ -398,6 +448,10 @@ impl TuiState {
                 if input.starts_with('/') {
                     match slash_command(&input) { Ok(action) => { self.composer.clear(); self.cursor_from_end = 0; return Some(action); }, Err(error) => self.push(SegmentKind::Notice, format!("{error}\n")) }
                 } else if !self.busy {
+                    if self.current_clarification().is_some_and(crate::clarification::outstanding) {
+                        self.push(SegmentKind::Notice, "A durable question is outstanding. Use /question, /answer, /continue-question or /cancel-question.\n");
+                        return None;
+                    }
                     self.push_history(input.clone());
                     self.composer.clear();
                     self.cursor_from_end = 0;

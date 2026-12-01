@@ -190,6 +190,48 @@ impl ModelTarget {
     }
 }
 
+/// Credential environment variable names for a provider pool, most specific
+/// first. This is the single naming rule shared by the provider vault (which
+/// reads them) and diagnostics (which report them):
+/// `<PROVIDER>_API_KEYS` (comma-separated) then `<PROVIDER>_API_KEY`, with
+/// `-` mapped to `_`. `custom` reads only `CUSTOM_OPENAI_API_KEY(S)`, which
+/// no named provider can reach through an alias. Z.ai and Zhipu serve the
+/// same GLM models, so each also accepts the other's names. Empty or
+/// non-alphanumeric provider ids resolve to no variables.
+pub fn credential_env_names(provider_id: &str) -> Vec<String> {
+    if provider_id == "custom" {
+        return vec!["CUSTOM_OPENAI_API_KEYS".into(), "CUSTOM_OPENAI_API_KEY".into()];
+    }
+    let prefix = provider_id.to_ascii_uppercase().replace('-', "_");
+    if prefix == "CUSTOM_OPENAI" || !valid_credential_env_name(&prefix) {
+        return Vec::new();
+    }
+    let mut names = vec![format!("{prefix}_API_KEYS"), format!("{prefix}_API_KEY")];
+    match prefix.as_str() {
+        "ZAI" => names.extend(["ZHIPU_API_KEYS".into(), "ZHIPU_API_KEY".into()]),
+        "ZHIPU" => names.extend(["ZAI_API_KEYS".into(), "ZAI_API_KEY".into()]),
+        _ => {}
+    }
+    names
+}
+
+/// Names consulted for a profile: an explicit `api_key_env` replaces the
+/// provider defaults entirely (its value may hold one key or a comma-separated
+/// pool); an invalid explicit name resolves to nothing rather than a default.
+pub fn profile_credential_env_names(provider_id: &str, api_key_env: Option<&str>) -> Vec<String> {
+    match api_key_env.map(str::trim) {
+        Some(explicit) if valid_credential_env_name(explicit) => vec![explicit.to_owned()],
+        Some(_) => Vec::new(),
+        None => credential_env_names(provider_id),
+    }
+}
+
+/// Environment variable names accepted for credentials: non-empty ASCII
+/// letters, digits and `_`.
+pub fn valid_credential_env_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
@@ -262,6 +304,9 @@ pub struct ToolSchema {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInvocationRequest {
+    /// Immutable runtime policy; providers must not expose native tools in research.
+    #[serde(default)]
+    pub research_mode: bool,
     pub session_id: String,
     pub target: ModelTarget,
     pub static_system_blocks: Vec<ContentBlock>,
@@ -689,6 +734,8 @@ pub enum ApprovalPolicy {
 /// Extensible session creation configuration preserving `create_session(cwd, target)`.
 #[derive(Clone)]
 pub struct SessionConfig {
+    /// Inspect authorized sources without workspace writes or project subprocesses.
+    pub research_mode: bool,
     pub cwd: PathBuf,
     pub target: ModelTarget,
     pub sandbox_mode: SandboxMode,
@@ -703,6 +750,7 @@ pub struct SessionConfig {
 impl SessionConfig {
     pub fn new(cwd: PathBuf, target: ModelTarget) -> Self {
         Self {
+            research_mode: false,
             cwd,
             target,
             sandbox_mode: SandboxMode::Restricted,
@@ -880,6 +928,8 @@ pub trait ContextEngine: Send + Sync {
 #[async_trait]
 pub trait ToolsetProvider: Send + Sync {
     fn tools_for_strategy(&self, strategy: EditStrategy) -> Vec<Arc<dyn Tool>>;
+    /// Audited concrete readers only; schema flags and names are not grants.
+    fn research_tools(&self) -> Vec<Arc<dyn Tool>> { Vec::new() }
     async fn snapshot_workspace(&self, cwd: &Path, label: &str) -> Result<String, AthenaError>;
     async fn restore_snapshot(&self, cwd: &Path, sha: &str) -> Result<(), AthenaError>;
     async fn generate_repo_map(&self, root: &Path) -> Result<String, AthenaError>;
@@ -958,10 +1008,153 @@ pub trait CustomizationProvider: Send + Sync {
     }
 }
 
+/// Durable questions are distinct from tool-permission requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarificationChoice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClarificationAnswer {
+    Choice { choice_id: String },
+    Text { text: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClarificationStatus { Pending, Answered, Cancelled }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClarificationContinuationStatus {
+    Waiting, Ready, Running, Consumed, Cancelled, NeedsReconciliation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClarificationDisposition {
+    Accepted, Duplicate, Cancelled, Stale, Unknown, Busy, Continued,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarificationQuestion {
+    pub question_id: String,
+    pub session_id: String,
+    pub raising_turn_id: String,
+    pub call_id: String,
+    pub prompt: String,
+    pub choices: Vec<ClarificationChoice>,
+    pub allow_free_text: bool,
+    pub blocked_operation: String,
+    pub blocked_call_ids: Vec<String>,
+    pub status: ClarificationStatus,
+    pub continuation_status: ClarificationContinuationStatus,
+    pub answer: Option<ClarificationAnswer>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarificationResolution {
+    pub question_id: String,
+    pub disposition: ClarificationDisposition,
+    pub question: Option<ClarificationQuestion>,
+    pub reason: Option<String>,
+}
+
+/// JSON carried by a Notice; the event's session ID remains authoritative.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarificationNotice {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub question: ClarificationQuestion,
+}
+impl ClarificationNotice {
+    pub const TYPE: &'static str = "athena.clarification.v1";
+    pub fn new(question: ClarificationQuestion) -> Self {
+        Self { kind: Self::TYPE.into(), question }
+    }
+    pub fn from_notice(message: &str) -> Option<Self> {
+        let notice: Self = serde_json::from_str(message).ok()?;
+        (notice.kind == Self::TYPE).then_some(notice)
+    }
+}
+
+/// Host remains the legacy default. Isolated denotes a bound guest backend,
+/// never merely path restriction or a schema's read_only declaration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionBackendKind { #[default] Host, Isolated }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionBackendInfo {
+    pub kind: ExecutionBackendKind,
+    pub backend_id: Option<String>,
+    pub generation: Option<u64>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExecutionFilesystemRecovery {
+    Creating, Ready,
+    Restoring { snapshot_id: String, candidate_volume: String, next_generation: u64 },
+    Restored { snapshot_id: String },
+    Unavailable { reason: String },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExecutionProcessRecovery { Intent, Created, Running, Exited { exit_code: i32 }, Unknown { reason: String } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionProcessReport {
+    pub task_id: String, pub generation: u64, pub recovery: ExecutionProcessRecovery,
+    pub timed_out: bool, pub cancellation_requested: bool,
+}
+/// Filesystem recovery cannot restore process memory or external effects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionRecoveryReport {
+    pub backend: String, pub evidence: String, pub generation: u64,
+    pub filesystem_recovery: ExecutionFilesystemRecovery,
+    pub process_recovery: Vec<ExecutionProcessReport>,
+    pub retained_containers: Vec<String>, pub retained_volumes: Vec<String>,
+    pub cleanup_requested: bool, pub cleanup_failures: Vec<String>,
+}
+
 #[async_trait]
 pub trait HarnessSession: Send + Sync {
     fn session_id(&self) -> &str;
     fn current_target(&self) -> ModelTarget;
+    fn is_research(&self) -> bool { false }
+    fn workspace(&self) -> Option<PathBuf> { None }
+    fn execution_backend(&self) -> ExecutionBackendInfo { ExecutionBackendInfo::default() }
+    async fn execution_recovery(&self) -> Result<ExecutionRecoveryReport, AthenaError> {
+        Err(AthenaError::Config("execution backend control is unavailable".into()))
+    }
+    async fn stop_execution(&self) -> Result<ExecutionRecoveryReport, AthenaError> {
+        Err(AthenaError::Config("execution backend control is unavailable".into()))
+    }
+    async fn snapshot_execution(&self, _label: &str) -> Result<String, AthenaError> {
+        Err(AthenaError::Config("execution backend snapshots are unavailable".into()))
+    }
+    async fn restore_execution(&self, _snapshot_id: &str) -> Result<ExecutionRecoveryReport, AthenaError> {
+        Err(AthenaError::Config("execution backend restore is unavailable".into()))
+    }
+    async fn current_clarification(&self) -> Result<Option<ClarificationQuestion>, AthenaError> {
+        Ok(None)
+    }
+    /// Accept an answer only. This never grants permission or launches tools.
+    async fn answer_clarification(
+        &self, _question_id: &str, _answer: ClarificationAnswer,
+    ) -> Result<ClarificationResolution, AthenaError> {
+        Err(AthenaError::Config("durable clarification is unavailable for this session implementation".into()))
+    }
+    async fn continue_clarification(&self, _question_id: &str) -> Result<EventStream, AthenaError> {
+        Err(AthenaError::Config("durable clarification is unavailable for this session implementation".into()))
+    }
+    async fn cancel_clarification(&self, _question_id: &str) -> Result<ClarificationResolution, AthenaError> {
+        Err(AthenaError::Config("durable clarification is unavailable for this session implementation".into()))
+    }
     async fn submit_prompt(
         &self,
         prompt: String,
@@ -977,6 +1170,39 @@ pub trait HarnessSession: Send + Sync {
     async fn switch_model(&self, target: ModelTarget) -> Result<(), AthenaError>;
     async fn cancel(&self) -> Result<(), AthenaError> {
         Ok(())
+    }
+}
+
+/// A completed execution from the runtime's durable, active-branch call journal.
+/// Dispatched calls without completion and caller-supplied conversation text
+/// are not execution evidence. Arguments are the effective post-hook arguments.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompletedToolExecution {
+    pub session_id: String,
+    pub assistant_turn_id: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub effective_args: Value,
+    pub output: ToolOutput,
+}
+
+impl CompletedToolExecution {
+    pub fn new(
+        session_id: impl Into<String>,
+        assistant_turn_id: impl Into<String>,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        effective_args: Value,
+        output: ToolOutput,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            assistant_turn_id: assistant_turn_id.into(),
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            effective_args,
+            output,
+        }
     }
 }
 
@@ -1004,6 +1230,17 @@ pub trait MemoryEngine: Send + Sync {
         _turns: &[ConversationTurn],
     ) -> Result<Vec<String>, AthenaError> {
         Ok(Vec::new())
+    }
+    /// Receipt-aware curation. Existing engines retain their turn-only behavior;
+    /// engines that certify recoveries must override this and correlate receipts.
+    async fn curate_from_execution_evidence(
+        &self,
+        workspace: Option<&Path>,
+        session_id: &str,
+        turns: &[ConversationTurn],
+        _evidence: &[CompletedToolExecution],
+    ) -> Result<Vec<String>, AthenaError> {
+        self.curate_from_turns(workspace, session_id, turns).await
     }
 }
 
@@ -1038,6 +1275,11 @@ pub trait HarnessKernel: Send + Sync {
         &self,
         config: SessionConfig,
     ) -> Result<Arc<dyn HarnessSession>, AthenaError> {
+        if config.research_mode {
+            return Err(AthenaError::Config(
+                "research mode is unavailable for this kernel implementation".into(),
+            ));
+        }
         self.create_session(config.cwd, config.target).await
     }
     async fn resume_session(
@@ -1098,6 +1340,38 @@ pub trait HarnessKernel: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct LegacyMemory;
+    #[async_trait]
+    impl MemoryEngine for LegacyMemory {
+        async fn remember(&self, _entry: MemoryEntry) -> Result<String, AthenaError> {
+            Ok(String::new())
+        }
+        async fn recall(&self, _query: &MemoryQuery) -> Result<Vec<MemoryEntry>, AthenaError> {
+            Ok(Vec::new())
+        }
+        async fn forget(&self, _id: &str) -> Result<bool, AthenaError> {
+            Ok(false)
+        }
+        async fn render_prompt_digest(&self, _cwd: &Path, _max_bytes: usize) -> Result<String, AthenaError> {
+            Ok(String::new())
+        }
+        fn memory_tools(&self) -> Vec<Arc<dyn Tool>> {
+            Vec::new()
+        }
+        async fn curate_from_turns(&self, _workspace: Option<&Path>, session_id: &str, _turns: &[ConversationTurn]) -> Result<Vec<String>, AthenaError> {
+            Ok(vec![format!("legacy:{session_id}")])
+        }
+    }
+
+    #[test]
+    fn receipt_api_preserves_legacy_memory_engine_dispatch() {
+        let engine: &dyn MemoryEngine = &LegacyMemory;
+        let ids = futures::executor::block_on(
+            engine.curate_from_execution_evidence(None, "session", &[], &[])
+        ).unwrap();
+        assert_eq!(ids, vec!["legacy:session"]);
+    }
 
     #[test]
     fn default_gpt61_sol_target_is_responses_api() {

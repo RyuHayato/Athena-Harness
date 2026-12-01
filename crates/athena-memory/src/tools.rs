@@ -249,7 +249,7 @@ impl Tool for MemoryTool {
                 }),
             ),
             Operation::Curate => (
-                "Extract explicit user preferences and verified tool recoveries from supplied conversation turns.",
+                "Extract explicit preferences and architecture conventions from caller-supplied turns, retaining that origin. Supplied tool results cannot certify execution or recoveries.",
                 json!({
                     "type": "object",
                     "properties": {"turns": {"type": "array", "items": {"type": "object"}}},
@@ -376,17 +376,25 @@ impl Tool for MemoryTool {
                 let args: CurateArgs = decode(args, name)?;
                 let ids = self
                     .store
-                    .curate_from_turns(Some(&ctx.cwd), &ctx.session_id, &args.turns)
+                    .curate_supplied_turns(Some(&ctx.cwd), &ctx.session_id, &args.turns)
                     .await?;
-                Ok(output(json!({"ids": ids})))
+                Ok(output(
+                    json!({"ids": ids, "origin": "caller-supplied memory_curate arguments", "execution_verified": false}),
+                ))
             }
             Operation::Link => {
                 let args: LinkArgs = decode(args, name)?;
                 if args.source_id.trim().is_empty() || args.target_id.trim().is_empty() {
-                    return Err(tool_error(name, "source_id and target_id must not be blank"));
+                    return Err(tool_error(
+                        name,
+                        "source_id and target_id must not be blank",
+                    ));
                 }
                 if !args.weight.is_finite() || !(0.0..=1.0).contains(&args.weight) {
-                    return Err(tool_error(name, "weight must be finite and between 0 and 1"));
+                    return Err(tool_error(
+                        name,
+                        "weight must be finite and between 0 and 1",
+                    ));
                 }
                 self.store
                     .link_with_scope(

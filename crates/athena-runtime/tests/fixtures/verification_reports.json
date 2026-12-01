@@ -1,0 +1,886 @@
+{
+  "schema": "athena.verification_surface_examples.v1",
+  "notes": [
+    "Existing HarnessEvent and ConversationTurn envelopes only. Notice.message is a JSON string, never a nested event.",
+    "not_run means no matching requested command receipt. An unrelated observed command cannot satisfy it.",
+    "Legacy Verification passed. means protected-file integrity only; never project-check success."
+  ],
+  "examples": [
+    {
+      "name": "failed",
+      "turns": [
+        {
+          "id": "user-1",
+          "parent_id": null,
+          "role": "user",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Verify using `echo PASS; exit 7`."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "assistant-1",
+          "parent_id": "user-1",
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "tool_use",
+              "id": "check-failed",
+              "name": "shell",
+              "args": {
+                "command": "echo PASS; exit 7"
+              }
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "result-1",
+          "parent_id": "assistant-1",
+          "role": "tool",
+          "blocks": [
+            {
+              "type": "tool_result",
+              "tool_call_id": "check-failed",
+              "tool_name": "shell",
+              "content": "PASS\n[process status: failed; exit_code: 7]",
+              "is_error": true
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "final-1",
+          "parent_id": "result-1",
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Done."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        }
+      ],
+      "events": [
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "user-1",
+            "parent_id": null,
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Verify using `echo PASS; exit 7`."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "assistant-1",
+            "parent_id": "user-1",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "tool_use",
+                "id": "check-failed",
+                "name": "shell",
+                "args": {
+                  "command": "echo PASS; exit 7"
+                }
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "result-1",
+            "parent_id": "assistant-1",
+            "role": "tool",
+            "blocks": [
+              {
+                "type": "tool_result",
+                "tool_call_id": "check-failed",
+                "tool_name": "shell",
+                "content": "PASS\n[process status: failed; exit_code: 7]",
+                "is_error": true
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "final-1",
+            "parent_id": "result-1",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Done."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "Verification passed.",
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "{\"type\":\"athena.verification_report.v1\",\"turn_id\":\"final-1\",\"project_checks\":[{\"identity\":\"echo PASS; exit 7\",\"source\":\"task\",\"command\":\"echo PASS; exit 7\",\"cwd\":\"D:\\\\project\",\"assistant_turn_id\":\"assistant-1\",\"call_id\":\"check-failed\",\"status\":\"failed\",\"reason\":\"Recorded process exit or output capture indicates failure.\",\"exit_code\":7,\"timed_out\":false,\"pre_existing\":false,\"baseline_call_id\":null}],\"protected_files\":{\"status\":\"passed\",\"reason\":\"Protected-file integrity gate passed; this is not project-check evidence.\"}}",
+          "timestamp": "2026-11-30T00:00:00Z"
+        }
+      ],
+      "report": {
+        "type": "athena.verification_report.v1",
+        "turn_id": "final-1",
+        "project_checks": [
+          {
+            "identity": "echo PASS; exit 7",
+            "source": "task",
+            "command": "echo PASS; exit 7",
+            "cwd": "D:\\project",
+            "assistant_turn_id": "assistant-1",
+            "call_id": "check-failed",
+            "status": "failed",
+            "reason": "Recorded process exit or output capture indicates failure.",
+            "exit_code": 7,
+            "timed_out": false,
+            "pre_existing": false,
+            "baseline_call_id": null
+          }
+        ],
+        "protected_files": {
+          "status": "passed",
+          "reason": "Protected-file integrity gate passed; this is not project-check evidence."
+        }
+      }
+    },
+    {
+      "name": "passed",
+      "turns": [
+        {
+          "id": "user-1",
+          "parent_id": null,
+          "role": "user",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Verify using `echo PASS; exit 0`."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "assistant-1",
+          "parent_id": "user-1",
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "tool_use",
+              "id": "check-passed",
+              "name": "shell",
+              "args": {
+                "command": "echo PASS; exit 0"
+              }
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "result-1",
+          "parent_id": "assistant-1",
+          "role": "tool",
+          "blocks": [
+            {
+              "type": "tool_result",
+              "tool_call_id": "check-passed",
+              "tool_name": "shell",
+              "content": "Process evidence is carried by the runtime receipt.",
+              "is_error": false
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "final-1",
+          "parent_id": "result-1",
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Done."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        }
+      ],
+      "events": [
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "user-1",
+            "parent_id": null,
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Verify using `echo PASS; exit 0`."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "assistant-1",
+            "parent_id": "user-1",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "tool_use",
+                "id": "check-passed",
+                "name": "shell",
+                "args": {
+                  "command": "echo PASS; exit 0"
+                }
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "result-1",
+            "parent_id": "assistant-1",
+            "role": "tool",
+            "blocks": [
+              {
+                "type": "tool_result",
+                "tool_call_id": "check-passed",
+                "tool_name": "shell",
+                "content": "Process evidence is carried by the runtime receipt.",
+                "is_error": false
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "final-1",
+            "parent_id": "result-1",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Done."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "Verification passed.",
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "{\"type\":\"athena.verification_report.v1\",\"turn_id\":\"final-1\",\"project_checks\":[{\"identity\":\"echo PASS; exit 0\",\"source\":\"task\",\"command\":\"echo PASS; exit 0\",\"cwd\":\"D:\\\\project\",\"assistant_turn_id\":\"assistant-1\",\"call_id\":\"check-passed\",\"status\":\"passed\",\"reason\":\"Recorded process exited successfully with exit code 0.\",\"exit_code\":0,\"timed_out\":false,\"pre_existing\":false,\"baseline_call_id\":null}],\"protected_files\":{\"status\":\"passed\",\"reason\":\"Protected-file integrity gate passed; this is not project-check evidence.\"}}",
+          "timestamp": "2026-11-30T00:00:00Z"
+        }
+      ],
+      "report": {
+        "type": "athena.verification_report.v1",
+        "turn_id": "final-1",
+        "project_checks": [
+          {
+            "identity": "echo PASS; exit 0",
+            "source": "task",
+            "command": "echo PASS; exit 0",
+            "cwd": "D:\\project",
+            "assistant_turn_id": "assistant-1",
+            "call_id": "check-passed",
+            "status": "passed",
+            "reason": "Recorded process exited successfully with exit code 0.",
+            "exit_code": 0,
+            "timed_out": false,
+            "pre_existing": false,
+            "baseline_call_id": null
+          }
+        ],
+        "protected_files": {
+          "status": "passed",
+          "reason": "Protected-file integrity gate passed; this is not project-check evidence."
+        }
+      }
+    },
+    {
+      "name": "blocked",
+      "turns": [
+        {
+          "id": "user-1",
+          "parent_id": null,
+          "role": "user",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Verify using `echo PASS; exit 0`."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "assistant-1",
+          "parent_id": "user-1",
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "tool_use",
+              "id": "check-blocked",
+              "name": "shell",
+              "args": {
+                "command": "echo PASS; exit 0"
+              }
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "result-1",
+          "parent_id": "assistant-1",
+          "role": "tool",
+          "blocks": [
+            {
+              "type": "tool_result",
+              "tool_call_id": "check-blocked",
+              "tool_name": "shell",
+              "content": "Process evidence is carried by the runtime receipt.",
+              "is_error": true
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "final-1",
+          "parent_id": "result-1",
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Done."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        }
+      ],
+      "events": [
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "user-1",
+            "parent_id": null,
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Verify using `echo PASS; exit 0`."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "assistant-1",
+            "parent_id": "user-1",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "tool_use",
+                "id": "check-blocked",
+                "name": "shell",
+                "args": {
+                  "command": "echo PASS; exit 0"
+                }
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "result-1",
+            "parent_id": "assistant-1",
+            "role": "tool",
+            "blocks": [
+              {
+                "type": "tool_result",
+                "tool_call_id": "check-blocked",
+                "tool_name": "shell",
+                "content": "Process evidence is carried by the runtime receipt.",
+                "is_error": true
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "final-1",
+            "parent_id": "result-1",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Done."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "Verification passed.",
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "{\"type\":\"athena.verification_report.v1\",\"turn_id\":\"final-1\",\"project_checks\":[{\"identity\":\"echo PASS; exit 0\",\"source\":\"task\",\"command\":\"echo PASS; exit 0\",\"cwd\":\"D:\\\\project\",\"assistant_turn_id\":\"assistant-1\",\"call_id\":\"check-blocked\",\"status\":\"blocked\",\"reason\":\"Command execution was denied.\",\"exit_code\":null,\"timed_out\":null,\"pre_existing\":false,\"baseline_call_id\":null}],\"protected_files\":{\"status\":\"passed\",\"reason\":\"Protected-file integrity gate passed; this is not project-check evidence.\"}}",
+          "timestamp": "2026-11-30T00:00:00Z"
+        }
+      ],
+      "report": {
+        "type": "athena.verification_report.v1",
+        "turn_id": "final-1",
+        "project_checks": [
+          {
+            "identity": "echo PASS; exit 0",
+            "source": "task",
+            "command": "echo PASS; exit 0",
+            "cwd": "D:\\project",
+            "assistant_turn_id": "assistant-1",
+            "call_id": "check-blocked",
+            "status": "blocked",
+            "reason": "Command execution was denied.",
+            "exit_code": null,
+            "timed_out": null,
+            "pre_existing": false,
+            "baseline_call_id": null
+          }
+        ],
+        "protected_files": {
+          "status": "passed",
+          "reason": "Protected-file integrity gate passed; this is not project-check evidence."
+        }
+      }
+    },
+    {
+      "name": "unavailable",
+      "turns": [
+        {
+          "id": "user-1",
+          "parent_id": null,
+          "role": "user",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Verify using `echo PASS; exit 0`."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "assistant-1",
+          "parent_id": "user-1",
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "tool_use",
+              "id": "check-unavailable",
+              "name": "shell",
+              "args": {
+                "command": "echo PASS; exit 0"
+              }
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "result-1",
+          "parent_id": "assistant-1",
+          "role": "tool",
+          "blocks": [
+            {
+              "type": "tool_result",
+              "tool_call_id": "check-unavailable",
+              "tool_name": "shell",
+              "content": "Process evidence is carried by the runtime receipt.",
+              "is_error": true
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "final-1",
+          "parent_id": "result-1",
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Done."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        }
+      ],
+      "events": [
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "user-1",
+            "parent_id": null,
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Verify using `echo PASS; exit 0`."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "assistant-1",
+            "parent_id": "user-1",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "tool_use",
+                "id": "check-unavailable",
+                "name": "shell",
+                "args": {
+                  "command": "echo PASS; exit 0"
+                }
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "result-1",
+            "parent_id": "assistant-1",
+            "role": "tool",
+            "blocks": [
+              {
+                "type": "tool_result",
+                "tool_call_id": "check-unavailable",
+                "tool_name": "shell",
+                "content": "Process evidence is carried by the runtime receipt.",
+                "is_error": true
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "final-1",
+            "parent_id": "result-1",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Done."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "Verification passed.",
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "{\"type\":\"athena.verification_report.v1\",\"turn_id\":\"final-1\",\"project_checks\":[{\"identity\":\"echo PASS; exit 0\",\"source\":\"task\",\"command\":\"echo PASS; exit 0\",\"cwd\":\"D:\\\\project\",\"assistant_turn_id\":\"assistant-1\",\"call_id\":\"check-unavailable\",\"status\":\"unavailable\",\"reason\":\"Requested tool was unavailable.\",\"exit_code\":null,\"timed_out\":null,\"pre_existing\":false,\"baseline_call_id\":null}],\"protected_files\":{\"status\":\"passed\",\"reason\":\"Protected-file integrity gate passed; this is not project-check evidence.\"}}",
+          "timestamp": "2026-11-30T00:00:00Z"
+        }
+      ],
+      "report": {
+        "type": "athena.verification_report.v1",
+        "turn_id": "final-1",
+        "project_checks": [
+          {
+            "identity": "echo PASS; exit 0",
+            "source": "task",
+            "command": "echo PASS; exit 0",
+            "cwd": "D:\\project",
+            "assistant_turn_id": "assistant-1",
+            "call_id": "check-unavailable",
+            "status": "unavailable",
+            "reason": "Requested tool was unavailable.",
+            "exit_code": null,
+            "timed_out": null,
+            "pre_existing": false,
+            "baseline_call_id": null
+          }
+        ],
+        "protected_files": {
+          "status": "passed",
+          "reason": "Protected-file integrity gate passed; this is not project-check evidence."
+        }
+      }
+    },
+    {
+      "name": "not_run",
+      "turns": [
+        {
+          "id": "user-1",
+          "parent_id": null,
+          "role": "user",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Verify using `cargo test --locked --offline`."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        },
+        {
+          "id": "final-1",
+          "parent_id": "user-1",
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Done."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        }
+      ],
+      "events": [
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "user-1",
+            "parent_id": null,
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Verify using `cargo test --locked --offline`."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "final-1",
+            "parent_id": "user-1",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Done."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "Verification passed.",
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "{\"type\":\"athena.verification_report.v1\",\"turn_id\":\"final-1\",\"project_checks\":[{\"identity\":\"cargo test --locked --offline\",\"source\":\"task\",\"command\":\"cargo test --locked --offline\",\"cwd\":\"D:\\\\project\",\"assistant_turn_id\":null,\"call_id\":null,\"status\":\"not_run\",\"reason\":\"No matching recorded command execution.\",\"exit_code\":null,\"timed_out\":null,\"pre_existing\":false,\"baseline_call_id\":null}],\"protected_files\":{\"status\":\"passed\",\"reason\":\"Protected-file integrity gate passed; this is not project-check evidence.\"}}",
+          "timestamp": "2026-11-30T00:00:00Z"
+        }
+      ],
+      "report": {
+        "type": "athena.verification_report.v1",
+        "turn_id": "final-1",
+        "project_checks": [
+          {
+            "identity": "cargo test --locked --offline",
+            "source": "task",
+            "command": "cargo test --locked --offline",
+            "cwd": "D:\\project",
+            "assistant_turn_id": null,
+            "call_id": null,
+            "status": "not_run",
+            "reason": "No matching recorded command execution.",
+            "exit_code": null,
+            "timed_out": null,
+            "pre_existing": false,
+            "baseline_call_id": null
+          }
+        ],
+        "protected_files": {
+          "status": "passed",
+          "reason": "Protected-file integrity gate passed; this is not project-check evidence."
+        }
+      }
+    },
+    {
+      "name": "legacy_integrity_only",
+      "turns": [
+        {
+          "id": "legacy-final",
+          "parent_id": null,
+          "role": "assistant",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Done."
+            }
+          ],
+          "created_at": "2026-11-30T00:00:00Z",
+          "pinned": false
+        }
+      ],
+      "events": [
+        {
+          "type": "turn_appended",
+          "session_id": "example",
+          "turn": {
+            "id": "legacy-final",
+            "parent_id": null,
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Done."
+              }
+            ],
+            "created_at": "2026-11-30T00:00:00Z",
+            "pinned": false
+          },
+          "timestamp": "2026-11-30T00:00:00Z"
+        },
+        {
+          "type": "notice",
+          "session_id": "example",
+          "message": "Verification passed.",
+          "timestamp": "2026-11-30T00:00:00Z"
+        }
+      ],
+      "expected_project_check_status": "not_run",
+      "expected_protected_file_status": "passed"
+    }
+  ]
+}
+

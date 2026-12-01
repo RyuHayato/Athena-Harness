@@ -26,6 +26,7 @@ pub mod arena;
 pub mod extended_grader;
 pub mod grader;
 pub mod metrics;
+pub mod paired_experiment;
 pub mod recorder;
 pub mod runner;
 pub mod sandbox;

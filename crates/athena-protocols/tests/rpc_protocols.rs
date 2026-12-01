@@ -58,7 +58,8 @@ impl HarnessKernel for ExtensionKernel {
     async fn run_swarm(&self, _: PathBuf, specs: Vec<SubagentSpec>, _: usize) -> Result<Vec<SubagentResult>, AthenaError> {
         Ok(specs.into_iter().map(|spec| SubagentResult { slug: spec.slug, session_id: "child".into(), worktree_path: None, branch: None, final_response: "ok".into(), diff_summary: "clean".into(), succeeded: true, error: None }).collect())
     }
-    async fn export_trajectory(&self, id: &str, format: TrajectoryFormat) -> Result<String, AthenaError> { Ok(format!("{id}:{format:?}")) }
+    async fn export_trajectory(&self, id: &str, format: TrajectoryFormat) -> Result<String, AthenaError> { Ok(format!("raw:{id}:{format:?}")) }
+    async fn export_trajectory_redacted(&self, id: &str, format: TrajectoryFormat) -> Result<String, AthenaError> { Ok(format!("{id}:{format:?}")) }
     async fn discover_models(&self, _: Option<&str>) -> Result<Vec<DiscoveredModel>, AthenaError> {
         Ok(vec![DiscoveredModel { provider_id: "test".into(), model_id: "test-model".into(), wire_protocol: athena_contract::WireProtocol::OpenaiResponses, context_window: Some(100), supports_tools: Some(true) }])
     }
@@ -84,6 +85,7 @@ async fn rpc_wave2_tools_call_swarm_export_and_model_discovery() {
     let responses: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     let find = |id| responses.iter().find(|response| response["id"] == id).unwrap();
     assert_eq!(find(2)["result"]["structuredContent"]["result"][0]["slug"], "one");
-    assert_eq!(find(3)["result"]["structuredContent"]["result"]["trajectory"], "s1:Markdown");
+    assert_eq!(find(3)["result"]["structuredContent"]["result"]["trajectory"], "s1:Markdown", "MCP must use the redacted export, never the raw audit trail");
+    assert_eq!(find(3)["result"]["structuredContent"]["result"]["redacted"], true);
     assert_eq!(find(4)["result"]["structuredContent"]["result"][0]["model_id"], "test-model");
 }

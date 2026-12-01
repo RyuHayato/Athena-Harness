@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 pub struct CacheTtlPolicy {
     /// Idle gap (seconds) at or beyond which static prefixes are assumed cold.
     pub idle_cadence_secs: u64,
-    /// Static system + tool-digest blocks while the session stays active.
+    /// Static instruction blocks while the session stays active.
     pub active_static_ttl: CacheControl,
     /// Static blocks after the session idled past the cadence.
     pub idle_static_ttl: CacheControl,
@@ -103,11 +103,6 @@ pub fn assemble_request_with_cache_ttl(
             serde_json::to_string(tool).expect("tool schemas serialize to JSON"),
         )
     });
-    let core_tools: Vec<_> = tools
-        .iter()
-        .filter(|tool| !(target.supports_deferred_tools && tool.defer_loading))
-        .collect();
-    let digest = serde_json::to_string(&core_tools).expect("tool schemas serialize to JSON");
     let anthropic = target.wire_protocol == WireProtocol::AnthropicMessages;
     // An empty instruction payload must never emit an empty `system[0]` text
     // block: Anthropic rejects blank text content outright.
@@ -115,15 +110,13 @@ pub fn assemble_request_with_cache_ttl(
     if !system_instructions.trim().is_empty() {
         static_system_blocks.push(ContentBlock::Text {
             text: system_instructions.to_owned(),
-            // The digest breakpoint also caches all preceding instructions.
-            // Reserve marker slots for tool definitions and a tagged turn.
-            cache_control: None,
+            // Schemas travel in `tools`. Text-only transports project them at
+            // their boundary; repeating their JSON here duplicates every
+            // declaration on native transports and on the SDK bridge. Keep
+            // the static-prefix breakpoint on the instructions themselves.
+            cache_control: anthropic.then_some(static_ttl),
         });
     }
-    static_system_blocks.push(ContentBlock::Text {
-        text: format!("Core tool digest (deterministic JSON):\n{digest}"),
-        cache_control: anthropic.then_some(static_ttl),
-    });
     if !repo_map.is_empty() {
         static_system_blocks.push(ContentBlock::Text {
             text: repo_map.to_owned(),
@@ -131,6 +124,7 @@ pub fn assemble_request_with_cache_ttl(
         });
     }
     ModelInvocationRequest {
+        research_mode: false,
         session_id: session_id.to_owned(),
         target: target.clone(),
         static_system_blocks,

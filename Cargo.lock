@@ -129,6 +129,7 @@ name = "athena-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "athena-cli",
  "athena-context",
  "athena-contract",
@@ -139,6 +140,7 @@ dependencies = [
  "athena-runtime",
  "athena-tools",
  "dirs",
+ "serde_json",
  "tokio",
 ]
 

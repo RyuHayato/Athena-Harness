@@ -100,18 +100,21 @@ impl SessionState {
     }
 
     fn cumulative_usage(&self) -> (u64, Option<f64>) {
-        let (tokens, known_cost) = self.telemetry_by_target.values().fold(
-            (0u64, 0.0f64),
-            |(tokens, cost), telemetry| {
-                (
-                    tokens
-                        .saturating_add(telemetry.input_tokens)
-                        .saturating_add(telemetry.output_tokens),
-                    finite_saturating_add(cost, telemetry.cost_usd),
-                )
-            },
-        );
-        (tokens, (self.unpriced_usage_records == 0).then_some(known_cost))
+        let (tokens, known_cost) =
+            self.telemetry_by_target
+                .values()
+                .fold((0u64, 0.0f64), |(tokens, cost), telemetry| {
+                    (
+                        tokens
+                            .saturating_add(telemetry.input_tokens)
+                            .saturating_add(telemetry.output_tokens),
+                        finite_saturating_add(cost, telemetry.cost_usd),
+                    )
+                });
+        (
+            tokens,
+            (self.unpriced_usage_records == 0).then_some(known_cost),
+        )
     }
 
     fn turns_since_compaction(&self) -> usize {
@@ -163,9 +166,8 @@ impl SessionState {
             .map(|(index, turn)| (turn.id.as_str(), index))
             .collect();
         // Only boundaries the current protocol can replay natively may hide
-        // their folded originals: signed compaction blocks round-trip on both
-        // stateful wires, while OpenAI's encrypted reasoning state is opaque
-        // to Anthropic and must keep restoring its originals.
+        // their folded originals. Foreign signatures and readable summaries
+        // are portable context, not native state that can replace history.
         let consumable: BTreeSet<usize> = self
             .turns
             .iter()
@@ -206,14 +208,31 @@ impl SessionState {
 }
 
 /// True when the boundary's opaque state replays natively on this protocol,
-/// so hiding its folded originals is safe. OpenAI encrypted reasoning state is
-/// unreadable on Anthropic; signed compaction blocks round-trip on both.
+/// so hiding its folded originals is safe. A foreign state block travels as
+/// portable text and must retain the archival turns it cannot decrypt.
 fn boundary_replays_natively(turn: &ConversationTurn, wire_protocol: Option<WireProtocol>) -> bool {
     match (turn.blocks.first(), wire_protocol) {
         (
-            Some(ContentBlock::EncryptedReasoning { .. } | ContentBlock::Compaction { .. }),
+            Some(ContentBlock::EncryptedReasoning { encrypted_content }),
             Some(WireProtocol::OpenaiResponses),
-        ) => true,
+        ) => !encrypted_content.starts_with("anthropic_redacted:"),
+        (
+            Some(ContentBlock::Compaction {
+                payload,
+                signature: None,
+            }),
+            Some(WireProtocol::OpenaiResponses),
+        ) => {
+            let opaque = |item: &Value| {
+                matches!(item["type"].as_str(), Some("reasoning" | "compaction"))
+                    && item["encrypted_content"].is_string()
+            };
+            serde_json::from_str::<Value>(payload).is_ok_and(|value| {
+                value
+                    .as_array()
+                    .map_or_else(|| opaque(&value), |items| items.iter().any(opaque))
+            })
+        }
         (
             Some(ContentBlock::Compaction {
                 signature: Some(signature),
@@ -485,9 +504,7 @@ impl ContextStore {
         // Observed inter-request idle gap drives adaptive Anthropic cache
         // TTL selection for the static prefix.
         let now = Utc::now();
-        let idle_gap_secs = state
-            .last_request_at
-            .map(|last| (now - last).num_seconds());
+        let idle_gap_secs = state.last_request_at.map(|last| (now - last).num_seconds());
         state.last_request_at = Some(now);
         (state.projected_turns(), idle_gap_secs)
     }
@@ -560,9 +577,7 @@ pub(crate) fn expand_tool_pairs(
             .flat_map(|turn| turn.blocks.iter())
             .filter_map(|block| match block {
                 ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
-                ContentBlock::ToolResult {
-                    tool_call_id, ..
-                } => Some(tool_call_id.as_str()),
+                ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
                 _ => None,
             })
             .collect();
@@ -573,9 +588,9 @@ pub(crate) fn expand_tool_pairs(
             }
             let paired = turn.blocks.iter().any(|block| match block {
                 ContentBlock::ToolUse { id, .. } => touched_calls.contains(id.as_str()),
-                ContentBlock::ToolResult {
-                    tool_call_id, ..
-                } => touched_calls.contains(tool_call_id.as_str()),
+                ContentBlock::ToolResult { tool_call_id, .. } => {
+                    touched_calls.contains(tool_call_id.as_str())
+                }
                 _ => false,
             });
             if paired {
@@ -1022,8 +1037,7 @@ fn inspect(state: &SessionState) -> Value {
         .max_session_cost_usd
         .filter(|limit| limit.is_finite() && *limit >= 0.0);
     let session_cost = (state.unpriced_usage_records == 0).then_some(session_cost);
-    let cost_exceeded = max_cost
-        .is_some_and(|limit| session_cost.is_none_or(|cost| cost > limit));
+    let cost_exceeded = max_cost.is_some_and(|limit| session_cost.is_none_or(|cost| cost > limit));
     let tokens_exceeded = policy
         .max_session_tokens
         .is_some_and(|limit| session_tokens > u128::from(limit));

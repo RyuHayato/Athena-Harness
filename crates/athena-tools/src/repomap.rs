@@ -5,6 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
+mod pagination;
+pub use pagination::{glob_search_page, grep_search_page, SearchPage};
+
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GREP_BYTES: usize = 128 * 1024;
 

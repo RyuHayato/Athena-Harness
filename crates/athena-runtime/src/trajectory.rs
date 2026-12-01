@@ -22,6 +22,7 @@ pub(crate) async fn export(
         .session_details(session_id)
         .await?
         .ok_or_else(|| AthenaError::Storage(format!("unknown session {session_id}")))?;
+    ensure_exportable(store, session_id).await?;
     let turns = store.turns(session_id).await?;
     let event_jsonl = store.export_jsonl(session_id).await?;
     let events = event_jsonl
@@ -29,7 +30,10 @@ pub(crate) async fn export(
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str::<EventEnvelope>(line).map(|e| e.event))
         .collect::<Result<Vec<_>, _>>()?;
-    match format {
+    let instructions = crate::project_checks::recorded_project_instructions(&turns, &events);
+    let report = crate::project_checks::collect(store, session_id, &cwd, &turns, &instructions,
+        crate::project_checks::integrity_result(&turns, &events)).await?;
+    let exported = match format {
         TrajectoryFormat::AtroposJsonl => atropos(session_id, &turns, &events),
         TrajectoryFormat::OpenhandsJsonl => openhands(session_id, &turns, &events),
         TrajectoryFormat::Markdown => Ok(markdown(
@@ -39,47 +43,166 @@ pub(crate) async fn export(
             &turns,
             &events,
         )),
+    }?;
+    crate::project_checks::decorate_export(exported, format, session_id, &report)
+}
+
+/// Persisted session policy, not the caller, decides whether a transcript may
+/// leave the store. Research transcripts quote inspected sources and isolated
+/// transcripts describe guest state; neither is exportable through any surface.
+/// Forks and native children inherit the policy row, so they are covered too.
+/// A malformed persisted descriptor fails closed (`session_policy` errors).
+pub(crate) async fn ensure_exportable(store: &EventStore, session_id: &str) -> Result<(), AthenaError> {
+    let policy = store.session_policy(session_id).await?;
+    if policy.research_mode {
+        return Err(AthenaError::Config(
+            "research safety: exporting a research session is unavailable".into(),
+        ));
     }
+    if policy.execution.is_some() {
+        return Err(crate::execution::unavailable("export is unsupported for isolated sessions"));
+    }
+    Ok(())
 }
 
 /// Like [`export`], but with high-confidence credentials redacted so the
-/// export is safe to share outside the workspace audit trail.
+/// export is safe to share outside the workspace audit trail. JSONL formats are
+/// redacted value-by-value, so every line remains valid JSON.
 pub(crate) async fn export_redacted(
     store: &EventStore,
     session_id: &str,
     format: TrajectoryFormat,
 ) -> Result<String, AthenaError> {
     let exported = export(store, session_id, format).await?;
-    Ok(redact_high_confidence_secrets(&exported))
+    match format {
+        TrajectoryFormat::Markdown => Ok(redact_high_confidence_secrets(&exported)),
+        TrajectoryFormat::AtroposJsonl | TrajectoryFormat::OpenhandsJsonl => redact_jsonl(&exported),
+    }
 }
 
-/// Regex replacements for high-confidence credential shapes: `sk-…` API keys,
-/// `ant-api…` tokens, GitHub `ghp_…` personal access tokens, and `AKIA…`
-/// AWS access key ids.
-fn secret_patterns() -> &'static [regex::Regex] {
-    static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
-    PATTERNS.get_or_init(|| {
-        [
-            r"\bsk-[A-Za-z0-9_-]{8,}",
-            r"\bant-api[A-Za-z0-9_-]{6,}",
-            r"\bghp_[A-Za-z0-9]{16,}\b",
-            r"\bAKIA[A-Z0-9]{16}\b",
+const REDACTED: &str = "[REDACTED]";
+const REDACTED_KEY: &str = "[REDACTED PRIVATE KEY]";
+
+/// Credential shapes kept aligned with `athena-memory`'s secret firewall
+/// (`store::reject_secrets`). Each rule rewrites only the secret span; the
+/// replacement never contains characters that a rule (or JSON) treats
+/// specially, so redaction is idempotent and cannot open or close a string.
+struct Rule {
+    pattern: regex::Regex,
+    replace: fn(&regex::Captures<'_>) -> String,
+}
+
+fn rules() -> &'static [Rule] {
+    static RULES: std::sync::OnceLock<Vec<Rule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        let rule = |pattern: &str, replace: fn(&regex::Captures<'_>) -> String| Rule {
+            pattern: regex::Regex::new(pattern).expect("static credential pattern compiles"),
+            replace,
+        };
+        let whole: fn(&regex::Captures<'_>) -> String = |_| REDACTED.to_owned();
+        vec![
+            // PEM private keys: a complete block, then a dangling (truncated) header
+            // with its following base64 lines. Escaped `\n` covers JSON-encoded text.
+            rule(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\[nrt]|[\sA-Za-z0-9+/=:,.-])*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", |_| REDACTED_KEY.to_owned()),
+            rule(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\r?\n|\\r\\n|\\n)+[A-Za-z0-9+/=:, -]+)*", |_| REDACTED_KEY.to_owned()),
+            // scheme://user:password@host keeps the user and host for auditing.
+            rule(r#"\b([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@"'\\]+):([^/\s@"'\\]+)@"#, |c| format!("{}{}:{REDACTED}@", &c[1], &c[2])),
+            rule(r"(?i)\b(authorization\s*:\s*basic\s+)[A-Za-z0-9+/]{8,}={0,2}", |c| format!("{}{REDACTED}", &c[1])),
+            rule(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/-]{11,}=*)", |c| {
+                let token = &c[2];
+                let generic = matches!(token.to_ascii_lowercase().as_str(),
+                    "token" | "tokens" | "authentication" | "authorization" | "credentials" | "header" | "headers");
+                // Prose such as "bearer token-based" is not a credential: require a
+                // digit or a long opaque value, mirroring high-confidence matching.
+                let opaque = token.bytes().any(|b| b.is_ascii_digit()) || token.len() >= 20;
+                if generic || !opaque { c[0].to_owned() } else { format!("{}{REDACTED}", &c[1]) }
+            }),
+            rule(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", whole),
+            // Same prefix and length as the memory firewall. Real `sk-` keys carry
+            // digits or are long opaque strings; short all-letter names such as
+            // `sk-learn-bench` stay intact (the firewall exempts that one too).
+            rule(r"\bsk-[A-Za-z0-9_-]{10,}", |c| {
+                let opaque = c[0].bytes().any(|b| b.is_ascii_digit()) || c[0].len() >= 24;
+                if opaque { REDACTED.to_owned() } else { c[0].to_owned() }
+            }),
+            rule(r"\bant-api[A-Za-z0-9_-]{10,}", whole),
+            rule(r"\bgh[pousr]_[A-Za-z0-9]{20,}", whole),
+            rule(r"\bgithub_pat_[A-Za-z0-9_]{20,}", whole),
+            rule(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", whole),
+            rule(r"\bAIza[0-9A-Za-z_-]{35}", whole),
+            rule(r"\bxox[baprs]-[0-9A-Za-z-]{10,}", whole),
+            rule(r"\bhf_[A-Za-z0-9]{20,}", whole),
+            // Quoted literal assignments only: `password = compute()` in a code
+            // diff is not a secret, `password = "hunter2hunter2"` is.
+            rule(r#"(?i)\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|secret|password|passwd)["']?\s*[=:]\s*)(["'])[^"'\s\\]{8,}(["'])"#,
+                |c| format!("{}{}{REDACTED}{}", &c[1], &c[2], &c[3])),
+            // Shell / dotenv assignments (`DB_PASSWORD=s3cretvalue`): no spaces
+            // around `=`, a value with a digit, and not a call such as `f(x)`.
+            rule(r"(?i)\b([A-Z0-9_]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|secret|password|passwd)=)([A-Za-z0-9+/_.~-]{8,})(\(?)",
+                |c| {
+                    let call = !c[3].is_empty();
+                    let opaque = c[2].bytes().any(|b| b.is_ascii_digit());
+                    if call || !opaque { c[0].to_owned() } else { format!("{}{REDACTED}", &c[1]) }
+                }),
         ]
-        .iter()
-        .map(|pattern| {
-            regex::Regex::new(pattern).expect("static credential pattern compiles")
-        })
-        .collect()
     })
 }
 
-/// Replace high-confidence credential tokens with `[REDACTED]`.
+/// Replace high-confidence credential spans with `[REDACTED]`.
 pub(crate) fn redact_high_confidence_secrets(text: &str) -> String {
     let mut out = text.to_owned();
-    for pattern in secret_patterns() {
-        out = pattern.replace_all(&out, "[REDACTED]").into_owned();
+    for rule in rules() {
+        let next = match rule.pattern.replace_all(&out, |c: &regex::Captures<'_>| (rule.replace)(c)) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(next) => Some(next),
+        };
+        if let Some(next) = next { out = next; }
     }
     out
+}
+
+/// Object keys whose string values are credentials regardless of shape
+/// (structured counterpart of the memory firewall's `key=value` rule).
+fn sensitive_key(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase().replace('-', "_");
+    matches!(normalized.as_str(),
+        "api_key" | "apikey" | "access_token" | "auth_token" | "refresh_token" | "client_secret"
+        | "secret_key" | "secret" | "password" | "passwd" | "authorization" | "x_api_key")
+}
+
+fn redact_value(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            let redacted = redact_high_confidence_secrets(text);
+            if redacted != *text { *text = redacted; }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_value),
+        Value::Object(map) => {
+            for (key, mut item) in std::mem::take(map) {
+                match &mut item {
+                    Value::String(text) if sensitive_key(&key) && text.len() >= 8 && text != REDACTED => {
+                        *text = REDACTED.to_owned();
+                    }
+                    _ => redact_value(&mut item),
+                }
+                map.insert(redact_high_confidence_secrets(&key), item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_jsonl(text: &str) -> Result<String, AthenaError> {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') { Some(body) => (body, "\n"), None => (line, "") };
+        if body.trim().is_empty() { out.push_str(line); continue; }
+        let mut value: Value = serde_json::from_str(body)?;
+        redact_value(&mut value);
+        out.push_str(&serde_json::to_string(&value)?);
+        out.push_str(newline);
+    }
+    Ok(out)
 }
 
 /// Step-level latency, cache, recovery, and checkpoint analytics.
@@ -270,7 +393,7 @@ fn usage(events: &[HarnessEvent]) -> Value {
 
 /// Verification is evidence based: a final answer alone is not proof that a
 /// compiler, tests, or even the protected-file gate ran.
-fn verification_status(turns: &[ConversationTurn], events: &[HarnessEvent]) -> Option<bool> {
+pub(crate) fn verification_status(turns: &[ConversationTurn], events: &[HarnessEvent]) -> Option<bool> {
     let active_head = turns.last()?;
     let mut event_head: Option<&ConversationTurn> = None;
     let mut status = None;
@@ -1222,7 +1345,16 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e["extras"]["tool_call_id"] == "call-write"));
-        assert_eq!(events.last().unwrap()["args"]["content"], "fork followup");
+        let last_message = events
+            .iter()
+            .rev()
+            .find(|event| event["action"] == "message")
+            .unwrap();
+        assert_eq!(last_message["args"]["content"], "fork followup");
+        let verification = events.last().unwrap();
+        assert_eq!(verification["observation"], "verification_report");
+        assert_eq!(verification["extras"]["turn_id"], "fork-u");
+        assert_eq!(verification["extras"]["project_checks"][0]["status"], "not_run");
     }
 
     #[tokio::test]
@@ -1342,5 +1474,128 @@ mod tests {
             redact_high_confidence_secrets("aws=AKIAIOSFODNN7EXAMPLE;"),
             "aws=[REDACTED];"
         );
+    }
+
+    /// Every shape the athena-memory firewall rejects, with the exact span kept.
+    const CREDENTIAL_SHAPES: &[(&str, &str)] = &[
+        ("Authorization: Bearer abcDEF123456ghiJKL", "Authorization: Bearer [REDACTED]"),
+        ("key sk-proj-abc123DEFghi_jkl-987 end", "key [REDACTED] end"),
+        ("anthropic sk-ant-api03-AbCdEfGh123", "anthropic [REDACTED]"),
+        ("legacy ant-api-1234567890abcdef", "legacy [REDACTED]"),
+        ("gh ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ12 / gho_ABCDEFGHIJKLMNOPQRSTUVWXYZ12", "gh [REDACTED] / [REDACTED]"),
+        ("pat github_pat_11ABCDEFG0123456789_abcdefghijklmnop", "pat [REDACTED]"),
+        ("aws=AKIAIOSFODNN7EXAMPLE; sts ASIAIOSFODNN7EXAMPLE", "aws=[REDACTED]; sts [REDACTED]"),
+        ("google AIzaSyA-1234567890abcdefghijklmnopqrstu", "google [REDACTED]"),
+        ("slack xoxb-1234567890-abcdefghij and xoxp-0987654321-zz", "slack [REDACTED] and [REDACTED]"),
+        ("hf hf_abcdefghijklmnopqrstuvwxyz", "hf [REDACTED]"),
+        ("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", "jwt [REDACTED]"),
+        ("git clone https://deploy:hunter2pass@github.com/org/repo.git", "git clone https://deploy:[REDACTED]@github.com/org/repo.git"),
+        ("DATABASE_URL postgres://app:s3cr3t@db.internal:5432/app", "DATABASE_URL postgres://app:[REDACTED]@db.internal:5432/app"),
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: Basic [REDACTED]"),
+        ("password = \"hunter2hunter2\"", "password = \"[REDACTED]\""),
+        ("{\"api_key\": \"plain-looking-value\"}", "{\"api_key\": \"[REDACTED]\"}"),
+        ("export DB_PASSWORD=s3cretvalue9 && run", "export DB_PASSWORD=[REDACTED] && run"),
+        ("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234\nabcd+/==\n-----END RSA PRIVATE KEY-----\nafter", "[REDACTED PRIVATE KEY]\nafter"),
+        ("\"-----BEGIN PRIVATE KEY-----\\nMIIBVQIBADANBg\\n-----END PRIVATE KEY-----\"", "\"[REDACTED PRIVATE KEY]\""),
+        ("truncated -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nAAAA\n```", "truncated [REDACTED PRIVATE KEY]\n```"),
+    ];
+
+    #[test]
+    fn redaction_covers_every_memory_firewall_credential_shape() {
+        for (input, expected) in CREDENTIAL_SHAPES {
+            assert_eq!(&redact_high_confidence_secrets(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn redaction_is_idempotent() {
+        for (input, _) in CREDENTIAL_SHAPES {
+            let once = redact_high_confidence_secrets(input);
+            assert_eq!(redact_high_confidence_secrets(&once), once, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn redaction_leaves_code_diffs_and_prose_untouched() {
+        for safe in [
+            "pip install sk-learn-bench && sk-learn-bench --help",
+            "let password = compute_password(&salt);\npassword: String,\nfn api_key(&self) -> &str { &self.api_key }",
+            "diff --git a/src/auth.rs b/src/auth.rs\n-    let token = header.bearer();\n+    let token = header.bearer_token()?;",
+            "The bearer token-based flow sends Bearer authentication headers.",
+            "API_KEY=${OPENAI_API_KEY} secret_key=config.secret_key DB_PASSWORD=$(vault read db)",
+            "curl http://localhost:8080/v1/models and git@github.com:org/repo.git",
+            "Set password = compute_hash_v2(input) before AKIA prefix checks.",
+            "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----",
+        ] {
+            assert_eq!(redact_high_confidence_secrets(safe), safe);
+        }
+    }
+
+    #[tokio::test]
+    async fn redacted_jsonl_exports_stay_valid_json_without_credentials() {
+        let (_dir, store) = fixture().await;
+        let tricky = "token \"sk-proj-abc123DEFghi_jkl-987\" path C:\\tmp\\x\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIIrYSSNQFaA2Hwf1duRSxKtLYX5CB04fSeQ6tF1aY/PuoAoGCCqGSM49\n-----END EC PRIVATE KEY-----\nurl https://bot:pa55word@example.test/x";
+        let secret_spans = ["sk-proj-abc123DEFghi_jkl-987", "MHcCAQEEIIrYSSNQFaA2Hwf1", "pa55word", "plain-looking-value", "abc123def456ghiJKL"];
+        append_turn(&store, turn("u9", Some("a3"), TurnRole::User, vec![text(tricky)])).await;
+        append_turn(&store, turn("a9", Some("u9"), TurnRole::Assistant, vec![ContentBlock::ToolUse {
+            id: "call-secret".into(),
+            name: "http_fetch".into(),
+            args: json!({"url":"https://example.test","api_key":"plain-looking-value","headers":{"Authorization":"Bearer abc123def456ghiJKL"}}),
+        }])).await;
+        for format in [TrajectoryFormat::AtroposJsonl, TrajectoryFormat::OpenhandsJsonl] {
+            let raw = export(&store, "s", format).await.unwrap();
+            assert!(raw.contains("sk-proj-abc123DEFghi_jkl-987"), "raw audit export is unchanged");
+            let redacted = export_redacted(&store, "s", format).await.unwrap();
+            assert_eq!(redacted.lines().count(), raw.lines().count(), "{format:?}");
+            assert_eq!(redacted.ends_with('\n'), raw.ends_with('\n'));
+            for line in redacted.lines().filter(|line| !line.trim().is_empty()) {
+                serde_json::from_str::<Value>(line).unwrap_or_else(|e| panic!("{format:?} line is not JSON ({e}): {line}"));
+            }
+            for span in secret_spans {
+                assert!(!redacted.contains(span), "{format:?} leaked {span}: {redacted}");
+            }
+            assert!(redacted.contains("[REDACTED]") && redacted.contains("[REDACTED PRIVATE KEY]"), "{format:?}");
+            assert!(redacted.contains("https://bot:[REDACTED]@example.test/x"), "{format:?}");
+            assert!(redacted.contains("C:\\\\tmp"), "non-secret escapes survive: {format:?}");
+        }
+        let markdown = export_redacted(&store, "s", TrajectoryFormat::Markdown).await.unwrap();
+        for span in secret_spans {
+            assert!(!markdown.contains(span), "markdown leaked {span}");
+        }
+    }
+
+    #[tokio::test]
+    async fn research_and_isolated_sessions_refuse_raw_and_redacted_export_including_forks() {
+        let (dir, store) = fixture().await;
+        let formats = [TrajectoryFormat::Markdown, TrajectoryFormat::AtroposJsonl, TrajectoryFormat::OpenhandsJsonl];
+        let mut policy = store.session_policy("s").await.unwrap();
+        policy.research_mode = true;
+        store.set_session_policy("s", policy).await.unwrap();
+        let fork = store.fork_session("s", "a1").await.unwrap();
+        for id in ["s", fork.as_str()] {
+            for format in formats {
+                let raw = export(&store, id, format).await.unwrap_err().to_string();
+                let redacted = export_redacted(&store, id, format).await.unwrap_err().to_string();
+                assert!(raw.contains("research safety") && redacted.contains("research safety"), "{id} {format:?}: {raw} / {redacted}");
+            }
+        }
+        store.create_session("iso", dir.path(), "isolated").await.unwrap();
+        let isolated = crate::store::SessionPolicy {
+            execution: Some(crate::execution::SessionExecutionDescriptor {
+                version: 1,
+                backend_id: "docker".into(),
+                owner_session_id: uuid::Uuid::new_v4().to_string(),
+                source: dir.path().to_path_buf(),
+                config: json!({}),
+                generation: 1,
+            }),
+            ..Default::default()
+        };
+        store.set_session_policy("iso", isolated).await.unwrap();
+        for format in formats {
+            let raw = export(&store, "iso", format).await.unwrap_err().to_string();
+            let redacted = export_redacted(&store, "iso", format).await.unwrap_err().to_string();
+            assert!(raw.contains("isolated backend unavailable") && redacted.contains("isolated backend unavailable"), "{raw} / {redacted}");
+        }
     }
 }

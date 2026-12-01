@@ -18,6 +18,7 @@ use tokio::{
 };
 use uuid::Uuid;
 const STREAM_LIMIT: usize = 256 * 1024;
+pub const SHELL_RESULT_LIMIT: usize = 128 * 1024;
 const ACTIVE_LIMIT: usize = 16;
 
 pub fn classify_command(command: &str) -> (bool, Option<String>) {
@@ -203,12 +204,12 @@ async fn kill_tree(pid: Option<u32>) {
     }
 }
 struct ProcessTreeGuard {
-    pid: Option<u32>,
+    tree: ProcessTree,
     armed: bool,
 }
 impl ProcessTreeGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self { pid, armed: true }
+    fn new(tree: ProcessTree) -> Self {
+        Self { tree, armed: true }
     }
     fn disarm(&mut self) {
         self.armed = false;
@@ -218,8 +219,170 @@ impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
         if self.armed {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(kill_tree(self.pid));
+                let tree = std::mem::replace(&mut self.tree, ProcessTree::empty());
+                handle.spawn(async move { tree.kill().await });
             }
+        }
+    }
+}
+
+struct ProcessTree {
+    pid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<WindowsJob>,
+}
+impl ProcessTree {
+    fn empty() -> Self {
+        Self {
+            pid: None,
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+
+    fn for_child(child: &Child, pid: Option<u32>) -> Self {
+        Self {
+            pid,
+            #[cfg(windows)]
+            job: WindowsJob::assign(child),
+        }
+    }
+
+    async fn kill(&self) {
+        #[cfg(windows)]
+        if self.job.as_ref().is_some_and(WindowsJob::terminate) {
+            return;
+        }
+        kill_tree(self.pid).await;
+    }
+}
+
+#[cfg(windows)]
+struct WindowsJob(isize);
+#[cfg(windows)]
+impl WindowsJob {
+    fn assign(child: &Child) -> Option<Self> {
+        use std::mem::size_of;
+
+        #[repr(C)]
+        struct BasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+        #[repr(C)]
+        struct ExtendedLimitInformation {
+            basic_limit_information: BasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(
+                attributes: *mut std::ffi::c_void,
+                name: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn SetInformationJobObject(
+                job: *mut std::ffi::c_void,
+                class: i32,
+                info: *const std::ffi::c_void,
+                length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(
+                job: *mut std::ffi::c_void,
+                process: *mut std::ffi::c_void,
+            ) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        // SAFETY: The calls use documented kernel32 signatures and the job
+        // information buffer has the repr(C) layout required by class 9. The
+        // kill-on-close flag requires ExtendedLimitInformation on Windows.
+        unsafe {
+            let raw = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if raw.is_null() {
+                return None;
+            }
+            let Some(process) = child.raw_handle() else {
+                let _ = CloseHandle(raw);
+                return None;
+            };
+            let info = ExtendedLimitInformation {
+                basic_limit_information: BasicLimitInformation {
+                    per_process_user_time_limit: 0,
+                    per_job_user_time_limit: 0,
+                    limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    minimum_working_set_size: 0,
+                    maximum_working_set_size: 0,
+                    active_process_limit: 0,
+                    affinity: 0,
+                    priority_class: 0,
+                    scheduling_class: 0,
+                },
+                io_info: IoCounters::default(),
+                process_memory_limit: 0,
+                job_memory_limit: 0,
+                peak_process_memory_used: 0,
+                peak_job_memory_used: 0,
+            };
+            let configured = SetInformationJobObject(
+                raw,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const std::ffi::c_void,
+                size_of::<ExtendedLimitInformation>() as u32,
+            ) != 0;
+            let assigned = configured && AssignProcessToJobObject(raw, process) != 0;
+            if assigned {
+                Some(Self(raw as isize))
+            } else {
+                let _ = CloseHandle(raw);
+                None
+            }
+        }
+    }
+
+    fn terminate(&self) -> bool {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateJobObject(job: *mut std::ffi::c_void, exit_code: u32) -> i32;
+        }
+        // SAFETY: This object owns a live job handle until Drop.
+        unsafe { TerminateJobObject(self.0 as *mut std::ffi::c_void, 1) != 0 }
+    }
+}
+#[cfg(windows)]
+impl Drop for WindowsJob {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: This object uniquely owns the handle. Closing a configured
+        // job also terminates descendants that retained inherited pipes.
+        unsafe {
+            let _ = CloseHandle(self.0 as *mut std::ffi::c_void);
         }
     }
 }
@@ -250,7 +413,7 @@ fn command_for(command: &str, cwd: &Path) -> Command {
         .kill_on_drop(true);
     process
 }
-async fn approve_if_needed(command: &str, ctx: &ToolExecutionContext) -> Result<(), AthenaError> {
+pub(crate) async fn approve_if_needed(command: &str, ctx: &ToolExecutionContext) -> Result<(), AthenaError> {
     let (block, prefix) = classify_command(command);
     let injected = command.contains("$(")
         || command.contains(char::from(96))
@@ -296,70 +459,227 @@ pub async fn run_shell_at(
     ctx: &ToolExecutionContext,
     cwd: &Path,
 ) -> Result<String, AthenaError> {
+    let outcome = run_shell_outcome_at(command, timeout_ms, ctx, cwd).await?;
+    if outcome.timed_out || !outcome.output_complete {
+        return Err(AthenaError::Tool {
+            tool: "shell".into(),
+            message: if outcome.timed_out {
+                "command timed out"
+            } else {
+                "pipe drain timed out or failed"
+            }
+            .into(),
+        });
+    }
+    Ok(outcome.output)
+}
+
+/// The process outcome, independent of anything the command prints.
+pub struct ShellOutcome {
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub timed_out: bool,
+    pub output_complete: bool,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub stdout_retained_bytes: usize,
+    pub stderr_retained_bytes: usize,
+}
+
+impl ShellOutcome {
+    pub fn metadata(&self) -> Value {
+        json!({
+            "status": if self.timed_out { "timed_out" } else if !self.output_complete { "pipe_drain_failed" } else { "exited" },
+            "exit_code": self.exit_code,
+            "success": self.success,
+            "timed_out": self.timed_out,
+            "output_complete": self.output_complete,
+            "stdout_bytes": self.stdout_bytes,
+            "stderr_bytes": self.stderr_bytes,
+            "stdout_retained_bytes": self.stdout_retained_bytes,
+            "stderr_retained_bytes": self.stderr_retained_bytes,
+            "capture_limit_bytes_per_stream": STREAM_LIMIT,
+            "result_limit_bytes": SHELL_RESULT_LIMIT,
+        })
+    }
+}
+
+/// Retain the beginning and end of each stream while continuing to drain it.
+/// No read can temporarily grow the retained bytes past STREAM_LIMIT.
+struct BoundedCapture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: u64,
+}
+impl Default for BoundedCapture {
+    fn default() -> Self {
+        Self {
+            head: Vec::with_capacity(STREAM_LIMIT / 2),
+            tail: VecDeque::with_capacity(STREAM_LIMIT / 2),
+            total: 0,
+        }
+    }
+}
+impl BoundedCapture {
+    fn push(&mut self, data: &[u8]) {
+        self.total = self.total.saturating_add(data.len() as u64);
+        let head_bytes = data.len().min(STREAM_LIMIT / 2 - self.head.len());
+        self.head.extend_from_slice(&data[..head_bytes]);
+        for byte in &data[head_bytes..] {
+            if self.tail.len() == STREAM_LIMIT / 2 {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(*byte);
+        }
+    }
+    fn retained_len(&self) -> usize {
+        self.head.len() + self.tail.len()
+    }
+    fn text(&self) -> String {
+        let mut bytes = self.head.clone();
+        if self.total > self.retained_len() as u64 {
+            bytes.extend_from_slice(b"\n[stream capture truncated]\n");
+        }
+        bytes.extend(self.tail.iter().copied());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+async fn drain_capture<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    capture: Arc<Mutex<BoundedCapture>>,
+) -> std::io::Result<()> {
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        capture
+            .lock()
+            .expect("capture mutex poisoned")
+            .push(&buffer[..count]);
+    }
+}
+
+// Dropping JoinHandle detaches a task. Explicitly abort both pipe readers when
+// the registered tool future is cancelled, including while child.wait parks.
+struct CaptureTasks {
+    stdout: tokio::task::JoinHandle<std::io::Result<()>>,
+    stderr: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+impl Drop for CaptureTasks {
+    fn drop(&mut self) {
+        self.stdout.abort();
+        self.stderr.abort();
+    }
+}
+
+// Keep the child alive until tree cleanup has started. kill_on_drop alone may
+// remove the parent before Windows taskkill can discover its descendants.
+struct ForegroundChild {
+    child: Option<Child>,
+    cleanup: bool,
+    tree: Option<ProcessTree>,
+}
+impl Drop for ForegroundChild {
+    fn drop(&mut self) {
+        if self.cleanup {
+            if let (Some(mut child), Some(tree), Ok(handle)) = (
+                self.child.take(),
+                self.tree.take(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                handle.spawn(async move {
+                    let _ = terminate_child(&mut child, &tree).await;
+                });
+            }
+        }
+    }
+}
+
+pub async fn run_shell_outcome_at(
+    command: &str,
+    timeout_ms: u64,
+    ctx: &ToolExecutionContext,
+    cwd: &Path,
+) -> Result<ShellOutcome, AthenaError> {
     approve_if_needed(command, ctx).await?;
     let mut child = command_for(command, cwd).spawn().map_err(AthenaError::Io)?;
     let pid = child.id();
-    let mut guard = ProcessTreeGuard::new(pid);
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let mut out_task = tokio::spawn(async move {
-        let mut b = Vec::new();
-        if let Some(mut r) = stdout {
-            let _ = r.read_to_end(&mut b).await;
-        }
-        b
-    });
-    let mut err_task = tokio::spawn(async move {
-        let mut b = Vec::new();
-        if let Some(mut r) = stderr {
-            let _ = r.read_to_end(&mut b).await;
-        }
-        b
-    });
-    let status = match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
-        Ok(Ok(status)) => {
-            guard.disarm();
-            status
-        }
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let tree = ProcessTree::for_child(&child, pid);
+    let mut guard = ForegroundChild {
+        tree: Some(tree),
+        child: Some(child),
+        cleanup: true,
+    };
+    let stdout_capture = Arc::new(Mutex::new(BoundedCapture::default()));
+    let stderr_capture = Arc::new(Mutex::new(BoundedCapture::default()));
+    let mut tasks = CaptureTasks {
+        stdout: tokio::spawn(drain_capture(stdout, stdout_capture.clone())),
+        stderr: tokio::spawn(drain_capture(stderr, stderr_capture.clone())),
+    };
+    let child = guard.child.as_mut().expect("child present");
+    let (status, timed_out) = match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+        Ok(Ok(status)) => (Some(status), false),
         Ok(Err(error)) => return Err(error.into()),
-        Err(_) => {
-            let _ = child.start_kill();
-            kill_tree(pid).await;
-            if timeout(Duration::from_millis(200), child.wait())
-                .await
-                .is_ok_and(|result| result.is_ok())
-            {
-                guard.disarm();
-            }
-            out_task.abort();
-            err_task.abort();
-            return Err(AthenaError::Tool {
-                tool: "shell".into(),
-                message: "command timed out".into(),
-            });
-        }
+        Err(_) => (
+            terminate_child(child, guard.tree.as_ref().expect("tree present")).await,
+            true,
+        ),
     };
     let drained = timeout(Duration::from_millis(250), async {
-        tokio::join!(&mut out_task, &mut err_task)
+        tokio::join!(&mut tasks.stdout, &mut tasks.stderr)
     })
     .await;
-    let (a, b) = match drained {
-        Ok(v) => v,
-        Err(_) => {
-            out_task.abort();
-            err_task.abort();
-            return Err(AthenaError::Tool {
-                tool: "shell".into(),
-                message: "pipe drain timed out".into(),
-            });
-        }
-    };
-    let mut out = String::from_utf8_lossy(&a.unwrap_or_default()).into_owned();
-    out.push_str(&String::from_utf8_lossy(&b.unwrap_or_default()));
-    if !status.success() {
-        out.push_str(&format!("\nprocess exited with {status}"));
+    let output_complete = matches!(drained, Ok((Ok(Ok(())), Ok(Ok(())))));
+    if !output_complete {
+        tasks.stdout.abort();
+        tasks.stderr.abort();
+        guard.tree.as_ref().expect("tree present").kill().await;
     }
-    Ok(crate::truncator::smart_truncate(&out, 128 * 1024))
+    guard.cleanup = status.is_none();
+    let stdout = stdout_capture.lock().expect("capture mutex poisoned");
+    let stderr = stderr_capture.lock().expect("capture mutex poisoned");
+    let exit_code = status.as_ref().and_then(|status| status.code());
+    let process_status = if timed_out {
+        "timed out"
+    } else if status.as_ref().is_some_and(|status| status.success()) {
+        "exited successfully"
+    } else {
+        "failed"
+    };
+    let footer = format!(
+        "\n[process status: {process_status}; exit_code: {}{}]\n",
+        exit_code.map_or_else(|| "unavailable".into(), |code| code.to_string()),
+        if output_complete {
+            ""
+        } else {
+            "; pipe drain timed out or failed"
+        }
+    );
+    let combined = format!("{}{}", stdout.text(), stderr.text());
+    let mut output = crate::truncator::smart_truncate(
+        &combined,
+        SHELL_RESULT_LIMIT.saturating_sub(footer.len()),
+    );
+    output.push_str(&footer);
+    Ok(ShellOutcome {
+        output,
+        exit_code,
+        timed_out,
+        output_complete,
+        success: !timed_out
+            && output_complete
+            && status.as_ref().is_some_and(|status| status.success()),
+        stdout_bytes: stdout.total,
+        stderr_bytes: stderr.total,
+        stdout_retained_bytes: stdout.retained_len(),
+        stderr_retained_bytes: stderr.retained_len(),
+    })
 }
 
 #[derive(Default)]
@@ -385,6 +705,7 @@ struct TaskState {
     stderr: ByteRing,
 }
 struct BackgroundTask {
+    owner_session_id: String,
     state: AsyncMutex<TaskState>,
     cancel: watch::Sender<bool>,
 }
@@ -412,8 +733,11 @@ async fn drain_ring<R: tokio::io::AsyncRead + Unpin>(
         }
     }
 }
-async fn terminate_child(child: &mut Child, pid: Option<u32>) -> Option<std::process::ExitStatus> {
-    kill_tree(pid).await;
+async fn terminate_child(
+    child: &mut Child,
+    tree: &ProcessTree,
+) -> Option<std::process::ExitStatus> {
+    tree.kill().await;
     let _ = child.start_kill();
     timeout(Duration::from_millis(500), child.wait())
         .await
@@ -463,28 +787,60 @@ impl ShellRegistry {
         }
         let mut child = command_for(command, cwd).spawn().map_err(AthenaError::Io)?;
         let pid = child.id();
+        let tree = ProcessTree::for_child(&child, pid);
         let task_id = Uuid::new_v4().to_string();
         let (cancel, mut cancel_rx) = watch::channel(false);
         let task = Arc::new(BackgroundTask {
+            owner_session_id: ctx.session_id.clone(),
             state: AsyncMutex::new(TaskState {
                 status: "running".into(),
                 ..Default::default()
             }),
             cancel,
         });
-        if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(drain_ring(stdout, task.clone(), true));
-        }
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(drain_ring(stderr, task.clone(), false));
-        }
+        let mut stdout_reader = child
+            .stdout
+            .take()
+            .map(|stdout| tokio::spawn(drain_ring(stdout, task.clone(), true)));
+        let mut stderr_reader = child
+            .stderr
+            .take()
+            .map(|stderr| tokio::spawn(drain_ring(stderr, task.clone(), false)));
         let monitor_task = task.clone();
         tokio::spawn(async move {
-            let mut guard = ProcessTreeGuard::new(pid);
+            let mut guard = ProcessTreeGuard::new(tree);
             let (status, killed) = tokio::select! {
-                result = child.wait() => match result { Ok(status) => { guard.disarm(); (Some(status), false) }, Err(_) => (None, false) },
-                changed = cancel_rx.changed() => if changed.is_ok() && *cancel_rx.borrow() { let status = terminate_child(&mut child, pid).await; if status.is_some() { guard.disarm(); } (status, true) } else { (None, false) }
+                result = child.wait() => match result { Ok(status) => (Some(status), false), Err(_) => (None, false) },
+                changed = cancel_rx.changed() => if changed.is_ok() && *cancel_rx.borrow() { let status = terminate_child(&mut child, &guard.tree).await; if status.is_some() { guard.disarm(); } (status, true) } else { (None, false) }
             };
+            // A shell can exit while a descendant still holds its pipes open.
+            // Drain normal output briefly, then terminate the retained process
+            // tree before publishing a final status and output snapshot.
+            let drained = timeout(Duration::from_millis(250), async {
+                match (&mut stdout_reader, &mut stderr_reader) {
+                    (Some(stdout), Some(stderr)) => {
+                        let _ = tokio::join!(stdout, stderr);
+                    }
+                    (Some(stdout), None) => {
+                        let _ = stdout.await;
+                    }
+                    (None, Some(stderr)) => {
+                        let _ = stderr.await;
+                    }
+                    (None, None) => {}
+                }
+            })
+            .await;
+            if drained.is_err() {
+                if let Some(reader) = stdout_reader.as_ref() {
+                    reader.abort();
+                }
+                if let Some(reader) = stderr_reader.as_ref() {
+                    reader.abort();
+                }
+                guard.tree.kill().await;
+            }
+            guard.disarm();
             let mut state = monitor_task.state.lock().await;
             state.status = if killed {
                 "killed".into()
@@ -498,8 +854,12 @@ impl ShellRegistry {
         tasks.insert(task_id.clone(), task);
         Ok(json!({"task_id":task_id,"pid":pid,"status":"running"}))
     }
-    pub async fn task_output(&self, task_id: &str) -> Result<Value, AthenaError> {
-        let task = self.get_task(task_id)?;
+    pub async fn task_output(
+        &self,
+        owner_session_id: &str,
+        task_id: &str,
+    ) -> Result<Value, AthenaError> {
+        let task = self.get_task(owner_session_id, task_id)?;
         // Give the reader tasks a scheduling turn so callers receive incremental output
         // immediately after spawning a background process.
         tokio::task::yield_now().await;
@@ -508,29 +868,39 @@ impl ShellRegistry {
             json!({"task_id":task_id,"status":state.status,"exit_code":state.exit_code,"stdout":state.stdout.text(),"stderr":state.stderr.text()}),
         )
     }
-    pub async fn kill_task(&self, task_id: &str) -> Result<Value, AthenaError> {
-        let task = self.get_task(task_id)?;
+    pub async fn kill_task(
+        &self,
+        owner_session_id: &str,
+        task_id: &str,
+    ) -> Result<Value, AthenaError> {
+        let task = self.get_task(owner_session_id, task_id)?;
         if task.state.lock().await.status == "running" {
             let _ = task.cancel.send(true);
         }
-        for _ in 0..50 {
-            let output = self.task_output(task_id).await?;
+        for _ in 0..200 {
+            let output = self.task_output(owner_session_id, task_id).await?;
             if output["status"] != "running" {
                 return Ok(output);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        self.task_output(task_id).await
+        self.task_output(owner_session_id, task_id).await
     }
-    fn get_task(&self, task_id: &str) -> Result<Arc<BackgroundTask>, AthenaError> {
-        self.tasks
+    fn get_task(
+        &self,
+        owner_session_id: &str,
+        task_id: &str,
+    ) -> Result<Arc<BackgroundTask>, AthenaError> {
+        let task = self
+            .tasks
             .lock()
             .map_err(|_| AthenaError::Tool {
                 tool: "shell".into(),
                 message: "task registry unavailable".into(),
             })?
             .get(task_id)
-            .cloned()
+            .cloned();
+        task.filter(|task| task.owner_session_id == owner_session_id)
             .ok_or_else(|| AthenaError::Tool {
                 tool: "shell".into(),
                 message: format!("unknown task_id: {task_id}"),
@@ -614,6 +984,54 @@ mod tests {
         assert_eq!(ring.bytes.len(), STREAM_LIMIT);
     }
     #[tokio::test]
+    async fn foreground_capture_is_bounded_before_every_read() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        use tokio::io::{AsyncRead, ReadBuf};
+        struct CheckedReader {
+            capture: Arc<Mutex<BoundedCapture>>,
+            remaining: usize,
+            reads: usize,
+        }
+        impl AsyncRead for CheckedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buffer: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                {
+                    let capture = self.capture.lock().unwrap();
+                    assert!(capture.retained_len() <= STREAM_LIMIT);
+                    assert!(capture.head.capacity() + capture.tail.capacity() <= STREAM_LIMIT);
+                    if self.reads > STREAM_LIMIT / 8192 {
+                        assert_eq!(capture.retained_len(), STREAM_LIMIT);
+                    }
+                }
+                let count = self.remaining.min(buffer.remaining()).min(8192);
+                buffer.put_slice(&[b'x'; 8192][..count]);
+                self.remaining -= count;
+                self.reads += 1;
+                Poll::Ready(Ok(()))
+            }
+        }
+        let capture = Arc::new(Mutex::new(BoundedCapture::default()));
+        drain_capture(
+            CheckedReader {
+                capture: capture.clone(),
+                remaining: 8 * STREAM_LIMIT,
+                reads: 0,
+            },
+            capture.clone(),
+        )
+        .await
+        .unwrap();
+        let capture = capture.lock().unwrap();
+        assert_eq!(capture.total, (8 * STREAM_LIMIT) as u64);
+        assert_eq!(capture.retained_len(), STREAM_LIMIT);
+    }
+    #[tokio::test]
     async fn restricted_shell_prompts_for_newline_carriage_return_and_interpolation() {
         let directory = tempfile::tempdir().unwrap();
         let approval = Arc::new(CountingApproval(std::sync::atomic::AtomicUsize::new(0)));
@@ -645,21 +1063,21 @@ mod tests {
             .await
             .unwrap();
         let id = task["task_id"].as_str().unwrap();
-        let mut output = registry.task_output(id).await.unwrap();
+        let mut output = registry.task_output("shell-test", id).await.unwrap();
         for _ in 0..40 {
             if output["stdout"].as_str().unwrap().contains("hello") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-            output = registry.task_output(id).await.unwrap();
+            output = registry.task_output("shell-test", id).await.unwrap();
         }
         assert!(
             output["stdout"].as_str().unwrap().contains("hello"),
             "background output: {output}"
         );
-        registry.kill_task(id).await.unwrap();
+        registry.kill_task("shell-test", id).await.unwrap();
         for _ in 0..50 {
-            if registry.task_output(id).await.unwrap()["status"] == "killed" {
+            if registry.task_output("shell-test", id).await.unwrap()["status"] == "killed" {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

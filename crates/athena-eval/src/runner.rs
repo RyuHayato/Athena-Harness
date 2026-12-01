@@ -2,6 +2,7 @@
 //! capture, metric aggregation, and report/serialization utilities.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
@@ -58,7 +59,12 @@ impl Default for EvalRunOptions {
     /// `k = 1`, `trials = 1`, `max_concurrency = 4`, `auto_approve = true`
     /// (the `AutoAllow` policy).
     fn default() -> Self {
-        Self { k: 1, trials: 1, max_concurrency: 4, auto_approve: true }
+        Self {
+            k: 1,
+            trials: 1,
+            max_concurrency: 4,
+            auto_approve: true,
+        }
     }
 }
 
@@ -157,10 +163,13 @@ pub struct TranscriptCapture {
     cost_usd: f64,
     tool_calls: u64,
     tool_errors: u64,
+    usage_observed: bool,
+    events: Vec<HarnessEvent>,
 }
 
 impl TranscriptCapture {
     pub fn record(&mut self, event: &HarnessEvent) {
+        self.events.push(event.clone());
         match event {
             HarnessEvent::StreamDelta {
                 delta: StreamDelta::TextDelta { delta },
@@ -178,10 +187,12 @@ impl TranscriptCapture {
             } => {
                 // Providers report usage per response; a multi-response trial
                 // therefore sums its per-response reports into trial totals.
+                self.usage_observed = true;
                 self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
                 self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
-                self.cached_input_tokens =
-                    self.cached_input_tokens.saturating_add(*cached_input_tokens);
+                self.cached_input_tokens = self
+                    .cached_input_tokens
+                    .saturating_add(*cached_input_tokens);
                 self.cost_usd += *cost_usd;
             }
             HarnessEvent::ToolStarted { .. } => {
@@ -263,6 +274,11 @@ impl TranscriptCapture {
     pub fn tool_errors(&self) -> u64 {
         self.tool_errors
     }
+
+    /// Distinguishes unavailable usage from an observed, measured zero.
+    pub fn usage_observed(&self) -> bool {
+        self.usage_observed
+    }
 }
 
 fn outcome(
@@ -332,6 +348,9 @@ pub(crate) struct RecordedTrial {
     /// cleanup. `None` when not requested, the baseline is unavailable, or a
     /// git step failed.
     pub patch: Option<String>,
+    pub usage_observed: bool,
+    /// Observed evidence retained even if the stream terminates abnormally.
+    pub events: Vec<HarnessEvent>,
 }
 
 fn failed_record(started: Instant, reason: String) -> RecordedTrial {
@@ -340,6 +359,8 @@ fn failed_record(started: Instant, reason: String) -> RecordedTrial {
         transcript: String::new(),
         assertion_outcomes: Vec::new(),
         patch: None,
+        usage_observed: false,
+        events: Vec::new(),
     }
 }
 
@@ -356,7 +377,11 @@ pub(crate) async fn run_single_trial_recorded(
     capture_patch: bool,
 ) -> RecordedTrial {
     let started = Instant::now();
-    let trial_id = format!("{}::trial-{trial_idx}-{}", task.id, uuid::Uuid::new_v4().simple());
+    let trial_id = format!(
+        "{}::trial-{trial_idx}-{}",
+        task.id,
+        uuid::Uuid::new_v4().simple()
+    );
     tracing::debug!(trial_id = %trial_id, "trial starting");
 
     let sandbox = match TrialSandbox::create().await {
@@ -371,6 +396,15 @@ pub(crate) async fn run_single_trial_recorded(
     }
     // Baseline is best-effort; a missing git binary never fails the trial.
     let _ = sandbox.init_git_baseline().await;
+    // Record comparable check outcomes before the agent runs. This lets an
+    // extended observed-command assertion distinguish a pre-existing failure
+    // from a regression introduced by the trial.
+    let baseline_commands = collect_baseline_commands(
+        extra_assertions,
+        sandbox.root(),
+        Duration::from_secs(task.timeout_secs.max(MIN_TRIAL_TIMEOUT_SECS)),
+    )
+    .await;
 
     let target: ModelTarget = task
         .target
@@ -383,12 +417,16 @@ pub(crate) async fn run_single_trial_recorded(
     // `EventStream` ends immediately), and only then is the session released —
     // strictly before the sandbox `TempDir` disappears underneath it.
     let session_slot: Arc<Mutex<Option<Arc<dyn HarnessSession>>>> = Arc::new(Mutex::new(None));
+    // The timer may drop the running future at any await. Keep evidence owned
+    // by the outer trial so both errors and cancellation retain it.
+    let mut capture = TranscriptCapture::default();
 
     let run = {
         let kernel = Arc::clone(&kernel);
         let sandbox_root = sandbox.root().to_path_buf();
         let prompt = task.prompt.clone();
         let session_slot = Arc::clone(&session_slot);
+        let capture = &mut capture;
         async move {
             let mut config = SessionConfig::headless_eval(sandbox_root, target);
             // Keep the legacy boolean API's exact behavior: false leaves
@@ -399,27 +437,22 @@ pub(crate) async fn run_single_trial_recorded(
                 ApprovalPolicy::Interactive
             };
             let session = kernel.create_session_with_config(config).await?;
-            *session_slot.lock().expect("session slot mutex poisoned") =
-                Some(Arc::clone(&session));
+            *session_slot.lock().expect("session slot mutex poisoned") = Some(Arc::clone(&session));
             let mut stream = session.submit_prompt(prompt, TaskPhase::Implement).await?;
-            let mut capture = TranscriptCapture::default();
             while let Some(event) = stream.next().await {
                 match event {
                     Ok(event) => {
+                        capture.record(&event);
                         if let HarnessEvent::ApprovalQueued { request, .. } = &event {
                             if auto_approve {
                                 // Trials run in a disposable sandbox: allow
                                 // once and keep going instead of deadlocking
                                 // until `timeout_secs` on a queued approval.
                                 let _ = session
-                                    .resolve_approval(
-                                        &request.id,
-                                        ApprovalDecision::AllowOnce,
-                                    )
+                                    .resolve_approval(&request.id, ApprovalDecision::AllowOnce)
                                     .await;
                             }
                         }
-                        capture.record(&event);
                     }
                     Err(err) => return Err(err),
                 }
@@ -427,7 +460,7 @@ pub(crate) async fn run_single_trial_recorded(
             // Clean, explicit close: the `EventStream` is finished before the
             // session handle and the sandbox are released.
             drop(stream);
-            Ok(capture)
+            Ok(())
         }
     };
 
@@ -435,28 +468,35 @@ pub(crate) async fn run_single_trial_recorded(
         *slot.lock().expect("session slot mutex poisoned") = None;
     };
 
-    let capture = match tokio::time::timeout(timeout, run).await {
-        Err(_elapsed) => {
-            release_session(&session_slot);
-            return failed_record(
-                started,
-                format!("trial timed out after {}s", timeout.as_secs()),
-            );
-        }
-        Ok(Err(err)) => {
-            release_session(&session_slot);
-            return failed_record(started, format!("session error: {err}"));
-        }
-        Ok(Ok(capture)) => capture,
+    let terminal_failure = match tokio::time::timeout(timeout, run).await {
+        Err(_elapsed) => Some(format!("trial timed out after {}s", timeout.as_secs())),
+        Ok(Err(err)) => Some(format!("session error: {err}")),
+        Ok(Ok(())) => None,
     };
     release_session(&session_slot);
     let transcript = capture.transcript();
+    if let Some(reason) = terminal_failure {
+        let patch = if capture_patch {
+            sandbox.capture_workspace_patch().await
+        } else {
+            None
+        };
+        return RecordedTrial {
+            outcome: outcome(started, Some(reason), Some(&capture)),
+            transcript,
+            assertion_outcomes: Vec::new(),
+            patch,
+            usage_observed: capture.usage_observed,
+            events: capture.events,
+        };
+    }
 
     // A task that budgets T seconds overall cannot afford a 30s verification
     // command: bound grader commands by the tighter of the default grader
     // timeout and the task's own timeout budget.
-    let grader_command_timeout = grader::DEFAULT_GRADER_COMMAND_TIMEOUT
-        .min(Duration::from_secs(task.timeout_secs.max(MIN_TRIAL_TIMEOUT_SECS)));
+    let grader_command_timeout = grader::DEFAULT_GRADER_COMMAND_TIMEOUT.min(Duration::from_secs(
+        task.timeout_secs.max(MIN_TRIAL_TIMEOUT_SECS),
+    ));
     let mut outcomes = grader::grade_assertions_with_timeout(
         &sandbox,
         &transcript,
@@ -467,12 +507,15 @@ pub(crate) async fn run_single_trial_recorded(
     if !extra_assertions.is_empty() {
         let telemetry = TrialTelemetry::from(&capture);
         outcomes.extend(
-            crate::extended_grader::grade_extended_assertions(
+            crate::extended_grader::grade_extended_assertions_with_evidence(
                 &sandbox,
                 &transcript,
                 &telemetry,
                 extra_assertions,
                 grader_command_timeout,
+                &capture.events,
+                &task.seed_files,
+                &baseline_commands,
             )
             .await,
         );
@@ -500,7 +543,41 @@ pub(crate) async fn run_single_trial_recorded(
         transcript,
         assertion_outcomes: outcomes,
         patch,
+        usage_observed: capture.usage_observed,
+        events: capture.events,
     }
+}
+
+async fn collect_baseline_commands(
+    assertions: &[crate::extended_grader::ExtendedAssertion],
+    cwd: &std::path::Path,
+    timeout: Duration,
+) -> BTreeMap<String, crate::extended_grader::BaselineCommandOutcome> {
+    let mut commands = BTreeMap::new();
+    for assertion in assertions {
+        let crate::extended_grader::ExtendedAssertion::ObservedCommandOutcome { command, .. } =
+            assertion
+        else {
+            continue;
+        };
+        if commands.contains_key(command) {
+            continue;
+        }
+        let outcome = match crate::shell::run_shell_bounded(command, cwd, timeout).await {
+            Ok(result) => crate::extended_grader::BaselineCommandOutcome {
+                exit_code: result.exit_code,
+                timed_out: result.timed_out,
+                cwd: cwd.to_path_buf(),
+            },
+            Err(_) => crate::extended_grader::BaselineCommandOutcome {
+                exit_code: None,
+                timed_out: false,
+                cwd: cwd.to_path_buf(),
+            },
+        };
+        commands.insert(command.clone(), outcome);
+    }
+    commands
 }
 
 fn aggregate_case(task_id: &str, outcomes: &[TrialOutcome], k: usize) -> EvalCaseReport {
@@ -552,7 +629,12 @@ pub async fn execute_suite(
     execute_suite_with_options(
         kernel,
         tasks,
-        EvalRunOptions { k, trials: k, max_concurrency, auto_approve: true },
+        EvalRunOptions {
+            k,
+            trials: k,
+            max_concurrency,
+            auto_approve: true,
+        },
     )
     .await
 }
@@ -575,22 +657,17 @@ pub async fn execute_suite_with_options(
     let max_concurrency = options.max_concurrency.clamp(1, MAX_CONCURRENCY_CAP);
     let task_ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
     let tasks: Vec<Arc<EvalTaskSpec>> = tasks.into_iter().map(Arc::new).collect();
-    let per_task = run_bounded_trials(
-        tasks.len(),
-        trials,
-        max_concurrency,
-        {
-            let kernel = Arc::clone(&kernel);
-            move |task_idx, trial_idx| {
-                run_single_trial_with_options(
-                    Arc::clone(&kernel),
-                    Arc::clone(&tasks[task_idx]),
-                    trial_idx,
-                    auto_approve,
-                )
-            }
-        },
-    )
+    let per_task = run_bounded_trials(tasks.len(), trials, max_concurrency, {
+        let kernel = Arc::clone(&kernel);
+        move |task_idx, trial_idx| {
+            run_single_trial_with_options(
+                Arc::clone(&kernel),
+                Arc::clone(&tasks[task_idx]),
+                trial_idx,
+                auto_approve,
+            )
+        }
+    })
     .await;
 
     Ok(aggregate_trial_outcomes(&task_ids, per_task, k))
@@ -656,9 +733,8 @@ fn spawn_trial_worker<F, Fut>(
         let result = AssertUnwindSafe(async move { run_trial(task_idx, trial_idx).await })
             .catch_unwind()
             .await;
-        let outcome = result.unwrap_or_else(|_| {
-            TrialOutcome::failed("trial worker panicked".to_string(), 0)
-        });
+        let outcome =
+            result.unwrap_or_else(|_| TrialOutcome::failed("trial worker panicked".to_string(), 0));
         (task_idx, trial_idx, outcome)
     });
 }
@@ -721,8 +797,14 @@ pub fn render_markdown_report(report: &EvalSuiteReport) -> String {
         Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
     ));
     out.push_str(&format!("- **Tasks**: {}\n", report.cases.len()));
-    out.push_str(&format!("- **mean pass@1**: {}\n", fmt_pct(report.mean_pass_at_1)));
-    out.push_str(&format!("- **mean pass@k**: {}\n", fmt_pct(report.mean_pass_at_k)));
+    out.push_str(&format!(
+        "- **mean pass@1**: {}\n",
+        fmt_pct(report.mean_pass_at_1)
+    ));
+    out.push_str(&format!(
+        "- **mean pass@k**: {}\n",
+        fmt_pct(report.mean_pass_at_k)
+    ));
     out.push_str(&format!(
         "- **mean pass^k**: {}\n",
         fmt_pct(report.mean_pass_hat_k)
@@ -750,9 +832,7 @@ pub fn render_markdown_report(report: &EvalSuiteReport) -> String {
     }
     if !ranked.is_empty() {
         out.push_str("\n## Failure reasons\n\n");
-        let any = ranked
-            .iter()
-            .any(|c| !c.failure_reasons.is_empty());
+        let any = ranked.iter().any(|c| !c.failure_reasons.is_empty());
         if any {
             for case in ranked.iter().filter(|c| !c.failure_reasons.is_empty()) {
                 out.push_str(&format!("### `{}`\n\n", escape_md(&case.task_id)));
@@ -828,7 +908,9 @@ pub(crate) fn suite_task_items(raw: &str) -> Result<Vec<Value>, AthenaError> {
         }
     };
     if task_items.is_empty() {
-        return Err(AthenaError::Config("suite JSON contains no tasks".to_string()));
+        return Err(AthenaError::Config(
+            "suite JSON contains no tasks".to_string(),
+        ));
     }
     Ok(task_items)
 }
@@ -887,10 +969,8 @@ mod tests {
         // panic in debug builds here).
         let outcomes = vec![trial(true, u64::MAX, None), trial(true, 1, None)];
         let case = aggregate_case("task-overflow", &outcomes, 1);
-        let expected = u64::try_from(
-            (u64::MAX as u128 + 1).div_ceil(2),
-        )
-        .expect("average of two u64s fits u64");
+        let expected = u64::try_from((u64::MAX as u128 + 1).div_ceil(2))
+            .expect("average of two u64s fits u64");
         assert_eq!(case.avg_duration_ms, expected);
     }
 
@@ -940,14 +1020,24 @@ mod tests {
         })
         .await
         .expect("dropping the suite should cancel active workers");
-        assert_eq!(started.load(AtomicOrdering::SeqCst), 2, "queued jobs must never start");
-        assert_eq!(dropped.load(AtomicOrdering::SeqCst), 2, "active jobs must be dropped");
+        assert_eq!(
+            started.load(AtomicOrdering::SeqCst),
+            2,
+            "queued jobs must never start"
+        );
+        assert_eq!(
+            dropped.load(AtomicOrdering::SeqCst),
+            2,
+            "active jobs must be dropped"
+        );
     }
 
     fn text_delta(delta: &str) -> HarnessEvent {
         HarnessEvent::StreamDelta {
             session_id: "t".to_string(),
-            delta: StreamDelta::TextDelta { delta: delta.to_string() },
+            delta: StreamDelta::TextDelta {
+                delta: delta.to_string(),
+            },
             timestamp: Utc::now(),
         }
     }
@@ -1005,7 +1095,10 @@ mod tests {
         capture.record(&text_delta("second"));
         capture.record(&assistant_turn("second"));
         capture.record(&text_delta(" third (deltas only, no turn)"));
-        assert_eq!(capture.transcript(), "first\nsecond\n third (deltas only, no turn)");
+        assert_eq!(
+            capture.transcript(),
+            "first\nsecond\n third (deltas only, no turn)"
+        );
     }
 
     #[test]
@@ -1170,7 +1263,10 @@ mod tests {
         assert_eq!(task.timeout_secs, 300);
         assert_eq!(task.seed_files.len(), 1);
         assert_eq!(task.assertions.len(), 4);
-        assert!(matches!(task.assertions[0], EvalAssertion::ExitCodeZero { .. }));
+        assert!(matches!(
+            task.assertions[0],
+            EvalAssertion::ExitCodeZero { .. }
+        ));
 
         let object_json = r#"{"tasks": [{"id": "t2", "prompt": "p", "timeout_secs": 5}]}"#;
         let tasks = parse_suite_json(object_json).expect("object form");

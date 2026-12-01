@@ -7,7 +7,7 @@ use std::{
 };
 use walkdir::{DirEntry, WalkDir};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ProtectedFileVerifier {
     root: PathBuf,
     baseline: BTreeMap<String, String>,

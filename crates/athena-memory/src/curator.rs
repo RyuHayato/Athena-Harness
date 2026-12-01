@@ -1,7 +1,7 @@
 //! Deterministic extraction of explicit preferences, repository architecture
 //! conventions, and verified compiler-diagnostic recoveries.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use athena_contract::{
@@ -11,8 +11,17 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 
 use crate::graph::extract_file_paths;
-use crate::store::{reject_secrets, validate_entry};
+use crate::store::{reject_secrets, validate_entry, MemoryOrigin};
 use crate::AthenaMemoryStore;
+
+use athena_contract::CompletedToolExecution;
+
+const RUNTIME_ORIGIN: MemoryOrigin = MemoryOrigin::RuntimeObserved;
+const SUPPLIED_ORIGIN: MemoryOrigin = MemoryOrigin::CallerSupplied;
+
+fn with_origin(content: String, origin: MemoryOrigin) -> String {
+    format!("{content}\n[origin: {}]", origin.label())
+}
 
 fn stable_id(session_id: &str, category: MemoryCategory, key: &str, content: &str) -> String {
     let mut hash = Sha256::new();
@@ -66,7 +75,9 @@ fn sentences(line: &str) -> Vec<&str> {
 
 fn preference(statement: &str) -> Option<(String, String)> {
     let normalized = statement.trim().trim_matches(['-', '*', '+', ' ']);
-    let normalized = normalized.strip_suffix(['.', '!', '?']).unwrap_or(normalized);
+    let normalized = normalized
+        .strip_suffix(['.', '!', '?'])
+        .unwrap_or(normalized);
     let normalized = normalized.trim_end();
     if normalized.is_empty() {
         return None;
@@ -90,7 +101,9 @@ fn preference(statement: &str) -> Option<(String, String)> {
 /// `"Architecture rule: …"`, `"Never modify …"`, `"Protected path: …"`.
 fn architecture_rule(statement: &str) -> Option<(String, String)> {
     let normalized = statement.trim().trim_matches(['-', '*', '+', ' ']);
-    let normalized = normalized.strip_suffix(['.', '!', '?']).unwrap_or(normalized);
+    let normalized = normalized
+        .strip_suffix(['.', '!', '?'])
+        .unwrap_or(normalized);
     let normalized = normalized.trim_end();
     if normalized.is_empty() {
         return None;
@@ -129,22 +142,215 @@ fn is_edit_tool(name: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
-fn tool_text(block: &ContentBlock) -> Option<(&str, bool, &str)> {
-    match block {
-        ContentBlock::ToolResult {
-            tool_name,
-            content,
-            is_error,
-            ..
-        } => Some((tool_name, *is_error, content)),
-        _ => None,
+struct ObservedCall<'a, 'b> {
+    task: usize,
+    started: usize,
+    completed: usize,
+    id: &'a str,
+    name: &'a str,
+    args: &'b serde_json::Value,
+    content: &'b str,
+    is_error: bool,
+}
+
+fn completed_shell_success(execution: &CompletedToolExecution) -> bool {
+    if execution
+        .output
+        .metadata
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        == Some("running")
+        || serde_json::from_str::<serde_json::Value>(&execution.output.output)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            == Some("running")
+    {
+        return false;
     }
+    if execution.tool_name != "shell" {
+        return !execution.output.is_error;
+    }
+    if execution
+        .effective_args
+        .get("background")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let metadata = &execution.output.metadata;
+    metadata.get("status").and_then(serde_json::Value::as_str) == Some("exited")
+        && metadata.get("success").and_then(serde_json::Value::as_bool) == Some(true)
+        && metadata
+            .get("exit_code")
+            .and_then(serde_json::Value::as_i64)
+            == Some(0)
+        && metadata
+            .get("output_complete")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && metadata
+            .get("timed_out")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        && !execution.output.is_error
+}
+
+fn completed_shell_failure(execution: &CompletedToolExecution) -> bool {
+    if execution.tool_name != "shell" {
+        return execution.output.is_error;
+    }
+    let metadata = &execution.output.metadata;
+    let terminal_failure = (metadata.get("status").and_then(serde_json::Value::as_str)
+        == Some("exited")
+        && metadata
+            .get("exit_code")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|code| code != 0))
+        || (metadata.get("status").and_then(serde_json::Value::as_str) == Some("timed_out")
+            && metadata
+                .get("timed_out")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true));
+    !execution
+        .effective_args
+        .get("background")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        && terminal_failure
+        && execution.output.is_error
+}
+
+/// Results require a preceding call and a matching completed journal record.
+/// Original ToolUse arguments are used only to identify a call; recovery targets
+/// always come from the journal's effective, post-hook arguments. A pending call
+/// cannot cross a new user prompt.
+fn observed_calls<'a, 'b>(
+    turns: &'a [ConversationTurn],
+    session_id: &str,
+    evidence: &'b [CompletedToolExecution],
+) -> Vec<ObservedCall<'a, 'b>> {
+    let mut pending = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut calls = Vec::new();
+    let mut task = 0;
+    let mut sequence = 0;
+    for turn in turns {
+        if turn.role == TurnRole::User {
+            task += 1;
+            pending.clear();
+            seen.clear();
+        }
+        for block in &turn.blocks {
+            sequence += 1;
+            if task == 0 {
+                continue;
+            }
+            match block {
+                ContentBlock::ToolUse { id, name, args } if turn.role == TurnRole::Assistant => {
+                    if seen.insert(id.as_str()) {
+                        pending.insert(
+                            id.as_str(),
+                            (sequence, turn.id.as_str(), name.as_str(), args),
+                        );
+                    } else {
+                        // Ambiguous reused IDs cannot supply trustworthy evidence.
+                        pending.remove(id.as_str());
+                    }
+                }
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    tool_name,
+                    content,
+                    is_error,
+                    ..
+                } if turn.role == TurnRole::Tool => {
+                    if let Some((started, assistant_turn_id, name, _model_args)) =
+                        pending.remove(tool_call_id.as_str())
+                    {
+                        if name == tool_name {
+                            let matching: Vec<_> = evidence
+                                .iter()
+                                .filter(|execution| {
+                                    execution.session_id == session_id
+                                        && execution.assistant_turn_id == assistant_turn_id
+                                        && execution.call_id == tool_call_id.as_str()
+                                        && execution.tool_name == tool_name.as_str()
+                                })
+                                .collect();
+                            if matching.len() != 1 {
+                                continue;
+                            }
+                            let execution = matching[0];
+                            // Runtime diagnostics may enrich an edit's displayed result.
+                            // Its completed receipt still establishes the edit; shell
+                            // outcomes always require an exact transcript match.
+                            let diagnostic_edit = !execution.output.is_error
+                                && matches!(name, "write_file" | "apply_patch" | "str_replace" | "hashline_edit")
+                                && content.starts_with(&execution.output.output)
+                                && ["\nDiagnostic error: ", "\nDiagnostics unavailable: "].iter()
+                                    .any(|prefix| content[execution.output.output.len()..].starts_with(prefix));
+                            if (!diagnostic_edit && execution.output.output != *content)
+                                || execution.output.is_error != *is_error
+                            {
+                                continue;
+                            }
+                            let valid = if execution.output.is_error {
+                                completed_shell_failure(execution)
+                            } else {
+                                completed_shell_success(execution)
+                            };
+                            if !valid {
+                                continue;
+                            }
+                            calls.push(ObservedCall {
+                                task,
+                                started,
+                                completed: sequence,
+                                id: tool_call_id,
+                                name,
+                                args: &execution.effective_args,
+                                content: &execution.output.output,
+                                is_error: execution.output.is_error,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    calls
+}
+
+fn command<'b>(call: &ObservedCall<'_, 'b>) -> Option<&'b str> {
+    call.args
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .filter(|command| !command.trim().is_empty())
+}
+
+fn same_check(failed: &ObservedCall<'_, '_>, later: &ObservedCall<'_, '_>) -> bool {
+    // Exact argument equality deliberately includes cwd, environment and target
+    // selectors. Guessing shell equivalence could certify a different check.
+    failed.task == later.task
+        && later.started > failed.completed
+        && failed.name == later.name
+        && failed.args == later.args
 }
 
 fn curate_entries(
     workspace: Option<&Path>,
     session_id: &str,
     turns: &[ConversationTurn],
+    origin: MemoryOrigin,
+    evidence: &[CompletedToolExecution],
 ) -> Vec<MemoryEntry> {
     let mut entries = HashMap::<(u8, String), MemoryEntry>::new();
     for turn in turns.iter().filter(|turn| turn.role == TurnRole::User) {
@@ -155,7 +361,13 @@ fn curate_entries(
                 }
                 for statement in text.lines().flat_map(|line| sentences(line)) {
                     if let Some((category, key, content)) = explicit_rule(statement) {
-                        let candidate = entry(workspace, session_id, category, key.clone(), content);
+                        let candidate = entry(
+                            workspace,
+                            session_id,
+                            category,
+                            key.clone(),
+                            with_origin(content, origin),
+                        );
                         if validate_entry(&candidate).is_ok() {
                             entries.insert((category as u8, key), candidate);
                         }
@@ -165,127 +377,89 @@ fn curate_entries(
         }
     }
 
-    for (error_index, error_turn) in turns.iter().enumerate() {
-        for error_block in &error_turn.blocks {
-            let Some((tool_name, true, error_text)) = tool_text(error_block) else {
-                continue;
-            };
-            let Some((success_index, success_text)) = turns
-                .iter()
-                .enumerate()
-                .skip(error_index + 1)
-                .find_map(|(index, turn)| {
-                    turn.blocks.iter().filter_map(tool_text).find_map(
-                        |(success_tool, is_error, text)| {
-                            (success_tool == tool_name && !is_error).then_some((index, text))
-                        },
-                    )
-                })
-            else {
-                continue;
-            };
-            let command = turns[..=success_index]
-                .iter()
-                .flat_map(|turn| turn.blocks.iter())
-                .filter_map(|block| match block {
-                    ContentBlock::ToolUse { name, args, .. } if name == tool_name => args
-                        .get("command")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                    _ => None,
-                })
-                .next_back();
-            // Check complete sources before summaries can cut a credential in half.
-            if [tool_name, error_text, success_text]
-                .into_iter()
-                .chain(command.as_deref())
-                .any(|text| reject_secrets(text).is_err())
-            {
-                continue;
-            }
-            let summarize = |text: &str, max_chars: usize| {
-                let mut result = text.chars().take(max_chars).collect::<String>();
-                if text.chars().count() > max_chars {
-                    result.push('…');
-                }
-                result
-            };
-            // A compiler-diagnostic chain is a postmortem keyed to the file it
-            // concerns, even when the recovery happened to run a command.
-            let diagnostic = error_text.contains("Diagnostic error:");
-            let diagnostic_file = if diagnostic {
-                extract_file_paths(error_text).into_iter().next()
-            } else {
-                None
-            };
-            let category = if diagnostic {
-                MemoryCategory::BugPostmortem
-            } else if command.is_some() {
-                MemoryCategory::CommandRecipe
-            } else {
-                MemoryCategory::BugPostmortem
-            };
-            let key = if let Some(path) = &diagnostic_file {
-                format!("postmortem/{path}")
-            } else if diagnostic {
-                format!("postmortem/{tool_name}")
-            } else {
-                command.as_ref().map_or_else(
-                    || format!("recovery/{tool_name}/{}", summarize(error_text.trim(), 64)),
-                    |command| format!("recipe/{tool_name}/{}", summarize(command.trim(), 120)),
-                )
-            };
-            let content = if diagnostic {
-                let edit_tool = turns[error_index + 1..=success_index]
+    let calls = observed_calls(turns, session_id, evidence);
+    for failed in calls.iter().filter(|call| call.is_error) {
+        let Some(success) = calls
+            .iter()
+            .find(|later| !later.is_error && same_check(failed, later))
+        else {
+            continue;
+        };
+        let tool_name = failed.name;
+        let error_text = failed.content;
+        let success_text = success.content;
+        let command = command(success);
+        // Scan complete sources before truncation can hide a credential.
+        if [tool_name, failed.id, success.id, error_text, success_text]
+            .into_iter()
+            .chain(command)
+            .chain(
+                [failed.args.to_string(), success.args.to_string()]
                     .iter()
-                    .flat_map(|turn| turn.blocks.iter())
-                    .filter_map(|block| match block {
-                        ContentBlock::ToolUse { name, .. } if is_edit_tool(name) => {
-                            Some(name.as_str())
-                        }
-                        _ => None,
-                    })
-                    .next_back();
-                let location = diagnostic_file.as_deref().unwrap_or(tool_name);
-                match (edit_tool, command) {
-                    (Some(edit_tool), Some(command)) => format!(
-                        "Diagnostic error in {location}: {}\nRecovered after a {edit_tool} edit, verified with: {command}\nSuccessful result: {}",
-                        summarize(error_text.trim(), 400),
-                        summarize(success_text.trim(), 500)
-                    ),
-                    (Some(edit_tool), None) => format!(
-                        "Diagnostic error in {location}: {}\nRecovered after a {edit_tool} edit; a later {tool_name} invocation succeeded: {}",
-                        summarize(error_text.trim(), 400),
-                        summarize(success_text.trim(), 500)
-                    ),
-                    (None, Some(command)) => format!(
-                        "Diagnostic error in {location}: {}\nThe verified recovery was: {command}\nSuccessful result: {}",
-                        summarize(error_text.trim(), 400),
-                        summarize(success_text.trim(), 500)
-                    ),
-                    (None, None) => format!(
-                        "Diagnostic error in {location}: {}\nA later invocation succeeded: {}",
-                        summarize(error_text.trim(), 400),
-                        summarize(success_text.trim(), 500)
-                    ),
-                }
-            } else if let Some(command) = command {
-                format!(
-                    "After {tool_name} failed with: {}\nThe verified recovery was: {command}\nSuccessful result: {}",
-                    summarize(error_text.trim(), 400),
-                    summarize(success_text.trim(), 500)
-                )
-            } else {
-                format!(
-                    "{tool_name} failed with: {}\nA later invocation succeeded: {}",
-                    summarize(error_text.trim(), 400),
-                    summarize(success_text.trim(), 500)
-                )
-            };
-            let candidate = entry(workspace, session_id, category, key.clone(), content);
-            if validate_entry(&candidate).is_ok() {
-                entries.insert((category as u8, key), candidate);
+                    .map(String::as_str),
+            )
+            .any(|text| reject_secrets(text).is_err())
+        {
+            continue;
+        }
+        let summarize = |text: &str, max_chars: usize| {
+            let mut result = text.chars().take(max_chars).collect::<String>();
+            if text.chars().count() > max_chars {
+                result.push('…');
             }
+            result
+        };
+        let diagnostic = error_text.contains("Diagnostic error:");
+        let diagnostic_file = if diagnostic {
+            extract_file_paths(error_text).into_iter().next()
+        } else {
+            None
+        };
+        let category = if diagnostic || command.is_none() {
+            MemoryCategory::BugPostmortem
+        } else {
+            MemoryCategory::CommandRecipe
+        };
+        let key = if let Some(path) = &diagnostic_file {
+            format!("postmortem/{path}")
+        } else if diagnostic {
+            format!("postmortem/{tool_name}")
+        } else {
+            command.map_or_else(
+                || format!("recovery/{tool_name}/{}", summarize(error_text.trim(), 64)),
+                |command| format!("recipe/{tool_name}/{}", summarize(command.trim(), 120)),
+            )
+        };
+        let edit = calls.iter().rfind(|call| {
+            call.task == failed.task
+                && !call.is_error
+                && is_edit_tool(call.name)
+                && call.started > failed.completed
+                && call.completed < success.started
+        });
+        let location = diagnostic_file.as_deref().unwrap_or(tool_name);
+        let prefix = if diagnostic {
+            format!(
+                "Diagnostic error in {location}: {}",
+                summarize(error_text.trim(), 400)
+            )
+        } else {
+            format!(
+                "After {tool_name} failed with: {}",
+                summarize(error_text.trim(), 400)
+            )
+        };
+        let repair = edit.map_or_else(String::new, |edit| {
+            format!("Recovered after a {} edit.\n", edit.name)
+        });
+        let check = command.map_or_else(|| format!("{tool_name} {}", success.args), str::to_owned);
+        let content = with_origin(format!(
+            "{prefix}\n{repair}The verified recovery was: {check}\nSuccessful result: {}\nEvidence: failed call {}; successful call {}.",
+            summarize(success_text.trim(), 500), failed.id, success.id,
+        ), RUNTIME_ORIGIN);
+        let candidate = entry(workspace, session_id, category, key.clone(), content);
+        if validate_entry(&candidate).is_ok() {
+            entries.insert((category as u8, key), candidate);
         }
     }
     let mut entries: Vec<_> = entries.into_values().collect();
@@ -294,20 +468,59 @@ fn curate_entries(
 }
 
 impl AthenaMemoryStore {
-    /// Extract explicit user preferences, repository architecture conventions,
-    /// and tool recoveries (including compiler-diagnostic postmortems) from a
-    /// completed conversation. Identical inputs produce stable IDs and atomic
-    /// updates; postmortems gain `fixes` edges to recovered recipes and
-    /// `relates_to` edges to entries referencing the same files.
+    /// Extract preferences and architecture conventions from runtime-observed
+    /// conversation turns. Turn text alone cannot certify tool recoveries; use
+    /// `curate_from_execution_evidence` with completed journal records for those.
+    /// Identical inputs produce stable IDs and atomic updates.
     pub async fn curate_from_turns(
         &self,
         workspace: Option<&Path>,
         session_id: &str,
         turns: &[ConversationTurn],
     ) -> Result<Vec<String>, AthenaError> {
-        let entries = curate_entries(workspace, session_id, turns);
+        // Conversation turns do not contain post-hook arguments or durable
+        // completion state, so this compatibility path preserves preferences
+        // but cannot certify execution recoveries.
+        self.curate_with_origin(workspace, session_id, turns, RUNTIME_ORIGIN, &[])
+            .await
+    }
+
+    /// Curate turns supplied by the memory_curate tool. User-supplied results
+    /// are not execution evidence, while explicit preferences retain origin.
+    pub async fn curate_supplied_turns(
+        &self,
+        workspace: Option<&Path>,
+        session_id: &str,
+        turns: &[ConversationTurn],
+    ) -> Result<Vec<String>, AthenaError> {
+        self.curate_with_origin(workspace, session_id, turns, SUPPLIED_ORIGIN, &[])
+            .await
+    }
+
+    /// Curate runtime-observed turns using completed, call-correlated journal
+    /// records. Only this path may create verified recovery memories.
+    pub async fn curate_from_execution_evidence(
+        &self,
+        workspace: Option<&Path>,
+        session_id: &str,
+        turns: &[ConversationTurn],
+        evidence: &[CompletedToolExecution],
+    ) -> Result<Vec<String>, AthenaError> {
+        self.curate_with_origin(workspace, session_id, turns, RUNTIME_ORIGIN, evidence)
+            .await
+    }
+
+    async fn curate_with_origin(
+        &self,
+        workspace: Option<&Path>,
+        session_id: &str,
+        turns: &[ConversationTurn],
+        origin: MemoryOrigin,
+        evidence: &[CompletedToolExecution],
+    ) -> Result<Vec<String>, AthenaError> {
+        let entries = curate_entries(workspace, session_id, turns, origin, evidence);
         let ids = entries.iter().map(|entry| entry.id.clone()).collect();
-        self.import_entries(entries.clone()).await?;
+        self.import_curated_entries(entries.clone(), origin).await?;
         for postmortem in entries
             .iter()
             .filter(|entry| entry.category == MemoryCategory::BugPostmortem)
@@ -362,11 +575,12 @@ mod tests {
             &[turn(
                 TurnRole::User,
                 vec![ContentBlock::Text {
-                    text: "Always use rustfmt. Prefer cargo clippy 0.29 on this workspace."
-                        .into(),
+                    text: "Always use rustfmt. Prefer cargo clippy 0.29 on this workspace.".into(),
                     cache_control: None,
                 }],
             )],
+            RUNTIME_ORIGIN,
+            &[],
         );
         let preferred = entries
             .iter()
@@ -381,7 +595,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn curates_preferences_and_verified_recoveries_idempotently() {
+    async fn turn_only_curation_preserves_preferences_without_certifying_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let store = AthenaMemoryStore::open(dir.path().join("curator.sqlite")).unwrap();
         let turns = vec![
@@ -390,6 +604,14 @@ mod tests {
                 vec![ContentBlock::Text {
                     text: "Always use rustfmt. Never run cargo clean.".into(),
                     cache_control: None,
+                }],
+            ),
+            turn(
+                TurnRole::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "a".into(),
+                    name: "shell".into(),
+                    args: serde_json::json!({"command":"cargo test --manifest-path crates/athena-memory/Cargo.toml"}),
                 }],
             ),
             turn(
@@ -425,7 +647,7 @@ mod tests {
             .curate_from_turns(Some(dir.path()), "session-curator", &turns)
             .await
             .unwrap();
-        assert_eq!(ids.len(), 3);
+        assert_eq!(ids.len(), 2);
         assert_eq!(
             ids,
             store
@@ -434,8 +656,8 @@ mod tests {
                 .unwrap()
         );
         let active = store.active_entries(dir.path()).await.unwrap();
-        assert_eq!(active.len(), 3);
-        assert!(active
+        assert_eq!(active.len(), 2);
+        assert!(!active
             .iter()
             .any(|entry| entry.category == MemoryCategory::CommandRecipe));
         assert!(active

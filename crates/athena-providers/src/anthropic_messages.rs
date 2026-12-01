@@ -26,7 +26,7 @@ const MAX_COMPACT_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// `anthropic-beta` features required by this request. Deferred tool loading
 /// mixed with always-loaded schemas needs the advanced tool-use beta.
 pub fn beta_header(req: &ModelInvocationRequest) -> String {
-    let mixed = req.target.supports_deferred_tools
+    let mixed = !req.research_mode && req.target.supports_deferred_tools
         && req.tools.iter().any(|tool| tool.defer_loading)
         && req.tools.iter().any(|tool| !tool.defer_loading);
     if mixed {
@@ -653,7 +653,10 @@ fn messages_payload(req: &ModelInvocationRequest, legacy_single_tool_marker: boo
         .map(|tool| {
             let mut value = json!({"name": tool.name, "description": tool.description,
             "input_schema": tool.input_schema});
-            if req.target.supports_deferred_tools && tool.defer_loading {
+            // Research exposes only the runtime's audited functions. Sending
+            // them eagerly also prevents an implicit provider-native search
+            // tool from being added for a mixed deferred catalog.
+            if !req.research_mode && req.target.supports_deferred_tools && tool.defer_loading {
                 value["defer_loading"] = json!(true);
             }
             value
@@ -1063,6 +1066,7 @@ pub(crate) mod tests {
         target.wire_protocol = WireProtocol::AnthropicMessages;
         target.supports_deferred_tools = true;
         ModelInvocationRequest {
+            research_mode: false,
             session_id: "test".into(),
             target,
             static_system_blocks: vec![ContentBlock::Text {

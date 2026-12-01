@@ -73,6 +73,7 @@ async fn run_child(kernel: &AthenaKernel, cwd: PathBuf, spec: SubagentSpec) -> S
                 spec.target.unwrap_or_else(ModelTarget::gpt_6_1_sol_default),
                 spec.read_only,
                 result.worktree_path.clone(),
+                kernel.delegation_parent.as_deref(),
             )
             .await?;
         result.session_id = session.session_id().to_owned();
@@ -81,19 +82,17 @@ async fn run_child(kernel: &AthenaKernel, cwd: PathBuf, spec: SubagentSpec) -> S
         while let Some(event) = events.next().await {
             match event? {
                 HarnessEvent::TurnAppended { turn, .. } if turn.role == TurnRole::Assistant => {
-                    result.final_response = turn
-                        .blocks
-                        .iter()
-                        .filter_map(|b| match b {
-                            ContentBlock::Text { text, .. } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    result.final_response.clear();
+                    for text in turn.blocks.iter().filter_map(|block|match block {
+                        ContentBlock::Text { text, .. } => Some(text.as_str()), _ => None,
+                    }) {
+                        if !result.final_response.is_empty() { append_finding(&mut result.final_response, "\n"); }
+                        append_finding(&mut result.final_response, text);
+                    }
                     current_text.clear();
                 }
                 HarnessEvent::StreamDelta { delta: StreamDelta::TextDelta { delta }, .. } => {
-                    current_text.push_str(&delta);
+                    append_finding(&mut current_text, &delta);
                 }
                 HarnessEvent::ApprovalQueued { request, .. } => {
                     // An unattended worker cannot grant itself an approval. Always resolve
@@ -105,6 +104,16 @@ async fn run_child(kernel: &AthenaKernel, cwd: PathBuf, spec: SubagentSpec) -> S
                 }
                 HarnessEvent::Notice { message, .. } if message.starts_with("Stopped after reaching") => {
                     result.error = Some(message);
+                }
+                HarnessEvent::Notice { session_id,message,.. } => {
+                    if let Some(notice)=athena_contract::ClarificationNotice::from_notice(&message) {
+                        if notice.question.session_id==session_id && session_id==result.session_id {
+                            use athena_contract::ClarificationContinuationStatus as C;
+                            if matches!(notice.question.continuation_status,C::Waiting|C::Ready|C::Running|C::NeedsReconciliation) {
+                                result.error=Some(format!("clarification pending: session {} question {}; retrieve and answer explicitly",session_id,notice.question.question_id));
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -119,7 +128,7 @@ async fn run_child(kernel: &AthenaKernel, cwd: PathBuf, spec: SubagentSpec) -> S
     }
     if let Some(path) = &result.worktree_path {
         match diff_summary(path).await {
-            Ok(diff) => result.diff_summary = diff,
+            Ok(diff) => result.diff_summary = bounded_text(&diff, MAX_CHILD_DIFF_BYTES),
             Err(error) => {
                 let prefix = result
                     .error
@@ -131,7 +140,25 @@ async fn run_child(kernel: &AthenaKernel, cwd: PathBuf, spec: SubagentSpec) -> S
         }
     }
     result.succeeded = result.error.is_none();
+    result.error = result.error.map(|error|bounded_text(&error, MAX_CHILD_ERROR_BYTES));
     result
+}
+
+const MAX_CHILD_FINDING_BYTES: usize = 4096;
+const MAX_CHILD_DIFF_BYTES: usize = 8192;
+const MAX_CHILD_ERROR_BYTES: usize = 1024;
+const TRUNCATION_MARKER: &str = "\n[truncated; retrieve child evidence with session_recall]";
+
+fn bounded_text(value: &str, limit: usize) -> String {
+    if value.len() <= limit { return value.to_owned(); }
+    let mut end = limit.saturating_sub(TRUNCATION_MARKER.len()).min(value.len());
+    while !value.is_char_boundary(end) { end -= 1; }
+    format!("{}{TRUNCATION_MARKER}", &value[..end])
+}
+
+fn append_finding(output: &mut String, text: &str) {
+    if output.ends_with(TRUNCATION_MARKER) { return; }
+    *output = bounded_text(&format!("{output}{text}"), MAX_CHILD_FINDING_BYTES);
 }
 
 async fn create_worktree(cwd: &Path, slug: &str) -> Result<(PathBuf, String), AthenaError> {
@@ -278,11 +305,15 @@ pub(crate) fn tools(
         tools.extend([
             Arc::new(DelegateTool {
                 kernel: kernel.clone(),
+                store: store.clone(),
                 fanout: false,
+                research_mode: false,
             }) as Arc<dyn Tool>,
             Arc::new(DelegateTool {
                 kernel,
+                store: store.clone(),
                 fanout: true,
+                research_mode: false,
             }) as Arc<dyn Tool>,
             Arc::new(crate::swarm_merge::SwarmMergeTool {
                 toolset: toolset.clone(),
@@ -294,11 +325,20 @@ pub(crate) fn tools(
     tools
 }
 
+/// Native research delegation cannot create worktrees or widen child policy.
+pub(crate) fn research_tools(kernel: Arc<dyn HarnessKernel>, store: EventStore, depth: usize) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(SessionRecallTool { store:store.clone() })];
+    if depth == 0 { tools.push(Arc::new(DelegateTool { kernel, store, fanout:false, research_mode:true })); }
+    tools
+}
+
 #[derive(Deserialize)]
 struct RecallArgs {
     query: String,
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
     #[serde(default = "default_recall_limit")]
     limit: usize,
 }
@@ -316,13 +356,14 @@ impl Tool for SessionRecallTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "session_recall".into(),
-            description: "Search past sessions for relevant solutions and return short excerpts."
+            description: "Search this exact workspace and the authorized native delegation/fork family. Return bounded excerpts with retrievable session and active-turn references."
                 .into(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
                     "query":{"type":"string"},
                     "session_id":{"type":"string","description":"Optional session to constrain the search"},
+                    "turn_id":{"type":"string","description":"Optional active turn reference; requires session_id. Use an empty query to retrieve its evidence."},
                     "limit":{"type":"integer","minimum":1,"maximum":20,"default":5}
                 },
                 "required":["query"]
@@ -335,27 +376,27 @@ impl Tool for SessionRecallTool {
     async fn execute(
         &self,
         args: Value,
-        _ctx: &ToolExecutionContext,
+        ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, AthenaError> {
         let args: RecallArgs = serde_json::from_value(args)?;
+        self.store.validate_recall_context(&ctx.session_id, &ctx.cwd, ctx.worktree_path.as_deref()).await?;
         let limit = args.limit.clamp(1, 20);
         let results = self
             .store
-            .recall_sessions(&args.query, args.session_id.as_deref(), limit)
+            .scoped_recall_sessions(&ctx.session_id, &ctx.cwd, &args.query,
+                args.session_id.as_deref(), args.turn_id.as_deref(), limit)
             .await?;
         let results: Vec<Value> = results
             .into_iter()
-            .map(|(summary, excerpt)| {
-                let mut excerpt: String = excerpt.chars().take(2400).collect();
-                if excerpt.len() >= 2400 {
-                    excerpt.push_str("...");
-                }
+            .map(|hit| {
+                let summary = hit.summary;
                 json!({
                     "session_id": summary.session_id,
                     "title": summary.title,
                     "updated_at": summary.updated_at,
                     "turn_count": summary.turn_count,
-                    "excerpt": excerpt
+                    "excerpt": hit.excerpt,
+                    "turn_ids": hit.turn_ids
                 })
             })
             .collect();
@@ -369,7 +410,9 @@ impl Tool for SessionRecallTool {
 
 struct DelegateTool {
     kernel: Arc<dyn HarnessKernel>,
+    store: EventStore,
     fanout: bool,
+    research_mode: bool,
 }
 
 fn default_phase() -> TaskPhase {
@@ -417,7 +460,7 @@ struct FanoutArgs {
 #[async_trait]
 impl Tool for DelegateTool {
     fn schema(&self) -> ToolSchema {
-        let spec = json!({
+        let mut spec = json!({
             "type":"object",
             "properties":{
                 "slug":{"type":"string","description":"Short worker label"},
@@ -429,22 +472,27 @@ impl Tool for DelegateTool {
             },
             "required":["slug","prompt"]
         });
+        if self.research_mode {
+            spec["properties"]["read_only"] = json!({"type":"boolean","const":true,"default":true});
+            spec["properties"]["isolate_worktree"] = json!({"type":"boolean","const":false,"default":false});
+        }
         ToolSchema {
             name: if self.fanout { "swarm_fanout" } else { "delegate_subagent" }.into(),
-            description: if self.fanout {
+            description: if self.research_mode {
+                "Delegate authorized research in this workspace. Children inherit strict research capabilities and return bounded findings with session/turn references; no worktrees or project commands."
+            } else if self.fanout {
                 "Run child agents with bounded concurrency. Editing agents default to isolated Git worktrees; results retain input order."
             } else {
                 "Delegate a task to a child agent. Editing agents default to an isolated Git worktree; read_only limits tools to research."
             }.into(),
             input_schema: if self.fanout { json!({
                 "type":"object",
-                "properties":{"specs":{"type":"array","items":spec},"max_concurrency":{"type":"integer","minimum":1,"maximum":16,"default":4}},
+                "properties":{"specs":{"type":"array","items":spec,"maxItems":16},"max_concurrency":{"type":"integer","minimum":1,"maximum":16,"default":4}},
                 "required":["specs"]
             }) } else { spec },
             defer_loading: false,
-            // Delegation can create worktrees and execute writes. Do not expose it
-            // as read-only, even when a particular call happens to request research.
-            read_only: false,
+            // Only this dedicated immutable-research variant is safe for reads.
+            read_only: self.research_mode,
         }
     }
 
@@ -453,8 +501,12 @@ impl Tool for DelegateTool {
         args: Value,
         ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, AthenaError> {
-        let (specs, concurrency) = if self.fanout {
+        self.store.validate_recall_context(&ctx.session_id, &ctx.cwd, ctx.worktree_path.as_deref()).await?;
+        let (mut specs, concurrency): (Vec<SubagentSpec>, _) = if self.fanout {
             let args: FanoutArgs = serde_json::from_value(args)?;
+            if args.specs.len() > 16 {
+                return Err(AthenaError::Tool { tool:"swarm_fanout".into(),message:"at most 16 child assignments are allowed per call".into() });
+            }
             (
                 args.specs.into_iter().map(Into::into).collect(),
                 args.max_concurrency,
@@ -463,15 +515,36 @@ impl Tool for DelegateTool {
             let spec: ToolSpec = serde_json::from_value(args.get("spec").cloned().unwrap_or(args))?;
             (vec![spec.into()], 1)
         };
+        if self.research_mode {
+            for spec in &mut specs { spec.read_only = true; spec.isolate_worktree = false; }
+        }
         let results = self
             .kernel
             .run_swarm(ctx.cwd.clone(), specs, concurrency)
             .await?;
         let is_error = results.iter().any(|r| !r.succeeded);
+        let mut findings = Vec::new();
+        for result in &results {
+            let mut value = serde_json::to_value(result)?;
+            value["findings_truncated"] = json!(result.final_response.ends_with(TRUNCATION_MARKER));
+            if !result.session_id.is_empty() {
+                // Re-check the native relationship before publishing a reference.
+                let hits = self.store.scoped_recall_sessions(&ctx.session_id, &ctx.cwd, "",
+                    Some(&result.session_id), None, 1).await?;
+                if !hits.is_empty() {
+                    let turns = self.store.turns(&result.session_id).await?;
+                    let turn_id = turns.iter().rev().find(|turn|turn.role==TurnRole::Assistant
+                        && turn.blocks.iter().any(|block|matches!(block,ContentBlock::Text { .. })))
+                        .map(|turn|turn.id.as_str());
+                    value["evidence_ref"] = json!({"session_id":result.session_id,"turn_id":turn_id,"tool":"session_recall","query":""});
+                }
+            }
+            findings.push(value);
+        }
         let value = if self.fanout {
-            serde_json::to_value(&results)?
+            serde_json::to_value(&findings)?
         } else {
-            serde_json::to_value(results.first())?
+            serde_json::to_value(findings.first())?
         };
         Ok(ToolOutput {
             output: serde_json::to_string(&value)?,
@@ -574,7 +647,30 @@ mod tests {
             }))
             .await;
             self.active.fetch_sub(1, Ordering::SeqCst);
-            let deltas = if first && (prompt.starts_with("write") || prompt == "approval required")
+            if prompt == "worker fails" {
+                return Err(AthenaError::Protocol("worker failure fixture".into()));
+            }
+            let deltas = if first && prompt.starts_with("recall ") {
+                vec![call("session_recall", serde_json::from_str(&prompt[7..]).unwrap())]
+            } else if first && prompt.starts_with("delegate-spec ") {
+                vec![call("delegate_subagent", serde_json::from_str(&prompt[14..]).unwrap())]
+            } else if first && prompt == "orchestrate mixed" {
+                vec![call("swarm_fanout", json!({"specs":[
+                    {"slug":"slow","prompt":"read slow","read_only":true},
+                    {"slug":"failed","prompt":"worker fails","read_only":true},
+                    {"slug":"large","prompt":"large finding","read_only":true}
+                ],"max_concurrency":3}))]
+            } else if first && prompt.starts_with("explore ") {
+                let args: Value = serde_json::from_str(&prompt[8..]).unwrap();
+                vec![
+                    call("read_file",json!({"path":args["path"]})),
+                    call("write_file",json!({"path":args["path"],"content":"forbidden"})),
+                    call("session_recall",json!({"query":"","session_id":args["session_id"]})),
+                    call("delegate_subagent",json!({"slug":"escape","prompt":"child","read_only":true})),
+                ]
+            } else if prompt == "large finding" {
+                vec![StreamDelta::TextDelta { delta:format!("{}durable tail", "漢🦉\u{0001}\n".repeat(10000)) }]
+            } else if first && (prompt.starts_with("write") || prompt == "approval required")
             {
                 vec![call(
                     "write_file",
@@ -632,6 +728,7 @@ mod tests {
             previous: Option<String>,
         ) -> ModelInvocationRequest {
             ModelInvocationRequest {
+                research_mode: false,
                 session_id: id.into(),
                 target: target.clone(),
                 tools,
@@ -680,6 +777,16 @@ mod tests {
             args: Value,
             ctx: &ToolExecutionContext,
         ) -> Result<ToolOutput, AthenaError> {
+            if self.read_only {
+                if let Some(path) = args["path"].as_str() {
+                    let path = ctx.cwd.join(path).canonicalize()?;
+                    if ctx.sandbox_mode == athena_contract::SandboxMode::Restricted
+                        && !path.starts_with(ctx.cwd.canonicalize()?) {
+                        return Err(AthenaError::Tool { tool:"read_file".into(),message:"path escapes workspace".into() });
+                    }
+                    return Ok(ToolOutput { output:tokio::fs::read_to_string(path).await?,is_error:false,metadata:Default::default() });
+                }
+            }
             if !self.read_only {
                 self.writes.fetch_add(1, Ordering::SeqCst);
                 self.worktrees
@@ -839,6 +946,211 @@ mod tests {
         repo
     }
 
+    async fn run_prompt(session: &Arc<dyn athena_contract::HarnessSession>, prompt: String) -> Vec<HarnessEvent> {
+        session.submit_prompt(prompt,TaskPhase::Plan).await.unwrap().collect::<Vec<_>>().await
+            .into_iter().map(Result::unwrap).collect()
+    }
+
+    fn tool_result(events: &[HarnessEvent], name: &str) -> (String,bool) {
+        events.iter().filter_map(|event|match event {
+            HarnessEvent::TurnAppended { turn,.. } => Some(&turn.blocks), _ => None,
+        }).flatten().find_map(|block|match block {
+            ContentBlock::ToolResult { tool_name,content,is_error,.. } if tool_name==name => Some((content.clone(),*is_error)),
+            _ => None,
+        }).unwrap_or_else(||panic!("missing result for {name}"))
+    }
+
+    async fn recall(session: &Arc<dyn athena_contract::HarnessSession>, args: Value) -> (String,bool) {
+        tool_result(&run_prompt(session,format!("recall {args}")).await,"session_recall")
+    }
+
+    async fn seed_session(store: &EventStore, id: &str, cwd: &Path, text: &str) {
+        store.create_session(id,cwd,format!("Fixture {id}")).await.unwrap();
+        store.append_turn(id,ConversationTurn { id:format!("{id}-turn"),parent_id:None,role:TurnRole::Assistant,
+            blocks:vec![ContentBlock::Text { text:text.into(),cache_control:None }],created_at:chrono::Utc::now(),
+            pinned:false,folded_into_turn_id:None }).await.unwrap();
+    }
+
+    fn recall_context(id: &str, cwd: &Path, worktree: Option<PathBuf>) -> ToolExecutionContext {
+        let (events,_rx)=tokio::sync::mpsc::unbounded_channel();
+        ToolExecutionContext { session_id:id.into(),cwd:cwd.to_owned(),worktree_path:worktree,
+            sandbox_mode:athena_contract::SandboxMode::Restricted,edit_strategy:EditStrategy::ApplyPatch,
+            approval_gate:Arc::new(crate::approvals::ApprovalQueue::new(id,events)) }
+    }
+
+    #[tokio::test]
+    async fn recall_scopes_before_limit_and_keeps_the_user_browser_global() {
+        let dir=tempfile::tempdir().unwrap();
+        let workspace=dir.path().join("project");
+        let sibling=dir.path().join("project-secret");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let runtime=kernel(dir.path(),Arc::new(WorkerProvider::default()),Arc::new(WorkerToolset::default()));
+        seed_session(&runtime.store,"authorized-old",&workspace,"needle authorized symbol alpha::resolve").await;
+        // More than the global browser's maximum search window: post-filtering
+        // either the requested limit or a larger fixed window is insufficient.
+        for i in 0..1005 {
+            seed_session(&runtime.store,&format!("foreign-{i:04}"),&sibling,"needle foreign secret").await;
+        }
+        let caller=runtime.create_session(workspace.clone(),ModelTarget::gpt_6_1_sol_default()).await.unwrap();
+        let (output,error)=recall(&caller,json!({"query":"needle","limit":1})).await;
+        assert!(!error,"{output}");
+        let hits:Value=serde_json::from_str(&output).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(),1);
+        assert_eq!(hits[0]["session_id"],"authorized-old");
+        assert_eq!(hits[0]["turn_ids"][0],"authorized-old-turn");
+        let (output,error)=recall(&caller,json!({"query":"","session_id":"foreign-1004"})).await;
+        assert!(error && output.contains("authorized recall scope"),"{output}");
+        assert!(!output.contains("foreign secret"));
+        let (output,error)=recall(&caller,json!({"query":"","session_id":"authorized-old","turn_id":"authorized-old-turn"})).await;
+        assert!(!error && output.contains("alpha::resolve"),"{output}");
+        let browser=runtime.search_sessions("needle").await.unwrap();
+        assert!(browser.iter().any(|session|session.cwd==sibling));
+    }
+
+    #[tokio::test]
+    async fn recall_rejects_unknown_callers_and_forged_context_paths() {
+        let dir=tempfile::tempdir().unwrap();
+        let sibling=dir.path().join("sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let store=EventStore::open(dir.path().join("recall.sqlite")).unwrap();
+        seed_session(&store,"caller",dir.path(),"authorized").await;
+        let tool=SessionRecallTool { store };
+        for ctx in [recall_context("unknown",dir.path(),None),
+            recall_context("caller",&sibling,None),
+            recall_context("caller",dir.path(),Some(sibling)),
+            recall_context("caller",dir.path(),Some(dir.path().join("nonexistent")))] {
+            let error=tool.execute(json!({"query":"","session_id":"caller"}),&ctx).await.unwrap_err();
+            assert!(error.to_string().contains("authorized recall scope"),"{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_worktree_family_survives_reopen_but_forged_worktree_config_does_not_grant_recall() {
+        let dir=tempfile::tempdir().unwrap();
+        let repo=repo(dir.path()).await;
+        let provider=Arc::new(WorkerProvider::default());
+        let toolset=Arc::new(WorkerToolset::default());
+        let runtime=kernel(dir.path(),provider.clone(),toolset.clone());
+        let parent=runtime.create_session(repo.clone(),ModelTarget::gpt_6_1_sol_default()).await.unwrap();
+        let mut refs=Vec::new();
+        for slug in ["first","second"] {
+            let events=run_prompt(&parent,format!("delegate-spec {}",json!({"slug":slug,"prompt":format!("write {slug}"),"isolate_worktree":true}))).await;
+            let (output,error)=tool_result(&events,"delegate_subagent");
+            assert!(!error,"{output}");
+            let result:Value=serde_json::from_str(&output).unwrap();
+            assert_eq!(result["evidence_ref"]["session_id"],result["session_id"]);
+            assert!(result["evidence_ref"]["turn_id"].is_string());
+            refs.push(result);
+        }
+        let first=refs[0]["session_id"].as_str().unwrap().to_owned();
+        let second=refs[1]["session_id"].as_str().unwrap().to_owned();
+        let forged_path=PathBuf::from(refs[0]["worktree_path"].as_str().unwrap()).parent().unwrap().join("unrelated");
+        std::fs::create_dir_all(&forged_path).unwrap();
+        let mut config=athena_contract::SessionConfig::new(forged_path.clone(),ModelTarget::gpt_6_1_sol_default());
+        // Even a user-configured session claiming the parent's worktree path
+        // cannot manufacture the native relationship table grant.
+        config.worktree_path=Some(repo.clone());
+        let forged=runtime.create_session_with_config(config).await.unwrap();
+        run_prompt(&forged,"unrelated secret".into()).await;
+        let parent_id=parent.session_id().to_owned();
+        let forged_id=forged.session_id().to_owned();
+        drop(parent);drop(forged);drop(runtime);
+        let cold=kernel(dir.path(),provider,toolset);
+        let parent=cold.resume_session(&parent_id).await.unwrap();
+        let child=cold.resume_session(&first).await.unwrap();
+        let head=cold.store.turns(&first).await.unwrap().last().unwrap().id.clone();
+        let fork_id=child.fork_session(&head).await.unwrap();
+        let forked=cold.resume_session(&fork_id).await.unwrap();
+        for (caller,session_id) in [(&parent,&first),(&child,&parent_id),(&child,&second)] {
+            let (output,error)=recall(caller,json!({"query":"","session_id":session_id})).await;
+            assert!(!error,"{output}");
+            assert_eq!(serde_json::from_str::<Value>(&output).unwrap()[0]["session_id"],*session_id);
+        }
+        let (output,error)=recall(&forked,json!({"query":"","session_id":parent_id})).await;
+        assert!(!error,"a native fork inherits the family grant: {output}");
+        for caller in [&parent,&child] {
+            let (output,error)=recall(caller,json!({"query":"","session_id":forged_id})).await;
+            assert!(error && output.contains("authorized recall scope"),"{output}");
+        }
+        let forged=cold.resume_session(&forged_id).await.unwrap();
+        let (output,error)=recall(&forged,json!({"query":"","session_id":first})).await;
+        assert!(error && output.contains("authorized recall scope"),"{output}");
+        let evidence=refs[0]["evidence_ref"]["turn_id"].as_str().unwrap();
+        let turns=cold.store.turns(&first).await.unwrap();
+        let first_user=turns.iter().find(|turn|turn.role==TurnRole::User).unwrap();
+        cold.store.restore_to_turn(&first,&first_user.id).await.unwrap();
+        let (output,error)=recall(&parent,json!({"query":"","session_id":first,"turn_id":evidence})).await;
+        assert!(error && output.contains("active branch"),"{output}");
+    }
+
+    #[tokio::test]
+    async fn mixed_child_failures_preserve_order_and_bound_utf8_control_findings_with_references() {
+        let dir=tempfile::tempdir().unwrap();
+        let runtime=kernel(dir.path(),Arc::new(WorkerProvider::default()),Arc::new(WorkerToolset::default()));
+        let parent=runtime.create_session(dir.path().to_owned(),ModelTarget::gpt_6_1_sol_default()).await.unwrap();
+        let events=run_prompt(&parent,"orchestrate mixed".into()).await;
+        let (output,error)=tool_result(&events,"swarm_fanout");
+        assert!(error);
+        let children:Vec<Value>=serde_json::from_str(&output).unwrap();
+        assert_eq!(children.iter().map(|child|child["slug"].as_str().unwrap()).collect::<Vec<_>>(),["slow","failed","large"]);
+        assert_eq!(children.iter().map(|child|child["succeeded"].as_bool().unwrap()).collect::<Vec<_>>(),[true,false,true]);
+        assert!(children[1]["error"].as_str().unwrap().contains("worker failure fixture"));
+        let large=&children[2];
+        let finding=large["final_response"].as_str().unwrap();
+        assert!(finding.len()<=MAX_CHILD_FINDING_BYTES);
+        assert!(finding.contains("漢🦉\u{0001}"));
+        assert!(finding.ends_with(TRUNCATION_MARKER));
+        assert_eq!(large["findings_truncated"],true);
+        assert!(output.len()<32000,"JSON escaping remains bounded");
+        let sid=large["evidence_ref"]["session_id"].as_str().unwrap();
+        let tid=large["evidence_ref"]["turn_id"].as_str().unwrap();
+        let (output,error)=recall(&parent,json!({"query":"","session_id":sid,"turn_id":tid})).await;
+        assert!(!error,"{output}");
+        let hits:Value=serde_json::from_str(&output).unwrap();
+        assert!(hits[0]["excerpt"].as_str().unwrap().len()<=1600);
+        let turns=runtime.store.turns(sid).await.unwrap();
+        assert!(turns.iter().any(|turn|turn.id==tid && turn.blocks.iter().any(|block|matches!(block,ContentBlock::Text { text,.. } if text.ends_with("durable tail") && text.len()>4096))));
+        for child in &children {
+            assert_eq!(child["evidence_ref"]["session_id"],child["session_id"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn explorer_from_bypass_parent_is_confined_after_reopen() {
+        let dir=tempfile::tempdir().unwrap();
+        let workspace=dir.path().join("workspace");
+        let outside=dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"),"forbidden secret bytes").unwrap();
+        let provider=Arc::new(WorkerProvider::default());
+        let tools=Arc::new(WorkerToolset::default());
+        let runtime=kernel(dir.path(),provider.clone(),tools.clone()).with_sandbox_mode(athena_contract::SandboxMode::Bypass);
+        seed_session(&runtime.store,"outside-session",&outside,"forbidden recall secret").await;
+        let parent=runtime.create_session(workspace.clone(),ModelTarget::gpt_6_1_sol_default()).await.unwrap();
+        let prompt=format!("explore {}",json!({"path":"../outside/sentinel","session_id":"outside-session"}));
+        let events=run_prompt(&parent,format!("delegate-spec {}",json!({"slug":"explorer","prompt":prompt,"read_only":true,"isolate_worktree":false}))).await;
+        let (output,error)=tool_result(&events,"delegate_subagent");
+        assert!(!error,"{output}");
+        let child:Value=serde_json::from_str(&output).unwrap();
+        let id=child["session_id"].as_str().unwrap();
+        assert_eq!(runtime.store.session_policy(id).await.unwrap().sandbox_mode,athena_contract::SandboxMode::Restricted);
+        let id=id.to_owned();
+        drop(parent);drop(runtime);
+        let cold=kernel(dir.path(),provider.clone(),tools.clone()).with_sandbox_mode(athena_contract::SandboxMode::Bypass);
+        let resumed=cold.resume_session(&id).await.unwrap();
+        let events=run_prompt(&resumed,prompt).await;
+        for name in ["read_file","write_file","session_recall","delegate_subagent"] {
+            let (output,error)=tool_result(&events,name);
+            assert!(error,"{name}: {output}");
+            assert!(!output.contains("forbidden secret bytes") && !output.contains("forbidden recall secret"));
+        }
+        assert_eq!(std::fs::read_to_string(outside.join("sentinel")).unwrap(),"forbidden secret bytes");
+        assert_eq!(tools.writes.load(Ordering::SeqCst),0);
+        assert!(provider.requests.lock().unwrap().iter().filter(|request|request.session_id==id).all(|request|request.tools.iter().all(|tool|tool.read_only)));
+    }
+
     #[tokio::test]
     async fn isolated_swarm_is_bounded_ordered_and_captures_each_worktree_diff() {
         let dir = tempfile::tempdir().unwrap();
@@ -972,6 +1284,7 @@ mod tests {
             .await
             .unwrap();
 
+        store.create_session("current",dir.path(),"Current").await.unwrap();
         let tool = SessionRecallTool { store };
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = ToolExecutionContext {

@@ -70,6 +70,10 @@ pub(crate) fn env_base_url(protocol: WireProtocol) -> Option<String> {
 const MAX_RETRY_AFTER_SECS: u64 = 3_600;
 const MAX_RETRY_AFTER_SECS_F64: f64 = 3_600.0;
 
+/// A fixed internal classification; upstream messages and credentials never
+/// enter errors merely to identify a rejected Responses continuation.
+pub(crate) const REJECTED_CONTINUATION: &str = "upstream rejected previous_response_id";
+
 /// Accept RFC 9110 HTTP dates and integer or decimal delay seconds. Surrounding
 /// whitespace is ignored, a positive fractional second rounds up (truncating it
 /// would authorize a retry too soon), and absurd values clamp safely.
@@ -194,12 +198,36 @@ pub async fn post(
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(retry_after);
+    // An explicit continuation rejection permits one local-history replay.
+    // Never infer that permission from a generic 400/404 or upstream prose.
+    let rejected_continuation = if matches!(status, 400 | 404)
+        && req.target.wire_protocol == WireProtocol::OpenaiResponses
+        && req.store
+        && req.previous_response_id.is_some()
+    {
+        read_json_body(response, 64 * 1024, "provider error")
+            .await
+            .is_ok_and(|body| {
+                let error = &body["error"];
+                matches!(
+                    error["code"].as_str(),
+                    Some("previous_response_not_found" | "invalid_previous_response_id")
+                ) || (error["code"] == "response_not_found"
+                    && error["param"] == "previous_response_id")
+            })
+    } else {
+        false
+    };
     // Do not echo upstream bodies: proxies can include credentials in errors.
     Err(AthenaError::Provider {
         provider: req.target.provider_id.clone(),
         status: Some(status),
         retry_after_secs,
-        message: format!("upstream HTTP {status}"),
+        message: if rejected_continuation {
+            REJECTED_CONTINUATION.into()
+        } else {
+            format!("upstream HTTP {status}")
+        },
     })
 }
 
@@ -253,7 +281,10 @@ mod tests {
         // A versioned base never duplicates its version prefix, whatever
         // version the wire path uses; bare hosts keep the full path.
         assert_eq!(
-            endpoint("https://open.bigmodel.cn/api/paas/v4", "/v1/chat/completions"),
+            endpoint(
+                "https://open.bigmodel.cn/api/paas/v4",
+                "/v1/chat/completions"
+            ),
             "https://open.bigmodel.cn/api/paas/v4/chat/completions"
         );
         assert_eq!(
@@ -268,7 +299,10 @@ mod tests {
             endpoint("https://api.openai.com", "/v1/responses"),
             "https://api.openai.com/v1/responses"
         );
-        assert_eq!(endpoint("http://localhost/v1", "/v1/responses"), "http://localhost/v1/responses");
+        assert_eq!(
+            endpoint("http://localhost/v1", "/v1/responses"),
+            "http://localhost/v1/responses"
+        );
         assert_eq!(retry_after("12"), Some(12));
         assert_eq!(retry_after("  12  "), Some(12));
         assert_eq!(retry_after("1.5"), Some(2));
